@@ -7,6 +7,7 @@ use fossil_soyuz::{
     StartAuthorizationSource, StartedAuthorization,
     valid_outcome_summary as valid_soyuz_outcome_summary,
 };
+use ring::digest::{SHA256, digest};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -15,12 +16,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use url::Url;
 
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 const MAXIMUM_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 const MAX_CALLBACK_PAYLOAD_BYTES: usize = 12 * 1024;
 const MAX_PENDING_CALLBACKS: u32 = 1_000;
 const MAX_EXECUTION_DESCRIPTOR_BYTES: usize = 96 * 1024;
 const TRUSTED_PI_WORKER_IMAGE: &str = "ghcr.io/cyanautomation/rusty-fossil-pi-worker";
+const MAX_PUBLICATION_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecutionDescriptor {
@@ -536,6 +538,21 @@ pub struct CallbackOutboxRecord {
     pub failure_class: Option<String>,
 }
 
+/// Durable identity and exact bytes for one Kirisame v1 manifest. The callback
+/// event ID is reserved with the bytes before the controller contacts Soyuz.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationArtifactRecord {
+    pub run_id: RunId,
+    pub artifact_id: uuid::Uuid,
+    pub artifact_digest: String,
+    pub canonical_manifest: Vec<u8>,
+    pub validation_event_id: EventId,
+    pub worker_id: WorkerId,
+    pub claim_callback_id: ClaimCallbackId,
+    pub manifest_uploaded: bool,
+    pub publication_id: Option<uuid::Uuid>,
+}
+
 /// Result of an outbox enqueue. Optional operational events can be suppressed
 /// at the storage boundary while terminal outcomes retain the reserved slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,6 +699,14 @@ pub enum StoreError {
     CallbackNotEligible,
     #[error("callback payload exceeds 12 KiB or contains invalid data")]
     InvalidCallbackPayload,
+    #[error("publication artifact is invalid or exceeds the manifest limit")]
+    InvalidPublicationArtifact,
+    #[error("publication artifact identity or bytes conflict with the durable reservation")]
+    PublicationArtifactConflict,
+    #[error("publication artifact is not ready for this operation")]
+    PublicationArtifactNotReady,
+    #[error("publication validation evidence callback has not been delivered")]
+    PublicationEvidenceNotDelivered,
     #[error("lifecycle transition was rejected: {0}")]
     Lifecycle(#[from] LifecycleError),
     #[error("SQLite store lock was poisoned")]
@@ -919,6 +944,30 @@ impl SqliteStore {
 
                 INSERT INTO schema_migrations(version, applied_at_ms) VALUES (7, 0);
                 PRAGMA user_version = 7;",
+            )?;
+            transaction.commit()?;
+            return Self::migrate(connection);
+        }
+
+        if version == 7 {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(
+                "CREATE TABLE publication_artifacts (
+                    run_id TEXT PRIMARY KEY NOT NULL REFERENCES run_records(run_id) ON DELETE CASCADE,
+                    artifact_id TEXT NOT NULL UNIQUE,
+                    artifact_digest TEXT NOT NULL CHECK (length(artifact_digest) = 71),
+                    canonical_manifest BLOB NOT NULL CHECK (length(canonical_manifest) BETWEEN 1 AND 8388608),
+                    validation_event_id TEXT NOT NULL UNIQUE,
+                    worker_id TEXT NOT NULL,
+                    claim_callback_id TEXT NOT NULL,
+                    manifest_uploaded INTEGER NOT NULL DEFAULT 0 CHECK (manifest_uploaded IN (0, 1)),
+                    publication_id TEXT UNIQUE,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO schema_migrations(version, applied_at_ms) VALUES (8, 0);
+                PRAGMA user_version = 8;",
             )?;
             transaction.commit()?;
             return Ok(());
@@ -2420,9 +2469,13 @@ impl SqliteStore {
                 "DELETE FROM execution_handoffs WHERE run_id = ?1",
                 [&run_id],
             )?;
+            let publication_content_removed = transaction.execute(
+                "DELETE FROM publication_artifacts WHERE run_id = ?1",
+                [&run_id],
+            )?;
             let callbacks_removed =
                 transaction.execute("DELETE FROM callback_outbox WHERE run_id = ?1", [&run_id])?;
-            if content_removed + callbacks_removed > 0 {
+            if content_removed + publication_content_removed + callbacks_removed > 0 {
                 summary.expired_run_content_removed += 1;
             }
             if callbacks_removed > 0 {
@@ -2488,6 +2541,329 @@ impl SqliteStore {
         let result = insert_callback(&transaction, &callback, now)?;
         transaction.commit()?;
         Ok(result)
+    }
+
+    /// Persist artifact bytes and the future validation-event ID before either
+    /// manifest upload or callback delivery can leave the host. An uncertain
+    /// upload can then be retried with the exact same ID and content.
+    pub fn reserve_publication_artifact(
+        &self,
+        run_id: RunId,
+        worker_id: WorkerId,
+        claim_callback_id: ClaimCallbackId,
+        artifact_id: uuid::Uuid,
+        validation_event_id: EventId,
+        canonical_manifest: Vec<u8>,
+    ) -> Result<PublicationArtifactRecord, StoreError> {
+        if artifact_id.get_version_num() != 7
+            || artifact_id.get_variant() != uuid::Variant::RFC4122
+            || canonical_manifest.is_empty()
+            || canonical_manifest.len() > MAX_PUBLICATION_MANIFEST_BYTES
+        {
+            return Err(StoreError::InvalidPublicationArtifact);
+        }
+        let value: serde_json::Value = serde_json::from_slice(&canonical_manifest)?;
+        if value
+            .get("contractVersion")
+            .and_then(serde_json::Value::as_str)
+            != Some("1")
+            || value.get("artifactId").and_then(serde_json::Value::as_str)
+                != Some(artifact_id.to_string().as_str())
+            || value.get("runId").and_then(serde_json::Value::as_str)
+                != Some(run_id.to_string().as_str())
+        {
+            return Err(StoreError::InvalidPublicationArtifact);
+        }
+        let artifact_digest = format!(
+            "sha256:{}",
+            hex_digest(digest(&SHA256, &canonical_manifest).as_ref())
+        );
+
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let run = load_run(&transaction, run_id)?;
+        if run.worker_id != worker_id
+            || run.claim_callback_id != Some(claim_callback_id)
+            || !run.start_authorized
+            || run.lifecycle_state != LocalLifecycleState::ExecutionActive
+            || run.expires_at_ms <= now
+        {
+            return Err(StoreError::PublicationArtifactNotReady);
+        }
+
+        let existing = transaction
+            .query_row(
+                "SELECT artifact_id, artifact_digest, canonical_manifest,
+                        validation_event_id, worker_id, claim_callback_id,
+                        manifest_uploaded, publication_id
+                 FROM publication_artifacts WHERE run_id = ?1",
+                [run_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, bool>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            if existing.0 != artifact_id.to_string()
+                || existing.1 != artifact_digest
+                || existing.2 != canonical_manifest
+                || existing.3 != validation_event_id.to_string()
+                || existing.4 != worker_id.as_str()
+                || existing.5 != claim_callback_id.to_string()
+            {
+                return Err(StoreError::PublicationArtifactConflict);
+            }
+            let record = PublicationArtifactRecord {
+                run_id,
+                artifact_id,
+                artifact_digest,
+                canonical_manifest,
+                validation_event_id,
+                worker_id,
+                claim_callback_id,
+                manifest_uploaded: existing.6,
+                publication_id: existing
+                    .7
+                    .map(|value| uuid::Uuid::parse_str(&value))
+                    .transpose()
+                    .map_err(|_| StoreError::InvalidStoredValue("publication ID"))?,
+            };
+            transaction.commit()?;
+            return Ok(record);
+        }
+
+        let event_in_use: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM callback_outbox WHERE event_id = ?1)",
+            [validation_event_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if event_in_use {
+            return Err(StoreError::CallbackIdConflict);
+        }
+        transaction.execute(
+            "INSERT INTO publication_artifacts (
+                run_id, artifact_id, artifact_digest, canonical_manifest,
+                validation_event_id, worker_id, claim_callback_id,
+                manifest_uploaded, publication_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, ?8)",
+            params![
+                run_id.to_string(),
+                artifact_id.to_string(),
+                artifact_digest,
+                canonical_manifest,
+                validation_event_id.to_string(),
+                worker_id.as_str(),
+                claim_callback_id.to_string(),
+                now,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(PublicationArtifactRecord {
+            run_id,
+            artifact_id,
+            artifact_digest,
+            canonical_manifest,
+            validation_event_id,
+            worker_id,
+            claim_callback_id,
+            manifest_uploaded: false,
+            publication_id: None,
+        })
+    }
+
+    pub fn publication_artifact(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<PublicationArtifactRecord>, StoreError> {
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                "SELECT artifact_id, artifact_digest, canonical_manifest,
+                        validation_event_id, worker_id, claim_callback_id,
+                        manifest_uploaded, publication_id
+                 FROM publication_artifacts WHERE run_id = ?1",
+                [run_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, bool>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|row| {
+            Ok(PublicationArtifactRecord {
+                run_id,
+                artifact_id: uuid::Uuid::parse_str(&row.0)
+                    .map_err(|_| StoreError::InvalidStoredValue("artifact ID"))?,
+                artifact_digest: row.1,
+                canonical_manifest: row.2,
+                validation_event_id: EventId::parse(&row.3)
+                    .map_err(|_| StoreError::InvalidStoredValue("validation event ID"))?,
+                worker_id: WorkerId::parse(row.4)
+                    .map_err(|_| StoreError::InvalidStoredValue("worker ID"))?,
+                claim_callback_id: ClaimCallbackId::parse(&row.5)
+                    .map_err(|_| StoreError::InvalidStoredValue("claim callback ID"))?,
+                manifest_uploaded: row.6,
+                publication_id: row
+                    .7
+                    .map(|value| uuid::Uuid::parse_str(&value))
+                    .transpose()
+                    .map_err(|_| StoreError::InvalidStoredValue("publication ID"))?,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn mark_publication_manifest_uploaded(
+        &self,
+        run_id: RunId,
+        artifact_id: uuid::Uuid,
+        artifact_digest: &str,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE publication_artifacts SET manifest_uploaded = 1, updated_at_ms = ?4
+             WHERE run_id = ?1 AND artifact_id = ?2 AND artifact_digest = ?3",
+            params![
+                run_id.to_string(),
+                artifact_id.to_string(),
+                artifact_digest,
+                now_ms()
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::PublicationArtifactNotReady);
+        }
+        Ok(())
+    }
+
+    /// Create the claim-fenced Soyuz validation evidence callback from the
+    /// immutable stored manifest. The caller invokes this only after trusted
+    /// host validation has passed; the coding worker never receives SQLite.
+    pub fn enqueue_publication_validation_evidence(
+        &self,
+        run_id: RunId,
+        worker_id: WorkerId,
+        claim_callback_id: ClaimCallbackId,
+    ) -> Result<CallbackEnqueueResult, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run = load_run(&transaction, run_id)?;
+        let record = load_publication_artifact(&transaction, run_id)?
+            .ok_or(StoreError::PublicationArtifactNotReady)?;
+        let now = now_ms();
+        if run.worker_id != worker_id
+            || run.claim_callback_id != Some(claim_callback_id)
+            || run.lifecycle_state != LocalLifecycleState::ExecutionActive
+            || run.expires_at_ms <= now
+            || record.worker_id != worker_id
+            || record.claim_callback_id != claim_callback_id
+            || !record.manifest_uploaded
+        {
+            return Err(StoreError::PublicationArtifactNotReady);
+        }
+        let manifest: serde_json::Value = serde_json::from_slice(&record.canonical_manifest)?;
+        let repository = manifest
+            .get("repository")
+            .cloned()
+            .ok_or(StoreError::InvalidPublicationArtifact)?;
+        let payload = serde_json::json!({
+            "publicationEvidence": {
+                "evidenceVersion": "1",
+                "outcome": "passed",
+                "artifactId": record.artifact_id.to_string(),
+                "artifactDigest": record.artifact_digest,
+                "runId": run_id.to_string(),
+                "repository": repository,
+                "baseRef": manifest.get("baseRef").and_then(serde_json::Value::as_str).ok_or(StoreError::InvalidPublicationArtifact)?,
+                "baseSha": manifest.get("baseSha").and_then(serde_json::Value::as_str).ok_or(StoreError::InvalidPublicationArtifact)?,
+            }
+        });
+        let callback = CallbackOutboxRecord::new(
+            record.validation_event_id,
+            run_id,
+            CallbackPayload::Event {
+                event_type: OperationalEventType::ValidationCompleted,
+                worker_id,
+                claim_callback_id,
+                stage: Some("validation".to_owned()),
+                step: Some("publication_manifest".to_owned()),
+                timestamp_ms: now,
+                payload,
+            },
+        );
+        let result = insert_callback(&transaction, &callback, now)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    pub fn mark_publication_intent_registered(
+        &self,
+        run_id: RunId,
+        artifact_id: uuid::Uuid,
+        publication_id: uuid::Uuid,
+    ) -> Result<(), StoreError> {
+        if publication_id.get_version_num() != 7
+            || publication_id.get_variant() != uuid::Variant::RFC4122
+        {
+            return Err(StoreError::InvalidPublicationArtifact);
+        }
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = load_publication_artifact(&transaction, run_id)?
+            .ok_or(StoreError::PublicationArtifactNotReady)?;
+        if record.artifact_id != artifact_id || !record.manifest_uploaded {
+            return Err(StoreError::PublicationArtifactNotReady);
+        }
+        let callback_delivered: bool = transaction.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM callback_outbox WHERE event_id = ?1 AND delivery_state = 'delivered'
+             )",
+            [record.validation_event_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !callback_delivered {
+            return Err(StoreError::PublicationEvidenceNotDelivered);
+        }
+        if let Some(existing) = record.publication_id {
+            if existing != publication_id {
+                return Err(StoreError::PublicationArtifactConflict);
+            }
+            transaction.commit()?;
+            return Ok(());
+        }
+        let changed = transaction.execute(
+            "UPDATE publication_artifacts SET publication_id = ?3, updated_at_ms = ?4
+             WHERE run_id = ?1 AND artifact_id = ?2 AND publication_id IS NULL",
+            params![
+                run_id.to_string(),
+                artifact_id.to_string(),
+                publication_id.to_string(),
+                now_ms()
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::PublicationArtifactConflict);
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Commits a terminal local transition and its Soyuz callback intent in
@@ -2901,6 +3277,59 @@ fn load_run(connection: &Connection, run_id: RunId) -> Result<RunRecord, StoreEr
         expires_at_ms,
         updated_at_ms,
     })
+}
+
+fn load_publication_artifact(
+    connection: &Connection,
+    run_id: RunId,
+) -> Result<Option<PublicationArtifactRecord>, StoreError> {
+    let row = connection
+        .query_row(
+            "SELECT artifact_id, artifact_digest, canonical_manifest,
+                    validation_event_id, worker_id, claim_callback_id,
+                    manifest_uploaded, publication_id
+             FROM publication_artifacts WHERE run_id = ?1",
+            [run_id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, bool>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|row| {
+        Ok(PublicationArtifactRecord {
+            run_id,
+            artifact_id: uuid::Uuid::parse_str(&row.0)
+                .map_err(|_| StoreError::InvalidStoredValue("artifact ID"))?,
+            artifact_digest: row.1,
+            canonical_manifest: row.2,
+            validation_event_id: EventId::parse(&row.3)
+                .map_err(|_| StoreError::InvalidStoredValue("validation event ID"))?,
+            worker_id: WorkerId::parse(row.4)
+                .map_err(|_| StoreError::InvalidStoredValue("worker ID"))?,
+            claim_callback_id: ClaimCallbackId::parse(&row.5)
+                .map_err(|_| StoreError::InvalidStoredValue("claim callback ID"))?,
+            manifest_uploaded: row.6,
+            publication_id: row
+                .7
+                .map(|value| uuid::Uuid::parse_str(&value))
+                .transpose()
+                .map_err(|_| StoreError::InvalidStoredValue("publication ID"))?,
+        })
+    })
+    .transpose()
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn parse_lifecycle_state(

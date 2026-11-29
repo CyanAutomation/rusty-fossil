@@ -23,14 +23,29 @@ services:
       RUSTY_FOSSIL_BIND: 0.0.0.0:8080
       RUSTY_FOSSIL_STATE_DIR: /var/lib/rusty-fossil
       RUSTY_FOSSIL_LOG_LEVEL: ${RUSTY_FOSSIL_LOG_LEVEL:-info}
+      RUSTY_FOSSIL_QUEUE_INTAKE: ${RUSTY_FOSSIL_QUEUE_INTAKE:-paused}
+      RUSTY_FOSSIL_SUPERVISOR_SOCKET: /run/rusty-fossil/supervisor.sock
+      RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE: /run/secrets/fossil_supervisor_ipc_token
+      SOYUZ_API_ORIGIN: ${SOYUZ_API_ORIGIN:?Set the Soyuz worker API origin}
+      SOYUZ_WORKER_ID: ${SOYUZ_WORKER_ID:-rusty-fossil-agentlab}
+      SOYUZ_WORKER_API_TOKEN_FILE: /run/secrets/soyuz_worker_api_token
+    secrets:
+      - soyuz_worker_api_token
+      - fossil_supervisor_ipc_token
     volumes:
       - type: bind
         source: ${RUSTY_FOSSIL_HOST_STATE_DIR:?Set a private host state directory}
         target: /var/lib/rusty-fossil
         bind:
           create_host_path: false
+      - type: bind
+        source: ${RUSTY_FOSSIL_RUNTIME_DIR:?Set a private host runtime directory}
+        target: /run/rusty-fossil
+        bind:
+          create_host_path: false
     networks:
       - controller_internal
+      - controller_egress
     restart: unless-stopped
     stop_grace_period: 30s
     cpus: 0.50
@@ -111,4 +126,9 @@ secrets:
 networks:
   controller_internal:
     internal: true
+  # These egress bridges are scaffolding: they currently permit direct
+  # outbound access. The intended per-host cloudflared/Gateway service and
+  # port mappings are operator-managed and are not enforced by this Compose
+  # network. See docs/DECISIONS/0015-cloudflared-egress-path.md.
+  controller_egress: {}
   supervisor_egress: {}

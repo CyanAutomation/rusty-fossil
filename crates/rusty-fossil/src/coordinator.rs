@@ -129,7 +129,8 @@ pub struct RecoverySummary {
 
 /// Owns the single Soyuz authorization path from a validated Queue message to
 /// a durable descriptor, claim, and start authorization. This coordinator is
-/// intentionally not constructed by the production service yet.
+/// constructed by the controller when its Soyuz worker credentials are present.
+/// Queue polling remains separately gated by the controlled-intake setting.
 pub struct AuthorizationCoordinator {
     soyuz: Arc<dyn SoyuzApi>,
     store: SqliteStore,
@@ -456,20 +457,42 @@ impl AuthorizationCoordinator {
         poll_interval: Duration,
         shutdown: watch::Receiver<bool>,
     ) {
+        let queue_loop = Arc::clone(&self).run_queue(queue, poll_interval, shutdown.clone());
+        let recovery_loop = self.run_recovery(poll_interval, shutdown);
+        tokio::join!(queue_loop, recovery_loop);
+    }
+
+    /// Runs durable recovery and callback replay without pulling new Queue
+    /// deliveries. This stays active while intake is paused.
+    pub async fn run_recovery(
+        self: Arc<Self>,
+        interval: Duration,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        RecoveryManager::new(self).run(interval, shutdown).await;
+    }
+
+    /// Starts only Queue polling. The caller must select this explicitly after
+    /// the isolated controlled-Queue configuration has been reviewed.
+    pub async fn run_queue(
+        self: Arc<Self>,
+        queue: &CloudflareQueueClient,
+        poll_interval: Duration,
+        shutdown: watch::Receiver<bool>,
+    ) {
         let store = self.store.clone();
         let coordinator = Arc::clone(&self);
-        let recovery = RecoveryManager::new(Arc::clone(&self));
-        let queue_loop = queue.run(
-            poll_interval,
-            shutdown.clone(),
-            move || store.intake_capacity_available().unwrap_or(false),
-            move |message| {
-                let coordinator = Arc::clone(&coordinator);
-                async move { coordinator.process(message).await }
-            },
-        );
-        let recovery_loop = recovery.run(poll_interval, shutdown);
-        tokio::join!(queue_loop, recovery_loop);
+        queue
+            .run(
+                poll_interval,
+                shutdown,
+                move || store.intake_capacity_available().unwrap_or(false),
+                move |message| {
+                    let coordinator = Arc::clone(&coordinator);
+                    async move { coordinator.process(message).await }
+                },
+            )
+            .await;
     }
 
     /// Processes one leased delivery. The Queue layer performs the returned

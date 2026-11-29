@@ -8,7 +8,7 @@
 //! durable supervisor lifecycle permits it.
 
 use fossil_core::queue::{PublishMode, SoyuzRunRequest, TaskMode};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -69,6 +69,10 @@ pub enum WorkspaceError {
     RepositoryTooLarge,
     #[error("authorized Git reference changed before checkout")]
     ReferenceChanged,
+    #[error("workspace HEAD changed from the pinned base commit")]
+    WorkspaceHeadChanged,
+    #[error("workspace contains an unsupported Git change")]
+    UnsupportedWorkspaceChange,
     #[error("restricted Git transport refused the destination")]
     GitEgressDenied,
     #[error("Git operation failed")]
@@ -166,6 +170,20 @@ pub struct PreparedWorkspace {
     repository_url: String,
     authorized_git_ref: String,
     resolved_commit: String,
+}
+
+/// Bounded metadata from the trusted Git diff between a prepared workspace's
+/// pinned base commit and its actual resulting worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceChange {
+    pub path: String,
+    pub status: char,
+    pub old_mode: String,
+    pub new_mode: String,
+    pub old_blob_sha: String,
+    pub new_blob_sha: String,
+    pub old_size: u64,
+    pub new_size: u64,
 }
 
 impl PreparedWorkspace {
@@ -374,9 +392,151 @@ impl RepositoryPolicy {
         Ok(self.prepared_workspace(identity, final_path, resolved))
     }
 
+    /// Reopen an existing per-run checkout from persisted host metadata after
+    /// restart. The pinned HEAD and exact origin are verified, but worktree
+    /// changes are retained for trusted validation and publication inspection.
+    pub async fn restore_prepared_workspace(
+        &self,
+        identity: WorkspaceIdentity,
+        repository_url: &str,
+        authorized_git_ref: &str,
+        resolved_commit: &str,
+    ) -> Result<PreparedWorkspace, WorkspaceError> {
+        let approved = self.authorize_repository(repository_url, authorized_git_ref)?;
+        validate_commit(resolved_commit)?;
+        let path = self.workspace_path(&identity);
+        let metadata = fs::symlink_metadata(&path)?;
+        let git_metadata = fs::symlink_metadata(path.join(".git"))?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_dir()
+            || path.parent() != Some(self.workspace_root.as_path())
+            || git_metadata.file_type().is_symlink()
+            || !git_metadata.is_dir()
+        {
+            return Err(WorkspaceError::UnsafeCleanupTarget);
+        }
+        let remote = self
+            .git_text(
+                &path,
+                &["config", "--local", "--get", "remote.origin.url"],
+                None,
+                4_096,
+            )
+            .await?;
+        let head = self
+            .git_text(&path, &["rev-parse", "--verify", "HEAD"], None, 128)
+            .await?;
+        if remote != repository_url || head != resolved_commit {
+            return Err(WorkspaceError::WorkspaceIdentityConflict);
+        }
+        Ok(PreparedWorkspace {
+            identity,
+            path,
+            repository_url: approved.repository_url().to_owned(),
+            authorized_git_ref: approved.authorized_git_ref,
+            resolved_commit: resolved_commit.to_owned(),
+        })
+    }
+
     /// Compute the only host path permitted for a persisted workspace identity.
     pub fn workspace_path(&self, identity: &WorkspaceIdentity) -> PathBuf {
         self.workspace_root.join(identity.as_str())
+    }
+
+    /// Inspect the real filesystem against the immutable base tree. This does
+    /// not run `git diff` against worker-controlled files, because configured
+    /// clean filters can execute arbitrary commands during diff preparation.
+    pub async fn inspect_changes(
+        &self,
+        workspace: &PreparedWorkspace,
+    ) -> Result<Vec<WorkspaceChange>, WorkspaceError> {
+        let approved =
+            self.authorize_repository(&workspace.repository_url, &workspace.authorized_git_ref)?;
+        if approved.repository_url() != workspace.repository_url
+            || self.workspace_path(&workspace.identity) != workspace.path
+            || workspace.path.parent() != Some(self.workspace_root.as_path())
+        {
+            return Err(WorkspaceError::UnsafeCleanupTarget);
+        }
+        validate_commit(&workspace.resolved_commit)?;
+        let metadata = fs::symlink_metadata(&workspace.path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(WorkspaceError::UnsafeCleanupTarget);
+        }
+        let head = self
+            .git_text(
+                &workspace.path,
+                &["rev-parse", "--verify", "HEAD"],
+                None,
+                128,
+            )
+            .await?;
+        if head != workspace.resolved_commit {
+            return Err(WorkspaceError::WorkspaceHeadChanged);
+        }
+
+        let base_tree = self
+            .run_git_output(
+                &workspace.path,
+                &[
+                    "ls-tree".to_owned(),
+                    "--full-tree".to_owned(),
+                    "-r".to_owned(),
+                    "-l".to_owned(),
+                    "-z".to_owned(),
+                    workspace.resolved_commit.clone(),
+                ],
+                None,
+                MAX_GIT_TREE_BYTES,
+            )
+            .await?;
+        let base_tree = parse_git_tree(&base_tree)?;
+        let actual_tree = scan_workspace_files(&workspace.path, workspace.resolved_commit.len())?;
+        let paths = base_tree
+            .keys()
+            .chain(actual_tree.keys())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut changes = Vec::new();
+        for path in paths {
+            let before = base_tree.get(&path);
+            let after = actual_tree.get(&path);
+            if before.is_some_and(|entry| entry.mode != "100644" && entry.mode != "100755") {
+                return Err(WorkspaceError::UnsupportedWorkspaceChange);
+            }
+            if let (Some(before), Some(after)) = (before, after)
+                && before.mode == after.mode
+                && before.blob_sha == after.blob_sha
+            {
+                continue;
+            }
+            let status = match (before, after) {
+                (None, Some(_)) => 'A',
+                (Some(_), None) => 'D',
+                (Some(_), Some(_)) => 'M',
+                (None, None) => continue,
+            };
+            changes.push(WorkspaceChange {
+                path,
+                status,
+                old_mode: before.map_or_else(|| "000000".to_owned(), |entry| entry.mode.clone()),
+                new_mode: after.map_or_else(|| "000000".to_owned(), |entry| entry.mode.clone()),
+                old_blob_sha: before.map_or_else(
+                    || "0".repeat(workspace.resolved_commit.len()),
+                    |entry| entry.blob_sha.clone(),
+                ),
+                new_blob_sha: after.map_or_else(
+                    || "0".repeat(workspace.resolved_commit.len()),
+                    |entry| entry.blob_sha.clone(),
+                ),
+                old_size: before.map_or(0, |entry| entry.size),
+                new_size: after.map_or(0, |entry| entry.size),
+            });
+            if changes.len() > 100 {
+                return Err(WorkspaceError::RepositoryTooLarge);
+            }
+        }
+        Ok(changes)
     }
 
     /// Remove only the exact per-run directory below the configured root.
@@ -674,6 +834,10 @@ impl RepositoryPolicy {
             .arg("-c")
             .arg("core.hooksPath=/dev/null")
             .arg("-c")
+            .arg("core.fsmonitor=false")
+            .arg("-c")
+            .arg("diff.external=")
+            .arg("-c")
             .arg("credential.helper=")
             .arg("-c")
             .arg("http.followRedirects=false")
@@ -694,6 +858,218 @@ impl RepositoryPolicy {
         }
         command
     }
+}
+
+#[derive(Debug, Clone)]
+struct GitTreeEntry {
+    mode: String,
+    blob_sha: String,
+    size: u64,
+}
+
+fn parse_git_tree(output: &[u8]) -> Result<BTreeMap<String, GitTreeEntry>, WorkspaceError> {
+    let mut entries = BTreeMap::new();
+    for record in output
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let tab_index = record
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .ok_or(WorkspaceError::InvalidGitOutput)?;
+        let metadata = &record[..tab_index];
+        let path = &record[tab_index + 1..];
+        let path = std::str::from_utf8(path).map_err(|_| WorkspaceError::InvalidGitOutput)?;
+        let metadata =
+            std::str::from_utf8(metadata).map_err(|_| WorkspaceError::InvalidGitOutput)?;
+        let mut fields = metadata.split_ascii_whitespace();
+        let mode = fields.next().ok_or(WorkspaceError::InvalidGitOutput)?;
+        let object_type = fields.next().ok_or(WorkspaceError::InvalidGitOutput)?;
+        let object_id = fields.next().ok_or(WorkspaceError::InvalidGitOutput)?;
+        let size = fields.next().ok_or(WorkspaceError::InvalidGitOutput)?;
+        if fields.next().is_some()
+            || object_type != "blob"
+            || !matches!(mode, "100644" | "100755")
+            || !valid_object_id(object_id)
+            || path.split('/').any(|component| component == ".git")
+        {
+            return Err(WorkspaceError::UnsupportedWorkspaceChange);
+        }
+        let size = size
+            .parse::<u64>()
+            .map_err(|_| WorkspaceError::InvalidGitOutput)?;
+        if size > MAX_WORKSPACE_FILE_BYTES
+            || entries.len() >= MAX_WORKSPACE_FILES
+            || entries
+                .insert(
+                    path.to_owned(),
+                    GitTreeEntry {
+                        mode: mode.to_owned(),
+                        blob_sha: object_id.to_ascii_lowercase(),
+                        size,
+                    },
+                )
+                .is_some()
+        {
+            return Err(WorkspaceError::RepositoryTooLarge);
+        }
+    }
+    Ok(entries)
+}
+
+#[derive(Debug, Clone)]
+struct WorkspaceTreeEntry {
+    mode: String,
+    blob_sha: String,
+    size: u64,
+}
+
+fn scan_workspace_files(
+    root: &Path,
+    object_id_len: usize,
+) -> Result<BTreeMap<String, WorkspaceTreeEntry>, WorkspaceError> {
+    fn visit(
+        root: &Path,
+        directory: &Path,
+        object_id_len: usize,
+        entries: &mut BTreeMap<String, WorkspaceTreeEntry>,
+        total_bytes: &mut u64,
+    ) -> Result<(), WorkspaceError> {
+        for item in fs::read_dir(directory)? {
+            let item = item?;
+            let path = item.path();
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| WorkspaceError::UnsafeCleanupTarget)?;
+            if relative == Path::new(".git") && directory == root {
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(WorkspaceError::UnsafeRepositoryTree);
+                }
+                continue;
+            }
+            let relative_text = relative
+                .to_str()
+                .ok_or(WorkspaceError::InvalidGitOutput)?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            if relative
+                .components()
+                .any(|component| component.as_os_str() == ".git")
+            {
+                return Err(WorkspaceError::UnsafeRepositoryTree);
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                return Err(WorkspaceError::UnsupportedWorkspaceChange);
+            }
+            if metadata.is_dir() {
+                visit(root, &path, object_id_len, entries, total_bytes)?;
+                continue;
+            }
+            if !metadata.is_file()
+                || metadata.len() > MAX_WORKSPACE_FILE_BYTES
+                || entries.len() >= MAX_WORKSPACE_FILES
+            {
+                return Err(WorkspaceError::RepositoryTooLarge);
+            }
+            *total_bytes = total_bytes
+                .checked_add(metadata.len())
+                .filter(|bytes| *bytes <= MAX_WORKSPACE_TOTAL_BYTES)
+                .ok_or(WorkspaceError::RepositoryTooLarge)?;
+            let bytes = read_regular_file_no_follow(&path, &metadata)?;
+            let (blob_sha, size) = git_blob_identity(&bytes, object_id_len)?;
+            entries.insert(
+                relative_text,
+                WorkspaceTreeEntry {
+                    mode: regular_file_mode(&metadata),
+                    blob_sha,
+                    size,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    let mut entries = BTreeMap::new();
+    let mut total_bytes = 0_u64;
+    visit(root, root, object_id_len, &mut entries, &mut total_bytes)?;
+    Ok(entries)
+}
+
+fn read_regular_file_no_follow(
+    path: &Path,
+    before: &fs::Metadata,
+) -> Result<Vec<u8>, WorkspaceError> {
+    use std::io::Read;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || !same_file_identity(before, &opened) {
+        return Err(WorkspaceError::UnsupportedWorkspaceChange);
+    }
+    let mut bytes = Vec::with_capacity(opened.len().min(MAX_WORKSPACE_FILE_BYTES) as usize);
+    file.take(MAX_WORKSPACE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_WORKSPACE_FILE_BYTES || bytes.len() as u64 != opened.len() {
+        return Err(WorkspaceError::RepositoryTooLarge);
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino() && left.len() == right.len()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.len() == right.len() && left.modified().ok() == right.modified().ok()
+}
+
+fn git_blob_identity(bytes: &[u8], object_id_len: usize) -> Result<(String, u64), WorkspaceError> {
+    use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
+    let header = format!("blob {}\0", bytes.len());
+    let mut input = Vec::with_capacity(header.len() + bytes.len());
+    input.extend_from_slice(header.as_bytes());
+    input.extend_from_slice(bytes);
+    let algorithm = match object_id_len {
+        40 => &SHA1_FOR_LEGACY_USE_ONLY,
+        64 => &SHA256,
+        _ => return Err(WorkspaceError::InvalidCommit),
+    };
+    let digest = digest(algorithm, &input);
+    let hex = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok((hex, bytes.len() as u64))
+}
+
+fn valid_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(unix)]
+fn regular_file_mode(metadata: &fs::Metadata) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.permissions().mode() & 0o111 != 0 {
+        "100755".to_owned()
+    } else {
+        "100644".to_owned()
+    }
+}
+
+#[cfg(not(unix))]
+fn regular_file_mode(_metadata: &fs::Metadata) -> String {
+    "100644".to_owned()
 }
 
 async fn read_bounded_output<R>(
@@ -1185,14 +1561,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        GitConnectProxy, PILOT_REPOSITORY_URL, RepositoryPolicy, WorkspaceError, WorkspaceIdentity,
-        allowed_connect_authority, is_public_destination, parse_ls_remote_result,
-        parse_proxy_connect_request, proxy_error_response, public_git_destinations,
-        read_bounded_output, validate_repository_tree,
+        GitConnectProxy, PILOT_REPOSITORY_URL, PreparedWorkspace, RepositoryPolicy, WorkspaceError,
+        WorkspaceIdentity, allowed_connect_authority, is_public_destination,
+        parse_ls_remote_result, parse_proxy_connect_request, proxy_error_response,
+        public_git_destinations, read_bounded_output, validate_repository_tree,
     };
     use fossil_core::queue::SoyuzRunRequest;
     use serde_json::json;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::process::Command;
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -1218,6 +1595,178 @@ mod tests {
                 .unwrap();
         }
         RepositoryPolicy::pilot(workspace_root).unwrap()
+    }
+
+    fn git(cwd: &std::path::Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn prepared_git_workspace(policy: &RepositoryPolicy) -> (PreparedWorkspace, WorkspaceIdentity) {
+        let identity = WorkspaceIdentity::new();
+        let path = policy.workspace_path(&identity);
+        std::fs::create_dir(&path).unwrap();
+        git(&path, &["init", "--quiet"]);
+        git(&path, &["config", "user.name", "Rusty Fossil Tests"]);
+        git(&path, &["config", "user.email", "tests@example.invalid"]);
+        (
+            PreparedWorkspace {
+                identity: identity.clone(),
+                path: path.clone(),
+                repository_url: PILOT_REPOSITORY_URL.to_owned(),
+                authorized_git_ref: "main".to_owned(),
+                resolved_commit: String::new(),
+            },
+            identity,
+        )
+    }
+
+    #[tokio::test]
+    async fn workspace_change_inspection_returns_add_modify_delete_and_pinned_blobs() {
+        let directory = tempdir().unwrap();
+        let policy = policy(directory.path());
+        let (mut workspace, _) = prepared_git_workspace(&policy);
+        std::fs::write(workspace.path.join("modified.txt"), "before\n").unwrap();
+        std::fs::write(workspace.path.join("deleted.txt"), "remove me\n").unwrap();
+        std::fs::write(workspace.path.join(".gitignore"), "ignored.log\n").unwrap();
+        git(
+            &workspace.path,
+            &["add", "modified.txt", "deleted.txt", ".gitignore"],
+        );
+        git(&workspace.path, &["commit", "--quiet", "-m", "fixture"]);
+        workspace.resolved_commit = git(&workspace.path, &["rev-parse", "HEAD"]);
+
+        std::fs::write(workspace.path.join("modified.txt"), "after\n").unwrap();
+        std::fs::remove_file(workspace.path.join("deleted.txt")).unwrap();
+        std::fs::write(workspace.path.join("added.txt"), "new file\n").unwrap();
+        std::fs::write(workspace.path.join("ignored.log"), "ignored but real\n").unwrap();
+
+        let changes = policy.inspect_changes(&workspace).await.unwrap();
+
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect::<Vec<_>>(),
+            ["added.txt", "deleted.txt", "ignored.log", "modified.txt"]
+        );
+        assert_eq!(changes[0].status, 'A');
+        assert_eq!(changes[0].new_mode, "100644");
+        assert_eq!(changes[1].status, 'D');
+        assert_eq!(changes[1].old_mode, "100644");
+        assert_eq!(changes[1].old_blob_sha.len(), 40);
+        assert_eq!(changes[2].status, 'A');
+        assert_eq!(changes[3].status, 'M');
+        assert_ne!(changes[3].old_blob_sha, changes[3].new_blob_sha);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_change_inspection_does_not_run_repository_clean_filters() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let policy = policy(directory.path());
+        let (mut workspace, _) = prepared_git_workspace(&policy);
+        std::fs::write(workspace.path.join("tracked.txt"), "base\n").unwrap();
+        std::fs::write(
+            workspace.path.join(".gitattributes"),
+            "*.txt filter=worker\n",
+        )
+        .unwrap();
+        git(&workspace.path, &["add", "tracked.txt", ".gitattributes"]);
+        git(&workspace.path, &["commit", "--quiet", "-m", "fixture"]);
+        workspace.resolved_commit = git(&workspace.path, &["rev-parse", "HEAD"]);
+
+        let sentinel = directory.path().join("filter-ran");
+        let script = directory.path().join("clean-filter.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", sentinel.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        git(
+            &workspace.path,
+            &[
+                "config",
+                "filter.worker.clean",
+                &format!("sh {}", script.display()),
+            ],
+        );
+        std::fs::write(workspace.path.join("tracked.txt"), "worker output\n").unwrap();
+
+        let changes = policy.inspect_changes(&workspace).await.unwrap();
+
+        assert_eq!(changes.len(), 1);
+        assert!(!sentinel.exists(), "repository clean filter was executed");
+    }
+
+    #[tokio::test]
+    async fn workspace_change_inspection_rejects_a_moved_head() {
+        let directory = tempdir().unwrap();
+        let policy = policy(directory.path());
+        let (mut workspace, _) = prepared_git_workspace(&policy);
+        std::fs::write(workspace.path.join("tracked.txt"), "base\n").unwrap();
+        git(&workspace.path, &["add", "tracked.txt"]);
+        git(&workspace.path, &["commit", "--quiet", "-m", "fixture"]);
+        workspace.resolved_commit = git(&workspace.path, &["rev-parse", "HEAD"]);
+        std::fs::write(workspace.path.join("tracked.txt"), "changed\n").unwrap();
+        git(&workspace.path, &["add", "tracked.txt"]);
+        git(
+            &workspace.path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                "must not publish a worker commit",
+            ],
+        );
+
+        assert!(matches!(
+            policy.inspect_changes(&workspace).await,
+            Err(WorkspaceError::WorkspaceHeadChanged)
+        ));
+    }
+
+    #[tokio::test]
+    async fn restore_prepared_workspace_accepts_dirty_files_but_keeps_base_identity() {
+        let directory = tempdir().unwrap();
+        let policy = policy(directory.path());
+        let (mut workspace, identity) = prepared_git_workspace(&policy);
+        std::fs::write(workspace.path.join("tracked.txt"), "base\n").unwrap();
+        git(&workspace.path, &["add", "tracked.txt"]);
+        git(&workspace.path, &["commit", "--quiet", "-m", "fixture"]);
+        workspace.resolved_commit = git(&workspace.path, &["rev-parse", "HEAD"]);
+        git(
+            &workspace.path,
+            &["remote", "add", "origin", PILOT_REPOSITORY_URL],
+        );
+        std::fs::write(workspace.path.join("tracked.txt"), "result\n").unwrap();
+
+        let restored = policy
+            .restore_prepared_workspace(
+                identity,
+                PILOT_REPOSITORY_URL,
+                "main",
+                &workspace.resolved_commit,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(restored.path(), workspace.path);
+        assert_eq!(restored.resolved_commit(), workspace.resolved_commit);
+        assert_eq!(policy.inspect_changes(&restored).await.unwrap().len(), 1);
     }
 
     #[test]

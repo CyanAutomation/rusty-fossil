@@ -180,6 +180,11 @@
           "productionCodingExecutionReady",
           "senkuConfigured",
           "senkuAdvisoryHealthy",
+          "runtimeCoordinatorActive",
+          "recoveryActive",
+          "callbackReplayActive",
+          "queueIntakeActive",
+          "supervisorIpcConfigured",
           "missingDependencies",
           "limitations"
         ],
@@ -201,6 +206,11 @@
           "productionCodingExecutionReady": { "type": "boolean" },
           "senkuConfigured": { "type": "boolean" },
           "senkuAdvisoryHealthy": { "type": ["boolean", "null"] },
+          "runtimeCoordinatorActive": { "type": "boolean" },
+          "recoveryActive": { "type": "boolean" },
+          "callbackReplayActive": { "type": "boolean" },
+          "queueIntakeActive": { "type": "boolean" },
+          "supervisorIpcConfigured": { "type": "boolean" },
           "missingDependencies": { "type": "array", "items": { "type": "string" } },
           "limitations": { "type": "array", "items": { "type": "string" } }
         }

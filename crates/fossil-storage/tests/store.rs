@@ -468,6 +468,136 @@ async fn single_execution_slot_requires_a_fresh_matching_canonical_proof() {
 }
 
 #[tokio::test]
+async fn publication_artifact_and_validation_event_identity_survive_restart() {
+    let directory = tempdir().unwrap();
+    let path = state_path(directory.path());
+    let (store, started) = authorized_store(&path).await;
+    let gate = execution_gate_authorization_for(&started).await;
+    store.reserve_execution_slot(run_id()).unwrap();
+    store.mark_execution_active(run_id(), gate).unwrap();
+
+    let artifact_id = uuid::Uuid::parse_str("019a6000-0000-7000-8000-000000000003").unwrap();
+    let validation_event_id = EventId::parse("ea870068-6723-4b70-9e9f-53b8271e032d").unwrap();
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "contractVersion": "1",
+        "artifactId": artifact_id.to_string(),
+        "runId": RUN_ID,
+        "repository": { "owner": "cyanautomation", "name": "somatic" },
+        "baseRef": "main",
+        "baseSha": TEST_RESOLVED_COMMIT,
+        "fileCount": 1,
+        "totalBytes": 0,
+        "files": [{
+            "operation": "delete",
+            "path": "obsolete.txt",
+            "baseBlobSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }]
+    }))
+    .unwrap();
+    let claim_callback_id = started.claim_callback_id();
+    let record = store
+        .reserve_publication_artifact(
+            run_id(),
+            worker_id(),
+            claim_callback_id,
+            artifact_id,
+            validation_event_id,
+            manifest.clone(),
+        )
+        .unwrap();
+    assert_eq!(record.canonical_manifest, manifest);
+    assert!(!record.manifest_uploaded);
+    assert!(record.publication_id.is_none());
+    assert_eq!(
+        store
+            .reserve_publication_artifact(
+                run_id(),
+                worker_id(),
+                claim_callback_id,
+                artifact_id,
+                validation_event_id,
+                manifest.clone(),
+            )
+            .unwrap(),
+        record
+    );
+    let different_manifest = String::from_utf8(manifest.clone())
+        .unwrap()
+        .replace("obsolete.txt", "changed.txt")
+        .into_bytes();
+    assert!(matches!(
+        store.reserve_publication_artifact(
+            run_id(),
+            worker_id(),
+            claim_callback_id,
+            artifact_id,
+            validation_event_id,
+            different_manifest,
+        ),
+        Err(StoreError::InvalidPublicationArtifact | StoreError::PublicationArtifactConflict)
+    ));
+
+    store
+        .mark_publication_manifest_uploaded(run_id(), artifact_id, &record.artifact_digest)
+        .unwrap();
+    let enqueued = store
+        .enqueue_publication_validation_evidence(run_id(), worker_id(), claim_callback_id)
+        .unwrap();
+    assert!(matches!(enqueued, CallbackEnqueueResult::Enqueued));
+    let pending = store.pending_callbacks().unwrap();
+    assert_eq!(pending.len(), 1);
+    let CallbackPayload::Event {
+        payload,
+        event_type,
+        timestamp_ms,
+        ..
+    } = &pending[0].payload
+    else {
+        panic!("expected the validation evidence callback");
+    };
+    assert_eq!(*event_type, OperationalEventType::ValidationCompleted);
+    let (created_at_ms, updated_at_ms): (i64, i64) = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT created_at_ms, updated_at_ms FROM callback_outbox WHERE event_id = ?1",
+            [validation_event_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(*timestamp_ms, created_at_ms);
+    assert_eq!(*timestamp_ms, updated_at_ms);
+    assert_eq!(
+        payload["publicationEvidence"]["artifactId"],
+        artifact_id.to_string()
+    );
+    assert_eq!(
+        payload["publicationEvidence"]["artifactDigest"],
+        record.artifact_digest
+    );
+    assert!(matches!(
+        store.mark_publication_intent_registered(
+            run_id(),
+            artifact_id,
+            uuid::Uuid::parse_str("019a6000-0000-7000-8000-000000000001").unwrap(),
+        ),
+        Err(StoreError::PublicationEvidenceNotDelivered)
+    ));
+
+    drop(store);
+    let reopened = SqliteStore::open(path).unwrap();
+    let restored = reopened.publication_artifact(run_id()).unwrap().unwrap();
+    assert_eq!(restored.artifact_id, record.artifact_id);
+    assert_eq!(restored.artifact_digest, record.artifact_digest);
+    assert_eq!(restored.canonical_manifest, record.canonical_manifest);
+    assert_eq!(restored.validation_event_id, record.validation_event_id);
+    assert!(restored.manifest_uploaded);
+    assert_eq!(
+        reopened.pending_callbacks().unwrap()[0].event_id,
+        validation_event_id
+    );
+}
+
+#[tokio::test]
 async fn docker_launch_intent_is_proof_gated_stable_and_durable() {
     let directory = tempdir().unwrap();
     let path = state_path(directory.path());
@@ -918,7 +1048,8 @@ async fn v4_launch_rows_migrate_without_inventing_missing_identity_or_deadline()
              ALTER TABLE container_launches DROP COLUMN workspace_identity;
              DROP INDEX run_records_expiration_idx;
              ALTER TABLE run_records DROP COLUMN expires_at_ms;
-             DELETE FROM schema_migrations WHERE version IN (5, 6, 7);
+             DROP TABLE publication_artifacts;
+             DELETE FROM schema_migrations WHERE version IN (5, 6, 7, 8);
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -1947,7 +2078,15 @@ fn schema_v2_callback_outbox_migrates_retry_state_without_losing_rows() {
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
+    let publication_table: String = connection
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'publication_artifacts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(publication_table, "publication_artifacts");
     let columns: Vec<String> = connection
         .prepare("PRAGMA table_info(callback_outbox)")
         .unwrap()
