@@ -218,9 +218,10 @@ impl DockerSupervisor {
             .execution_descriptor(run_id)
             .map_err(|_| SupervisorError::StateUnavailable)?
             .ok_or(SupervisorError::AuthorizationRejected)?;
-        if descriptor.workload_kind != launch.workload_kind {
+        if let Err(error) = validate_resume_workload(descriptor.workload_kind, launch.workload_kind)
+        {
             self.mark_manual_review_checked(run_id)?;
-            return Err(SupervisorError::UnsupportedWorkload);
+            return Err(error);
         }
         if launch.container_id.is_some()
             && !matches!(
@@ -1776,11 +1777,22 @@ fn ensure_workload_supported(workload_kind: WorkloadKind) -> Result<(), Supervis
     }
 }
 
+fn validate_resume_workload(
+    descriptor_kind: WorkloadKind,
+    launch_kind: WorkloadKind,
+) -> Result<(), SupervisorError> {
+    if descriptor_kind != launch_kind {
+        return Err(SupervisorError::UnsupportedWorkload);
+    }
+    ensure_workload_supported(launch_kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ensure_workload_supported, outcome_from_launch, safe_worker_environment,
         supports_required_resource_controls, terminal_callback, unix_nanos_to_millis,
+        validate_resume_workload,
     };
     use bollard::models::SystemInfo;
     use fossil_core::execution::SyntheticScenario;
@@ -1794,6 +1806,22 @@ mod tests {
             Err(super::SupervisorError::UnsupportedWorkload)
         );
         assert_eq!(ensure_workload_supported(WorkloadKind::Synthetic), Ok(()));
+    }
+
+    #[test]
+    fn resume_requires_matching_supported_workload() {
+        assert_eq!(
+            validate_resume_workload(WorkloadKind::Synthetic, WorkloadKind::Synthetic),
+            Ok(())
+        );
+        assert_eq!(
+            validate_resume_workload(WorkloadKind::PiCodingV1, WorkloadKind::PiCodingV1),
+            Err(super::SupervisorError::UnsupportedWorkload)
+        );
+        assert_eq!(
+            validate_resume_workload(WorkloadKind::PiCodingV1, WorkloadKind::Synthetic),
+            Err(super::SupervisorError::UnsupportedWorkload)
+        );
     }
 
     fn pi_launch_with_outcome(outcome_class: &str) -> ContainerLaunchRecord {
