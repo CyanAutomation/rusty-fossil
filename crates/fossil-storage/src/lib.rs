@@ -2768,10 +2768,11 @@ impl SqliteStore {
         let run = load_run(&transaction, run_id)?;
         let record = load_publication_artifact(&transaction, run_id)?
             .ok_or(StoreError::PublicationArtifactNotReady)?;
+        let now = now_ms();
         if run.worker_id != worker_id
             || run.claim_callback_id != Some(claim_callback_id)
             || run.lifecycle_state != LocalLifecycleState::ExecutionActive
-            || run.expires_at_ms <= now_ms()
+            || run.expires_at_ms <= now
             || record.worker_id != worker_id
             || record.claim_callback_id != claim_callback_id
             || !record.manifest_uploaded
@@ -2804,11 +2805,11 @@ impl SqliteStore {
                 claim_callback_id,
                 stage: Some("validation".to_owned()),
                 step: Some("publication_manifest".to_owned()),
-                timestamp_ms: now_ms(),
+                timestamp_ms: now,
                 payload,
             },
         );
-        let result = insert_callback(&transaction, &callback, now_ms())?;
+        let result = insert_callback(&transaction, &callback, now)?;
         transaction.commit()?;
         Ok(result)
     }

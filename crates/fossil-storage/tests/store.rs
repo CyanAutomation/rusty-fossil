@@ -549,12 +549,23 @@ async fn publication_artifact_and_validation_event_identity_survive_restart() {
     let CallbackPayload::Event {
         payload,
         event_type,
+        timestamp_ms,
         ..
     } = &pending[0].payload
     else {
         panic!("expected the validation evidence callback");
     };
     assert_eq!(*event_type, OperationalEventType::ValidationCompleted);
+    let (created_at_ms, updated_at_ms): (i64, i64) = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT created_at_ms, updated_at_ms FROM callback_outbox WHERE event_id = ?1",
+            [validation_event_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(*timestamp_ms, created_at_ms);
+    assert_eq!(*timestamp_ms, updated_at_ms);
     assert_eq!(
         payload["publicationEvidence"]["artifactId"],
         artifact_id.to_string()

@@ -123,7 +123,7 @@ pub async fn build_artifact(
     let base_ref = workspace.authorized_git_ref().to_owned();
     let base_sha = workspace.resolved_commit().to_owned();
     validate_base_ref(&base_ref)?;
-    if base_sha.len() != 40
+    if !matches!(base_sha.len(), 40 | 64)
         || !base_sha
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
@@ -747,6 +747,68 @@ mod tests {
             canonicalize(&serde_json::to_value(&artifact.artifact).unwrap()).unwrap(),
             artifact.canonical_json
         );
+    }
+
+    #[tokio::test]
+    async fn builds_manifest_from_sha256_repository() {
+        let temp = tempdir().unwrap();
+        let repo_root = temp.path().join("repo");
+        let workspaces = temp.path().join("workspaces");
+        std::fs::create_dir(&repo_root).unwrap();
+        std::fs::create_dir(&workspaces).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&workspaces, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        git(&repo_root, &["init", "--quiet", "--object-format=sha256"]);
+        git(&repo_root, &["config", "user.name", "Fixture"]);
+        git(
+            &repo_root,
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        std::fs::write(repo_root.join("README.md"), "Base text.\n").unwrap();
+        git(&repo_root, &["add", "."]);
+        git(&repo_root, &["commit", "--quiet", "-m", "base"]);
+        let base_sha = git(&repo_root, &["rev-parse", "HEAD"]);
+        assert_eq!(base_sha.len(), 64);
+        git(&repo_root, &["remote", "add", "origin", REPOSITORY_URL]);
+
+        let policy = RepositoryPolicy::new(&workspaces, [REPOSITORY_URL]).unwrap();
+        let identity = WorkspaceIdentity::new();
+        let workspace_path = policy.workspace_path(&identity);
+        git(
+            &repo_root,
+            &[
+                "clone",
+                "--quiet",
+                "--local",
+                ".",
+                workspace_path.to_str().unwrap(),
+            ],
+        );
+        git(
+            &workspace_path,
+            &["config", "--local", "remote.origin.url", REPOSITORY_URL],
+        );
+        std::fs::write(workspace_path.join("README.md"), "Updated text.\n").unwrap();
+        let workspace = policy
+            .restore_prepared_workspace(identity, REPOSITORY_URL, "main", &base_sha)
+            .await
+            .unwrap();
+
+        let artifact = build_artifact(
+            &policy,
+            &workspace,
+            v7("019a6000-0000-7000-8000-000000000003"),
+            v7("019a6000-0000-7000-8000-000000000002"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(artifact.artifact.base_sha, base_sha);
     }
 
     #[test]
