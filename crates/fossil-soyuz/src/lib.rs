@@ -11,9 +11,11 @@ use std::time::Duration;
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
+use uuid::Uuid;
 
 const MAX_RESPONSE_BYTES: usize = 96 * 1024;
 const MAX_EVENT_BYTES: usize = 12 * 1024;
+const MAX_PUBLICATION_MANIFEST_UPLOAD_BYTES: usize = 9 * 1024 * 1024;
 
 pub use fossil_core::contract::OperationalEventType;
 
@@ -137,6 +139,18 @@ impl SoyuzClient {
             .header(reqwest::header::ACCEPT, "application/json")
     }
 
+    fn fenced_request(
+        &self,
+        method: Method,
+        path: &str,
+        worker_id: &WorkerId,
+        claim_callback_id: ClaimCallbackId,
+    ) -> RequestBuilder {
+        self.request(method, path)
+            .header("X-Soyuz-Worker-Id", worker_id.as_str())
+            .header("X-Soyuz-Claim-Callback-Id", claim_callback_id.to_string())
+    }
+
     async fn send<T: DeserializeOwned>(
         &self,
         request: RequestBuilder,
@@ -233,6 +247,170 @@ impl SoyuzClient {
             claim_callback_id: authorization.claim_callback_id(),
         })
     }
+
+    /// Upload the exact canonical artifact object under the active Soyuz claim.
+    /// Retries must reuse this artifact ID and the identical byte vector.
+    pub async fn upload_publication_manifest(
+        &self,
+        run_id: RunId,
+        worker_id: &WorkerId,
+        claim_callback_id: ClaimCallbackId,
+        artifact_id: Uuid,
+        canonical_manifest: Vec<u8>,
+    ) -> Result<PublicationManifestReceipt, SoyuzClientError> {
+        if artifact_id.get_version_num() != 7
+            || canonical_manifest.is_empty()
+            || canonical_manifest.len() > MAX_PUBLICATION_MANIFEST_UPLOAD_BYTES
+        {
+            return Err(SoyuzClientError::InvalidRequest);
+        }
+        let expected_size = canonical_manifest.len();
+        let path = Self::run_path(run_id, &format!("/publication-manifests/{artifact_id}"));
+        let request = self
+            .fenced_request(Method::PUT, &path, worker_id, claim_callback_id)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            )
+            .body(canonical_manifest);
+        let (receipt, _request_id): (PublicationManifestReceipt, String) =
+            self.send(request).await?;
+        if receipt.run_id != run_id
+            || receipt.artifact_id != artifact_id
+            || receipt.size != expected_size
+            || receipt.artifact_digest.len() != "sha256:".len() + 64
+            || !receipt
+                .artifact_digest
+                .strip_prefix("sha256:")
+                .is_some_and(|digest| {
+                    digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                })
+        {
+            return Err(SoyuzClientError::Protocol);
+        }
+        Ok(receipt)
+    }
+
+    /// Register an immutable claim-fenced publication intent in Soyuz.
+    /// Kirisame publication itself is performed only by Soyuz.
+    pub async fn register_publication_intent(
+        &self,
+        run_id: RunId,
+        worker_id: &WorkerId,
+        claim_callback_id: ClaimCallbackId,
+        intent: PublicationIntentRequest,
+    ) -> Result<PublicationIntentReceipt, SoyuzClientError> {
+        intent.validate()?;
+        let path = Self::run_path(run_id, "/publication-intents");
+        let request = self
+            .fenced_request(Method::POST, &path, worker_id, claim_callback_id)
+            .json(&intent.body());
+        let (receipt, _request_id): (PublicationIntentReceipt, String) = self.send(request).await?;
+        if receipt.run_id != run_id
+            || receipt.artifact_digest != intent.artifact_digest
+            || receipt.mode != intent.mode
+            || receipt.publication_id.get_version_num() != 7
+        {
+            return Err(SoyuzClientError::Protocol);
+        }
+        Ok(receipt)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublicationMode {
+    Branch,
+    Pr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationIntentRequest {
+    pub artifact_id: Uuid,
+    pub artifact_digest: String,
+    pub mode: PublicationMode,
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
+impl PublicationIntentRequest {
+    fn validate(&self) -> Result<(), SoyuzClientError> {
+        let valid_digest = self
+            .artifact_digest
+            .strip_prefix("sha256:")
+            .is_some_and(|value| {
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            });
+        let valid_pr_fields = match self.mode {
+            PublicationMode::Pr => {
+                self.title.as_ref().is_some_and(|title| {
+                    !title.trim().is_empty()
+                        && title.len() <= 200
+                        && !title.chars().any(char::is_control)
+                }) && self
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body.len() <= 10_000 && !body.chars().any(char::is_control))
+            }
+            PublicationMode::Branch => self.title.is_none() && self.body.is_none(),
+        };
+        if self.artifact_id.get_version_num() != 7 || !valid_digest || !valid_pr_fields {
+            return Err(SoyuzClientError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    fn body(&self) -> PublicationIntentBody<'_> {
+        PublicationIntentBody {
+            contract_version: ContractVersion::V1,
+            artifact_id: self.artifact_id,
+            artifact_digest: &self.artifact_digest,
+            mode: self.mode,
+            title: self.title.as_deref(),
+            body: self.body.as_deref(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PublicationIntentBody<'a> {
+    #[serde(rename = "contractVersion")]
+    contract_version: ContractVersion,
+    #[serde(rename = "artifactId")]
+    artifact_id: Uuid,
+    #[serde(rename = "artifactDigest")]
+    artifact_digest: &'a str,
+    mode: PublicationMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationManifestReceipt {
+    pub artifact_id: Uuid,
+    pub run_id: RunId,
+    pub artifact_digest: String,
+    pub size: usize,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationIntentReceipt {
+    pub publication_id: Uuid,
+    pub run_id: RunId,
+    pub state: String,
+    pub mode: PublicationMode,
+    pub artifact_digest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -783,6 +961,21 @@ pub trait SoyuzApi: Send + Sync {
         &self,
         callback: CancelledCallback,
     ) -> Result<CallbackDeliveryAuthorization, SoyuzClientError>;
+    async fn upload_publication_manifest(
+        &self,
+        run_id: RunId,
+        worker_id: &WorkerId,
+        claim_callback_id: ClaimCallbackId,
+        artifact_id: Uuid,
+        canonical_manifest: Vec<u8>,
+    ) -> Result<PublicationManifestReceipt, SoyuzClientError>;
+    async fn register_publication_intent(
+        &self,
+        run_id: RunId,
+        worker_id: &WorkerId,
+        claim_callback_id: ClaimCallbackId,
+        intent: PublicationIntentRequest,
+    ) -> Result<PublicationIntentReceipt, SoyuzClientError>;
 }
 
 #[async_trait]
@@ -941,6 +1134,36 @@ impl SoyuzApi for SoyuzClient {
             callback.callback_id,
             "cancelled",
         ))
+    }
+
+    async fn upload_publication_manifest(
+        &self,
+        run_id: RunId,
+        worker_id: &WorkerId,
+        claim_callback_id: ClaimCallbackId,
+        artifact_id: Uuid,
+        canonical_manifest: Vec<u8>,
+    ) -> Result<PublicationManifestReceipt, SoyuzClientError> {
+        SoyuzClient::upload_publication_manifest(
+            self,
+            run_id,
+            worker_id,
+            claim_callback_id,
+            artifact_id,
+            canonical_manifest,
+        )
+        .await
+    }
+
+    async fn register_publication_intent(
+        &self,
+        run_id: RunId,
+        worker_id: &WorkerId,
+        claim_callback_id: ClaimCallbackId,
+        intent: PublicationIntentRequest,
+    ) -> Result<PublicationIntentReceipt, SoyuzClientError> {
+        SoyuzClient::register_publication_intent(self, run_id, worker_id, claim_callback_id, intent)
+            .await
     }
 }
 

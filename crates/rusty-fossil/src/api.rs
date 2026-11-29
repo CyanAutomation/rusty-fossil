@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, ReadinessReport};
+use crate::config::{AppConfig, ReadinessReport, RuntimeStatus};
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -19,6 +19,7 @@ pub struct ApiState {
     config: Arc<AppConfig>,
     store: SqliteStore,
     metrics: Arc<ApiMetrics>,
+    runtime_status: RuntimeStatus,
 }
 
 #[derive(Default)]
@@ -34,16 +35,23 @@ impl ApiState {
             config: Arc::new(config),
             store,
             metrics: Arc::new(ApiMetrics::default()),
+            runtime_status: RuntimeStatus::default(),
         }
+    }
+
+    pub fn with_runtime_status(mut self, runtime_status: RuntimeStatus) -> Self {
+        self.runtime_status = runtime_status;
+        self
     }
 
     fn readiness(&self) -> ReadinessReport {
         let state_store_ready = self.store.run_count().is_ok();
         let recovery_backlog_healthy = self.store.recovery_backlog_available().unwrap_or(false);
-        let mut report = self.config.readiness_report_with_state(
+        let mut report = self.config.readiness_report_with_runtime(
             state_store_ready,
             recovery_backlog_healthy,
             None,
+            self.runtime_status,
         );
         if let Ok(outbox) = self.store.callback_outbox_status() {
             report.outbox_backpressured = outbox.intake_backpressured;
@@ -83,6 +91,11 @@ struct ReadyResponse {
     production_coding_execution_ready: bool,
     senku_configured: bool,
     senku_advisory_healthy: Option<bool>,
+    runtime_coordinator_active: bool,
+    recovery_active: bool,
+    callback_replay_active: bool,
+    queue_intake_active: bool,
+    supervisor_ipc_configured: bool,
     missing_dependencies: Vec<String>,
     limitations: Vec<String>,
 }
@@ -107,6 +120,11 @@ impl From<ReadinessReport> for ReadyResponse {
             production_coding_execution_ready: report.production_coding_execution_ready,
             senku_configured: report.senku_configured,
             senku_advisory_healthy: report.senku_advisory_healthy,
+            runtime_coordinator_active: report.runtime_coordinator_active,
+            recovery_active: report.recovery_active,
+            callback_replay_active: report.callback_replay_active,
+            queue_intake_active: report.queue_intake_active,
+            supervisor_ipc_configured: report.supervisor_ipc_configured,
             missing_dependencies: report.missing_dependencies,
             limitations: report.limitations,
         }

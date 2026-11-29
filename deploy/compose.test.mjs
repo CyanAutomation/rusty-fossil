@@ -11,6 +11,7 @@ const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "rusty-fossil-compose-"));
   const soyuzToken = join(temporaryDirectory, "soyuz-token");
+  const cloudflareQueueToken = join(temporaryDirectory, "cloudflare-queue-token");
   const ipcToken = join(temporaryDirectory, "ipc-token");
   const senkuToken = join(temporaryDirectory, "senku-token");
   const gatewayToken = join(temporaryDirectory, "gateway-token");
@@ -22,6 +23,7 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
 
   try {
     writeFileSync(soyuzToken, "synthetic-soyuz-token\n", { mode: 0o400 });
+    writeFileSync(cloudflareQueueToken, "synthetic-cloudflare-queue-token\n", { mode: 0o400 });
     writeFileSync(ipcToken, "synthetic-ipc-token-01234567890123456789\n", { mode: 0o400 });
     writeFileSync(senkuToken, "synthetic-senku-token\n", { mode: 0o400 });
     writeFileSync(gatewayToken, "synthetic-gateway-token-abcdefghijklmnopqrstuvwxyz\n", {
@@ -34,6 +36,7 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
     writeFileSync(gatewayTlsKey, "synthetic-tls-private-key\n", { mode: 0o400 });
     for (const path of [
       soyuzToken,
+      cloudflareQueueToken,
       ipcToken,
       senkuToken,
       gatewayToken,
@@ -61,6 +64,9 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
         "SOYUZ_API_ORIGIN=https://soyuz.example.test",
         "SOYUZ_WORKER_ID=compose-test-worker",
         `SOYUZ_WORKER_API_TOKEN_HOST_FILE=${soyuzToken}`,
+        "RUSTY_FOSSIL_CONTROLLED_QUEUE_ID=isolated-test-queue",
+        "CLOUDFLARE_ACCOUNT_ID=synthetic-account",
+        `CLOUDFLARE_QUEUE_TOKEN_HOST_FILE=${cloudflareQueueToken}`,
         `FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE=${ipcToken}`,
         `FOSSIL_GATEWAY_AUTH_TOKEN_HOST_FILE=${gatewayToken}`,
         `FOSSIL_GATEWAY_SIGNING_KEY_HOST_FILE=${gatewaySigningKey}`,
@@ -97,6 +103,7 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
 
     assert.ok(controller, "controller service is configured");
     assert.ok(supervisor, "supervisor service is configured");
+    assert.equal(controller.environment.RUSTY_FOSSIL_QUEUE_INTAKE, "paused");
     assert.equal(supervisor.depends_on["rusty-fossil"].condition, "service_started");
     assert.equal(controller.user, "64001:64001");
     assert.equal(supervisor.user, "64001:64001");
@@ -107,6 +114,12 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
         (volume) => volume.source === hostStateDirectory && volume.target === "/var/lib/rusty-fossil",
       ),
       "controller must use the durable shared state directory",
+    );
+    assert.ok(
+      controller.volumes.some(
+        (volume) => volume.source === join(temporaryDirectory, "runtime") && volume.target === "/run/rusty-fossil",
+      ),
+      "controller must mount the private IPC directory",
     );
     assert.ok(
       supervisor.volumes.some(
@@ -124,15 +137,14 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
       1,
       "supervisor must receive exactly one Docker socket mount",
     );
-    assert.equal(
-      Boolean(controller.secrets?.some((secret) => secret.source === "soyuz_worker_api_token")),
-      false,
-      "controller must not receive the supervisor's Soyuz token",
-    );
+    assert.ok(controller.secrets.some((secret) => secret.source === "soyuz_worker_api_token"));
+    assert.ok(controller.secrets.some((secret) => secret.source === "fossil_supervisor_ipc_token"));
     assert.ok(supervisor.secrets.some((secret) => secret.source === "soyuz_worker_api_token"));
     assert.ok(supervisor.secrets.some((secret) => secret.source === "fossil_supervisor_ipc_token"));
     assert.ok(Object.hasOwn(controller.networks, "controller_internal"));
     assert.equal(config.networks.controller_internal.internal, true);
+    assert.ok(Object.hasOwn(controller.networks, "controller_egress"));
+    assert.notEqual(config.networks.controller_egress.internal, true);
     assert.ok(Object.hasOwn(supervisor.networks, "supervisor_egress"));
     assert.notEqual(config.networks.supervisor_egress.internal, true);
     assert.equal(controller.ports[0].host_ip, "127.0.0.1");
@@ -142,6 +154,31 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
     assert.equal(supervisor.read_only, true);
     assert.equal(controller.restart, "unless-stopped");
     assert.equal(supervisor.restart, "unless-stopped");
+
+    const controlledRendered = execFileSync(
+      "docker",
+      [
+        "compose",
+        "--project-directory",
+        repositoryRoot,
+        "--env-file",
+        envFile,
+        "-f",
+        join(repositoryRoot, "docker-compose.yml"),
+        "-f",
+        join(repositoryRoot, "docker-compose.controlled.yml"),
+        "config",
+        "--format",
+        "json",
+      ],
+      { cwd: repositoryRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const controlledConfig = JSON.parse(controlledRendered);
+    const controlledController = controlledConfig.services["rusty-fossil"];
+    assert.equal(controlledController.environment.RUSTY_FOSSIL_QUEUE_INTAKE, "controlled");
+    assert.equal(controlledController.environment.RUSTY_FOSSIL_CONTROLLED_QUEUE_ID, "isolated-test-queue");
+    assert.ok(controlledController.secrets.some((secret) => secret.source === "cloudflare_queue_token"));
+    assert.equal(controlledConfig.secrets.cloudflare_queue_token.file, cloudflareQueueToken);
 
     const senkuOverlayRendered = execFileSync(
       "docker",

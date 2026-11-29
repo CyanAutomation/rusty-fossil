@@ -442,6 +442,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fossil-publication"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "fossil-core",
+ "fossil-workspace",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "unicode-normalization",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "fossil-queue"
 version = "0.1.0"
 dependencies = [
@@ -486,6 +505,7 @@ dependencies = [
  "time",
  "tokio",
  "url",
+ "uuid",
  "wiremock",
 ]
 
@@ -495,6 +515,7 @@ version = "0.1.0"
 dependencies = [
  "fossil-core",
  "fossil-soyuz",
+ "ring",
  "rusqlite",
  "secrecy",
  "serde",
@@ -541,6 +562,8 @@ name = "fossil-workspace"
 version = "0.1.0"
 dependencies = [
  "fossil-core",
+ "libc",
+ "ring",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -1925,6 +1948,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "untrusted"

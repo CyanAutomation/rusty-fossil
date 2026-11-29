@@ -1,12 +1,13 @@
 use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_soyuz::{
-    CompletedCallback, OperationalEvent, SoyuzApi, SoyuzClient, SoyuzClientConfig,
-    SoyuzClientError, SoyuzRunRead, StartAuthorizationSource, StartedRequest, WorkerClaimRequest,
+    CompletedCallback, OperationalEvent, PublicationIntentRequest, PublicationMode, SoyuzApi,
+    SoyuzClient, SoyuzClientConfig, SoyuzClientError, SoyuzRunRead, StartAuthorizationSource,
+    StartedRequest, WorkerClaimRequest,
 };
 use secrecy::SecretString;
 use serde_json::json;
 use std::time::Duration;
-use wiremock::matchers::{body_json, header, method, path};
+use wiremock::matchers::{body_json, body_string, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "../../../tests/support/http_faults.rs"]
@@ -16,6 +17,7 @@ const RUN_ID: &str = "f8a0c4c5-d628-7b93-a7cf-4b4629a28853";
 const WORKER_ID: &str = "fossil-host-01";
 const CLAIM_ID: &str = "d744c5a2-1d8f-4a2e-bc4d-6813d6fc0133";
 const EVENT_ID: &str = "15870068-6723-4b70-9e9f-53b8271e032d";
+const ARTIFACT_ID: &str = "019a6000-0000-7000-8000-000000000003";
 const TOKEN: &str = "secret-worker-token";
 
 fn run_id() -> RunId {
@@ -107,6 +109,102 @@ async fn claim_request_uses_stable_worker_and_claim_fencing_identifiers() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn publication_manifest_upload_preserves_bytes_and_claim_fencing() {
+    let server = MockServer::start().await;
+    let manifest = b"{\"a\":1}";
+    let digest = format!("sha256:{}", "a".repeat(64));
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "/v1/worker/runs/{RUN_ID}/publication-manifests/{ARTIFACT_ID}"
+        )))
+        .and(header("authorization", format!("Bearer {TOKEN}")))
+        .and(header("x-soyuz-worker-id", WORKER_ID))
+        .and(header("x-soyuz-claim-callback-id", CLAIM_ID))
+        .and(header("content-type", "application/json; charset=utf-8"))
+        .and(body_string("{\"a\":1}"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "data": {
+                "artifactId": ARTIFACT_ID,
+                "runId": RUN_ID,
+                "artifactDigest": digest,
+                "size": manifest.len(),
+                "expiresAt": "2027-01-01T00:00:00.000Z"
+            },
+            "requestId": "request-manifest"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = SoyuzClient::new(client_config(&server, Duration::from_secs(1))).unwrap();
+    let receipt = client
+        .upload_publication_manifest(
+            run_id(),
+            &worker_id(),
+            claim_id(),
+            uuid::Uuid::parse_str(ARTIFACT_ID).unwrap(),
+            manifest.to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.artifact_id.to_string(), ARTIFACT_ID);
+    assert_eq!(receipt.size, manifest.len());
+}
+
+#[tokio::test]
+async fn publication_intent_is_registered_only_through_claim_fenced_soyuz_route() {
+    let server = MockServer::start().await;
+    let digest = format!("sha256:{}", "b".repeat(64));
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/v1/worker/runs/{RUN_ID}/publication-intents"
+        )))
+        .and(header("authorization", format!("Bearer {TOKEN}")))
+        .and(header("x-soyuz-worker-id", WORKER_ID))
+        .and(header("x-soyuz-claim-callback-id", CLAIM_ID))
+        .and(body_json(json!({
+            "contractVersion": "1",
+            "artifactId": ARTIFACT_ID,
+            "artifactDigest": digest,
+            "mode": "pr",
+            "title": "Improve the example service",
+            "body": "Add a safe text change."
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "data": {
+                "publicationId": "019a6000-0000-7000-8000-000000000001",
+                "runId": RUN_ID,
+                "state": "authorized",
+                "mode": "pr",
+                "artifactDigest": digest
+            },
+            "requestId": "request-intent"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = SoyuzClient::new(client_config(&server, Duration::from_secs(1))).unwrap();
+    let receipt = client
+        .register_publication_intent(
+            run_id(),
+            &worker_id(),
+            claim_id(),
+            PublicationIntentRequest {
+                artifact_id: uuid::Uuid::parse_str(ARTIFACT_ID).unwrap(),
+                artifact_digest: digest,
+                mode: PublicationMode::Pr,
+                title: Some("Improve the example service".to_owned()),
+                body: Some("Add a safe text change.".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.run_id, run_id());
+    assert_eq!(receipt.mode, PublicationMode::Pr);
 }
 
 #[tokio::test]

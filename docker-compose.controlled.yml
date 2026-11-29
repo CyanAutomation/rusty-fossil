@@ -1,0 +1,15 @@
+# Opt-in overlay for a separately provisioned isolated test Queue.
+# The primary Compose file remains paused and has no Queue credential mount.
+services:
+  rusty-fossil:
+    environment:
+      RUSTY_FOSSIL_QUEUE_INTAKE: controlled
+      RUSTY_FOSSIL_CONTROLLED_QUEUE_ID: ${RUSTY_FOSSIL_CONTROLLED_QUEUE_ID:?Set the isolated test Queue ID}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:?Set the Cloudflare account ID}
+      CLOUDFLARE_QUEUE_TOKEN_FILE: /run/secrets/cloudflare_queue_token
+    secrets:
+      - cloudflare_queue_token
+
+secrets:
+  cloudflare_queue_token:
+    file: ${CLOUDFLARE_QUEUE_TOKEN_HOST_FILE:?Create the scoped Cloudflare Queue token file}

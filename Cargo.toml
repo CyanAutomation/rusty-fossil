@@ -8,6 +8,7 @@ members = [
     "crates/fossil-supervisor",
     "crates/fossil-workspace",
     "crates/fossil-gateway",
+    "crates/fossil-publication",
     "crates/fossil-synthetic-worker",
     "crates/rusty-fossil",
 ]
@@ -30,6 +31,7 @@ fossil-senku = { path = "crates/fossil-senku" }
 fossil-queue = { path = "crates/fossil-queue" }
 fossil-storage = { path = "crates/fossil-storage" }
 fossil-supervisor = { path = "crates/fossil-supervisor" }
+fossil-workspace = { path = "crates/fossil-workspace" }
 bollard = { version = "=0.21.1", default-features = false, features = ["http", "pipe"] }
 futures-util = "0.3"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
@@ -49,6 +51,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = { version = "2", features = ["serde"] }
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 
 [profile.release]

@@ -1,11 +1,15 @@
 use axum::serve;
 use clap::Parser;
+use fossil_queue::CloudflareQueueClient;
 use fossil_storage::SqliteStore;
 use rusty_fossil::api::{ApiState, router};
-use rusty_fossil::config::AppConfig;
+use rusty_fossil::config::{AppConfig, QueueIntakeMode, RuntimeStatus};
+use rusty_fossil::coordinator::AuthorizationCoordinator;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -39,12 +43,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let store = SqliteStore::open(config.state_dir.join("fossil.sqlite3"))?;
+
+    let (shutdown_sender, shutdown_receiver) = watch::channel(false);
+    let mut runtime_tasks = Vec::new();
+    let mut runtime_status = RuntimeStatus::default();
+    let soyuz = config.soyuz_client()?;
+    let worker_id = config.worker_id.clone();
+    if let (Some(soyuz), Some(worker_id)) = (soyuz, worker_id) {
+        let mut coordinator =
+            AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id);
+        if let Some(supervisor) = config.supervisor_client()? {
+            coordinator = coordinator.with_supervisor_client(supervisor);
+        }
+        if let Some(senku) = config.senku_client()? {
+            coordinator = coordinator.with_decision_service(Arc::new(senku));
+        }
+        let coordinator = Arc::new(coordinator);
+        runtime_status.coordinator_active = true;
+        runtime_status.recovery_active = true;
+        runtime_status.callback_replay_active = true;
+
+        runtime_tasks.push(tokio::spawn(
+            Arc::clone(&coordinator)
+                .run_recovery(config.polling_interval, shutdown_receiver.clone()),
+        ));
+        tracing::info!(
+            queue_intake = "paused",
+            recovery = "active",
+            callback_replay = "active",
+            "authorized runtime recovery started"
+        );
+
+        if config.queue_intake_mode == QueueIntakeMode::Controlled {
+            let queue_config = config
+                .cloudflare_queue_config()?
+                .expect("controlled mode validates complete Queue configuration");
+            let queue = CloudflareQueueClient::new(queue_config)?;
+            runtime_status.queue_intake_active = true;
+            let queue_runtime = Arc::clone(&coordinator);
+            let poll_interval = config.polling_interval;
+            let queue_shutdown = shutdown_receiver.clone();
+            runtime_tasks.push(tokio::spawn(async move {
+                queue_runtime
+                    .run_queue(&queue, poll_interval, queue_shutdown)
+                    .await;
+            }));
+            tracing::warn!(
+                queue_intake = "controlled",
+                "controlled Queue intake is enabled; verify this is an isolated test Queue"
+            );
+        }
+    } else {
+        tracing::warn!(
+            queue_intake = "paused",
+            recovery = "inactive",
+            callback_replay = "inactive",
+            "authorized runtime is not configured; diagnostics service only"
+        );
+    }
+
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(address = %config.bind, "diagnostic service listening");
 
-    serve(listener, router(ApiState::new(config, store)))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let signal_sender = shutdown_sender.clone();
+    let server_result = serve(
+        listener,
+        router(ApiState::new(config, store).with_runtime_status(runtime_status)),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = signal_sender.send(true);
+    })
+    .await;
+    let _ = shutdown_sender.send(true);
+    for task in runtime_tasks {
+        if let Err(error) = task.await {
+            tracing::error!(error = %error, "runtime task stopped unexpectedly");
+        }
+    }
+    server_result?;
     Ok(())
 }
 

@@ -1,6 +1,8 @@
 use fossil_core::ids::WorkerId;
 use fossil_queue::CloudflareQueueConfig;
 use fossil_senku::{SenkuClient, SenkuClientConfig};
+use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
+use fossil_supervisor::SupervisorIpcClient;
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
 use std::fmt;
@@ -27,6 +29,24 @@ pub enum ConfigError {
 pub enum DeploymentMode {
     Development,
     Production,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueIntakeMode {
+    /// Recovery and callback replay may run, but no new Queue leases are pulled.
+    Paused,
+    /// Explicitly enabled for an operator-controlled, isolated Queue.
+    Controlled,
+}
+
+impl QueueIntakeMode {
+    fn parse(value: Option<&str>) -> Result<Self, ConfigError> {
+        match value.unwrap_or("paused") {
+            "paused" => Ok(Self::Paused),
+            "controlled" => Ok(Self::Controlled),
+            _ => Err(ConfigError::InvalidValue("RUSTY_FOSSIL_QUEUE_INTAKE")),
+        }
+    }
 }
 
 impl DeploymentMode {
@@ -87,11 +107,15 @@ pub struct AppConfig {
     pub worker_api_token: Option<SecretString>,
     pub cloudflare_account_id: Option<String>,
     pub cloudflare_queue_id: Option<String>,
+    pub controlled_queue_id: Option<String>,
     pub cloudflare_queue_token: Option<SecretString>,
     pub cloudflare_queue_visibility_timeout_ms: u32,
     pub worker_id: Option<WorkerId>,
     pub senku_api_origin: Option<Url>,
     pub senku_api_token: Option<SecretString>,
+    pub supervisor_socket_path: Option<PathBuf>,
+    pub supervisor_ipc_token_file: Option<PathBuf>,
+    pub queue_intake_mode: QueueIntakeMode,
     pub polling_interval: Duration,
     pub request_timeout: Duration,
     pub state_dir: PathBuf,
@@ -133,6 +157,19 @@ impl fmt::Debug for AppConfig {
                 &self.senku_api_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
+                "supervisor_socket_configured",
+                &self.supervisor_socket_path.is_some(),
+            )
+            .field(
+                "supervisor_ipc_token_file_configured",
+                &self.supervisor_ipc_token_file.is_some(),
+            )
+            .field("queue_intake_mode", &self.queue_intake_mode)
+            .field(
+                "controlled_queue_id_configured",
+                &self.controlled_queue_id.is_some(),
+            )
+            .field(
                 "cloudflare_queue_visibility_timeout_ms",
                 &self.cloudflare_queue_visibility_timeout_ms,
             )
@@ -167,8 +204,21 @@ pub struct ReadinessReport {
     pub production_coding_execution_ready: bool,
     pub senku_configured: bool,
     pub senku_advisory_healthy: Option<bool>,
+    pub runtime_coordinator_active: bool,
+    pub recovery_active: bool,
+    pub callback_replay_active: bool,
+    pub queue_intake_active: bool,
+    pub supervisor_ipc_configured: bool,
     pub missing_dependencies: Vec<String>,
     pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeStatus {
+    pub coordinator_active: bool,
+    pub recovery_active: bool,
+    pub callback_replay_active: bool,
+    pub queue_intake_active: bool,
 }
 
 impl AppConfig {
@@ -206,6 +256,9 @@ impl AppConfig {
         let cloudflare_queue_id = get("CLOUDFLARE_QUEUE_ID")
             .map(|value| parse_resource_id(value, "CLOUDFLARE_QUEUE_ID"))
             .transpose()?;
+        let controlled_queue_id = get("RUSTY_FOSSIL_CONTROLLED_QUEUE_ID")
+            .map(|value| parse_resource_id(value, "RUSTY_FOSSIL_CONTROLLED_QUEUE_ID"))
+            .transpose()?;
         let worker_id = get("SOYUZ_WORKER_ID")
             .map(|value| {
                 WorkerId::parse(value).map_err(|_| ConfigError::InvalidValue("SOYUZ_WORKER_ID"))
@@ -216,6 +269,13 @@ impl AppConfig {
             .transpose()?;
         let senku_api_token =
             read_secret(&values, "SENKU_CLIENT_TOKEN_FILE", "SENKU_CLIENT_TOKEN")?;
+        let supervisor_socket_path = get("RUSTY_FOSSIL_SUPERVISOR_SOCKET").map(PathBuf::from);
+        let supervisor_ipc_token_file =
+            get("RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE").map(PathBuf::from);
+        let queue_intake_mode = QueueIntakeMode::parse(get("RUSTY_FOSSIL_QUEUE_INTAKE"))?;
+        if supervisor_socket_path.is_some() != supervisor_ipc_token_file.is_some() {
+            return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_SUPERVISOR_IPC"));
+        }
         if senku_api_token.as_ref().is_some_and(|token| {
             let token = token.expose_secret();
             !(32..=1_024).contains(&token.len())
@@ -251,23 +311,48 @@ impl AppConfig {
             .parse::<SocketAddr>()
             .map_err(|_| ConfigError::InvalidValue("RUSTY_FOSSIL_BIND"))?;
 
-        Ok(Self {
+        let config = Self {
             mode,
             soyuz_api_origin,
             worker_api_token,
             cloudflare_account_id,
             cloudflare_queue_id,
+            controlled_queue_id,
             cloudflare_queue_token,
             cloudflare_queue_visibility_timeout_ms,
             worker_id,
             senku_api_origin,
             senku_api_token,
+            supervisor_socket_path,
+            supervisor_ipc_token_file,
+            queue_intake_mode,
             polling_interval,
             request_timeout,
             state_dir,
             log_level,
             bind,
-        })
+        };
+        if config.queue_intake_mode == QueueIntakeMode::Controlled {
+            let queue_configured = config.cloudflare_account_id.is_some()
+                && config.controlled_queue_id.is_some()
+                && config.cloudflare_queue_token.is_some();
+            let soyuz_configured = config.soyuz_api_origin.is_some()
+                && config.worker_api_token.is_some()
+                && config.worker_id.is_some();
+            let supervisor_configured = config.supervisor_socket_path.is_some()
+                && config.supervisor_ipc_token_file.is_some();
+            if !(queue_configured && soyuz_configured && supervisor_configured) {
+                return Err(ConfigError::MissingRequiredConfiguration(
+                    "controlled Queue intake requires Soyuz, Cloudflare Queue, worker ID, and authenticated supervisor IPC".to_owned(),
+                ));
+            }
+            if config.controlled_queue_id == config.cloudflare_queue_id {
+                return Err(ConfigError::InvalidValue(
+                    "RUSTY_FOSSIL_CONTROLLED_QUEUE_ID",
+                ));
+            }
+        }
+        Ok(config)
     }
 
     pub fn readiness_report(&self, state_store_ready: bool) -> ReadinessReport {
@@ -275,9 +360,13 @@ impl AppConfig {
     }
 
     pub fn cloudflare_queue_config(&self) -> Result<Option<CloudflareQueueConfig>, ConfigError> {
+        let queue_id = match self.queue_intake_mode {
+            QueueIntakeMode::Paused => self.cloudflare_queue_id.as_ref(),
+            QueueIntakeMode::Controlled => self.controlled_queue_id.as_ref(),
+        };
         let (Some(account_id), Some(queue_id), Some(api_token)) = (
             self.cloudflare_account_id.as_ref(),
-            self.cloudflare_queue_id.as_ref(),
+            queue_id,
             self.cloudflare_queue_token.as_ref(),
         ) else {
             return Ok(None);
@@ -304,17 +393,62 @@ impl AppConfig {
             .map_err(|_| ConfigError::InvalidValue("SENKU_API_CONFIGURATION"))
     }
 
+    pub fn soyuz_client(&self) -> Result<Option<SoyuzClient>, ConfigError> {
+        let (Some(origin), Some(token)) = (&self.soyuz_api_origin, &self.worker_api_token) else {
+            return Ok(None);
+        };
+        let config = SoyuzClientConfig::new(origin.clone(), token.clone(), self.request_timeout)
+            .map_err(|_| ConfigError::InvalidValue("SOYUZ_API_CONFIGURATION"))?;
+        SoyuzClient::new(config)
+            .map(Some)
+            .map_err(|_| ConfigError::InvalidValue("SOYUZ_API_CONFIGURATION"))
+    }
+
+    pub fn supervisor_client(&self) -> Result<Option<SupervisorIpcClient>, ConfigError> {
+        let (Some(socket), Some(token_file)) = (
+            &self.supervisor_socket_path,
+            &self.supervisor_ipc_token_file,
+        ) else {
+            return Ok(None);
+        };
+        if !socket.is_absolute() {
+            return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_SUPERVISOR_SOCKET"));
+        }
+        SupervisorIpcClient::from_token_file(socket, token_file)
+            .map(Some)
+            .map_err(|_| ConfigError::InvalidSecretFile("RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE"))
+    }
+
     pub fn readiness_report_with_state(
         &self,
         state_store_ready: bool,
         recovery_backlog_healthy: bool,
         queue_transport_healthy: Option<bool>,
     ) -> ReadinessReport {
+        self.readiness_report_with_runtime(
+            state_store_ready,
+            recovery_backlog_healthy,
+            queue_transport_healthy,
+            RuntimeStatus::default(),
+        )
+    }
+
+    pub fn readiness_report_with_runtime(
+        &self,
+        state_store_ready: bool,
+        recovery_backlog_healthy: bool,
+        queue_transport_healthy: Option<bool>,
+        runtime: RuntimeStatus,
+    ) -> ReadinessReport {
         let soyuz_configured = self.soyuz_api_origin.is_some()
             && self.worker_api_token.is_some()
             && self.worker_id.is_some();
+        let queue_id_configured = match self.queue_intake_mode {
+            QueueIntakeMode::Paused => self.cloudflare_queue_id.is_some(),
+            QueueIntakeMode::Controlled => self.controlled_queue_id.is_some(),
+        };
         let queue_configured = self.cloudflare_account_id.is_some()
-            && self.cloudflare_queue_id.is_some()
+            && queue_id_configured
             && self.cloudflare_queue_token.is_some();
         let mut missing_dependencies = Vec::new();
         for (configured, name) in [
@@ -325,7 +459,7 @@ impl AppConfig {
                 self.cloudflare_account_id.is_some(),
                 "cloudflare_account_id",
             ),
-            (self.cloudflare_queue_id.is_some(), "cloudflare_queue_id"),
+            (queue_id_configured, "cloudflare_queue_id"),
             (
                 self.cloudflare_queue_token.is_some(),
                 "cloudflare_queue_token",
@@ -338,19 +472,42 @@ impl AppConfig {
         if !state_store_ready {
             missing_dependencies.push("state_store".to_owned());
         }
-        let limitations = vec![
-            "production_queue_intake_disabled".to_owned(),
+        let supervisor_configured =
+            self.supervisor_socket_path.is_some() && self.supervisor_ipc_token_file.is_some();
+        let mut limitations = vec![
             "queue_transport_not_probed".to_owned(),
-            "synthetic_supervisor_not_wired".to_owned(),
+            "production_coding_execution_unavailable".to_owned(),
         ];
+        if !runtime.coordinator_active {
+            limitations.push("runtime_coordinator_inactive".to_owned());
+        }
+        if !runtime.recovery_active {
+            limitations.push("recovery_inactive".to_owned());
+        }
+        if !runtime.callback_replay_active {
+            limitations.push("callback_replay_inactive".to_owned());
+        }
+        if !runtime.queue_intake_active {
+            limitations.push("queue_intake_paused".to_owned());
+        }
+        if !supervisor_configured {
+            limitations.push("synthetic_supervisor_not_wired".to_owned());
+        }
+        if self.queue_intake_mode == QueueIntakeMode::Controlled && !supervisor_configured {
+            missing_dependencies.push("supervisor_ipc".to_owned());
+        }
         let execution_handoff_ready = state_store_ready
             && soyuz_configured
             && queue_configured
+            && runtime.queue_intake_active
+            && supervisor_configured
             && recovery_backlog_healthy
             && queue_transport_healthy == Some(true)
-            && !limitations.contains(&"production_queue_intake_disabled".to_owned());
-        let execution_ready = execution_handoff_ready
-            && !limitations.contains(&"synthetic_supervisor_not_wired".to_owned());
+            && runtime.coordinator_active
+            && runtime.recovery_active
+            && runtime.callback_replay_active
+            && !limitations.contains(&"queue_intake_paused".to_owned());
+        let execution_ready = execution_handoff_ready;
         let ready = state_store_ready && execution_ready;
         ReadinessReport {
             ready,
@@ -370,6 +527,11 @@ impl AppConfig {
             production_coding_execution_ready: false,
             senku_configured: self.senku_api_origin.is_some() && self.senku_api_token.is_some(),
             senku_advisory_healthy: None,
+            runtime_coordinator_active: runtime.coordinator_active,
+            recovery_active: runtime.recovery_active,
+            callback_replay_active: runtime.callback_replay_active,
+            queue_intake_active: runtime.queue_intake_active,
+            supervisor_ipc_configured: supervisor_configured,
             missing_dependencies,
             limitations,
         }
@@ -573,6 +735,7 @@ mod tests {
     fn queue_visibility_timeout_uses_a_bounded_configurable_default() {
         let default = AppConfig::from_pairs([]).unwrap();
         assert_eq!(default.cloudflare_queue_visibility_timeout_ms, 60_000);
+        assert_eq!(default.queue_intake_mode, QueueIntakeMode::Paused);
 
         let configured = AppConfig::from_pairs([(
             "CLOUDFLARE_QUEUE_VISIBILITY_TIMEOUT_MS".to_owned(),
@@ -588,6 +751,82 @@ mod tests {
             Err(ConfigError::InvalidValue(
                 "CLOUDFLARE_QUEUE_VISIBILITY_TIMEOUT_MS"
             ))
+        ));
+    }
+
+    #[test]
+    fn controlled_queue_intake_requires_the_full_authorized_runtime() {
+        assert!(matches!(
+            AppConfig::from_pairs([(
+                "RUSTY_FOSSIL_QUEUE_INTAKE".to_owned(),
+                "controlled".to_owned(),
+            )]),
+            Err(ConfigError::MissingRequiredConfiguration(_))
+        ));
+        assert!(matches!(
+            AppConfig::from_pairs([(
+                "RUSTY_FOSSIL_QUEUE_INTAKE".to_owned(),
+                "production".to_owned(),
+            )]),
+            Err(ConfigError::InvalidValue("RUSTY_FOSSIL_QUEUE_INTAKE"))
+        ));
+
+        let controlled = AppConfig::from_pairs([
+            (
+                "RUSTY_FOSSIL_QUEUE_INTAKE".to_owned(),
+                "controlled".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_CONTROLLED_QUEUE_ID".to_owned(),
+                "isolated-queue".to_owned(),
+            ),
+            (
+                "CLOUDFLARE_QUEUE_ID".to_owned(),
+                "production-queue".to_owned(),
+            ),
+            ("CLOUDFLARE_ACCOUNT_ID".to_owned(), "account-123".to_owned()),
+            (
+                "CLOUDFLARE_QUEUE_TOKEN".to_owned(),
+                "separate-queue-token".to_owned(),
+            ),
+            (
+                "SOYUZ_API_ORIGIN".to_owned(),
+                "https://soyuz.example.test".to_owned(),
+            ),
+            (
+                "SOYUZ_WORKER_ID".to_owned(),
+                "rusty-fossil-agentlab".to_owned(),
+            ),
+            (
+                "SOYUZ_WORKER_API_TOKEN".to_owned(),
+                "soyuz-worker-token-with-more-than-32-chars".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_SOCKET".to_owned(),
+                "/run/rusty-fossil/supervisor.sock".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE".to_owned(),
+                "/run/secrets/ipc-token".to_owned(),
+            ),
+        ])
+        .unwrap();
+        let queue_debug = format!(
+            "{:?}",
+            controlled.cloudflare_queue_config().unwrap().unwrap()
+        );
+        assert!(queue_debug.contains("isolated-queue"));
+        assert!(!queue_debug.contains("production-queue"));
+    }
+
+    #[test]
+    fn supervisor_ipc_configuration_must_be_a_pair() {
+        assert!(matches!(
+            AppConfig::from_pairs([(
+                "RUSTY_FOSSIL_SUPERVISOR_SOCKET".to_owned(),
+                "/run/rusty-fossil/supervisor.sock".to_owned(),
+            )]),
+            Err(ConfigError::InvalidValue("RUSTY_FOSSIL_SUPERVISOR_IPC"))
         ));
     }
 
