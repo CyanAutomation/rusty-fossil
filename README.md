@@ -120,6 +120,12 @@ Set `FOSSIL_SUPERVISOR_IMAGE` to the trusted synthetic worker in the fixed GHCR 
 
 This layout does not make Pi execution ready. The supervisor still accepts only the fixed synthetic workload, and no broker token issuance, worker network attachment, or Cloudflare egress route/policy is enabled. The dormant Pi Compose overlay is a deployment scaffold, not verified enforcement. Production Queue polling remains disabled. See the [Phase 2C-A operations guide](docs/PHASE-2C-A-OPERATIONS.md) for startup, recovery, rollback and enablement gates.
 
+## Published container image
+
+The [Rusty Fossil image workflow](.github/workflows/publish-rusty-fossil.yml) builds the root `Dockerfile` for `linux/amd64` and `linux/arm64`. Pull requests build both platforms without publishing. Pushes to `main` publish `cyanautomation/rusty-fossil:main`, `:latest`, and a `:sha-*` tag; `v*` tags publish the matching version tag and commit tag. Configure the repository Actions secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with a Docker Hub account and access token that can push to `cyanautomation/rusty-fossil`.
+
+For a host deployment, copy the image digest from the successful workflow run into `.env` as `RUSTY_FOSSIL_IMAGE=cyanautomation/rusty-fossil@sha256:<manifest-digest>`, then run `docker compose pull` and `docker compose up -d --no-build`. Keep the prior digest in the deployment record for rollback.
+
 To rebuild the TypeScript API docs renderer after editing `docs-ui/src/docs.ts`, run `npm ci --ignore-scripts --no-audit --no-fund && npm run build` from `docs-ui/`. CI checks that the generated static bundle is current.
 
 ## Configuration
