@@ -32,6 +32,10 @@ pub struct ExecutionDescriptor {
     pub correlation_id: String,
     pub request_id: String,
     pub request: SoyuzRunRequest,
+    /// Trusted local workload selection. Queue messages never choose this
+    /// value; newly received coding work defaults to Pi.
+    #[serde(default = "default_queue_workload")]
+    pub workload_kind: WorkloadKind,
 }
 
 impl From<&QueueEnvelope> for ExecutionDescriptor {
@@ -43,6 +47,7 @@ impl From<&QueueEnvelope> for ExecutionDescriptor {
             correlation_id: envelope.correlation_id.clone(),
             request_id: envelope.request_id.clone(),
             request: envelope.request.clone(),
+            workload_kind: WorkloadKind::PiCodingV1,
         }
     }
 }
@@ -196,10 +201,15 @@ pub struct ContainerLaunchRecord {
 /// Workload types that the supervisor currently knows how to launch. New
 /// workload kinds must be added explicitly; unknown persisted kinds fail
 /// closed during recovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkloadKind {
     Synthetic,
     PiCodingV1,
+}
+
+fn default_queue_workload() -> WorkloadKind {
+    WorkloadKind::PiCodingV1
 }
 
 impl WorkloadKind {
@@ -1457,7 +1467,9 @@ impl SqliteStore {
             )
             .optional()?;
         if let Some(existing) = existing {
-            if existing != descriptor_json {
+            let existing_descriptor: ExecutionDescriptor = serde_json::from_str(&existing)
+                .map_err(|_| StoreError::InvalidExecutionDescriptor)?;
+            if existing_descriptor != descriptor {
                 return Err(StoreError::ExecutionDescriptorConflict);
             }
             transaction.commit()?;
@@ -1687,6 +1699,28 @@ impl SqliteStore {
             return Err(StoreError::ContainerLaunchAuthorizationMismatch);
         }
 
+        let descriptor_payload: Option<String> = transaction
+            .query_row(
+                "SELECT descriptor_json FROM execution_handoffs WHERE run_id = ?1",
+                [run_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(descriptor_payload) = descriptor_payload else {
+            return Err(StoreError::InvalidExecutionDescriptor);
+        };
+        if descriptor_payload.len() > MAX_EXECUTION_DESCRIPTOR_BYTES {
+            return Err(StoreError::InvalidExecutionDescriptor);
+        }
+        let descriptor: ExecutionDescriptor = serde_json::from_str(&descriptor_payload)
+            .map_err(|_| StoreError::InvalidExecutionDescriptor)?;
+        if descriptor.run_id != run_id
+            || !descriptor.validate()
+            || descriptor.workload_kind != profile.workload_kind
+        {
+            return Err(StoreError::InvalidContainerLaunchResult);
+        }
+
         let slot_owner: Option<String> = transaction
             .query_row(
                 "SELECT run_id FROM execution_slot WHERE slot_id = 1",
@@ -1722,24 +1756,6 @@ impl SqliteStore {
 
         if run.lifecycle_state != LocalLifecycleState::StartAuthorizationPersisted {
             return Err(StoreError::ContainerLaunchAuthorizationMismatch);
-        }
-        let descriptor_payload: Option<String> = transaction
-            .query_row(
-                "SELECT descriptor_json FROM execution_handoffs WHERE run_id = ?1",
-                [run_id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(descriptor_payload) = descriptor_payload else {
-            return Err(StoreError::InvalidExecutionDescriptor);
-        };
-        if descriptor_payload.len() > MAX_EXECUTION_DESCRIPTOR_BYTES {
-            return Err(StoreError::InvalidExecutionDescriptor);
-        }
-        let descriptor: ExecutionDescriptor = serde_json::from_str(&descriptor_payload)
-            .map_err(|_| StoreError::InvalidExecutionDescriptor)?;
-        if descriptor.run_id != run_id || !descriptor.validate() {
-            return Err(StoreError::InvalidExecutionDescriptor);
         }
         if profile.workload_kind == WorkloadKind::PiCodingV1 {
             let request = &descriptor.request;

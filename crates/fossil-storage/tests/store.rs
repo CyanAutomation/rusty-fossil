@@ -215,8 +215,32 @@ fn execution_descriptor() -> ExecutionDescriptor {
     ExecutionDescriptor::from(&envelope)
 }
 
+#[test]
+fn queue_descriptor_selects_pi_and_legacy_descriptor_defaults_to_pi() {
+    let descriptor = execution_descriptor();
+    assert_eq!(
+        descriptor.workload_kind,
+        fossil_storage::WorkloadKind::PiCodingV1
+    );
+
+    let mut legacy_json = serde_json::to_value(descriptor).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("workloadKind");
+    let legacy: ExecutionDescriptor = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(
+        legacy.workload_kind,
+        fossil_storage::WorkloadKind::PiCodingV1
+    );
+}
+
+fn synthetic_execution_descriptor() -> ExecutionDescriptor {
+    let mut descriptor = execution_descriptor();
+    descriptor.workload_kind = fossil_storage::WorkloadKind::Synthetic;
+    descriptor
+}
+
 fn test_repository_execution_descriptor() -> ExecutionDescriptor {
     let mut descriptor = execution_descriptor();
+    descriptor.workload_kind = fossil_storage::WorkloadKind::PiCodingV1;
     descriptor.request.publish_mode = PublishMode::None;
     descriptor.request.repo_url = url::Url::parse(TEST_REPOSITORY_URL).unwrap();
     descriptor.request.git_ref = TEST_GIT_REF.to_owned();
@@ -373,7 +397,7 @@ async fn callback_delivery_authorization_for(
 }
 
 async fn authorized_store(path: &std::path::Path) -> (SqliteStore, StartedAuthorization) {
-    authorized_store_with_descriptor(path, execution_descriptor()).await
+    authorized_store_with_descriptor(path, synthetic_execution_descriptor()).await
 }
 
 async fn authorized_store_with_descriptor(
@@ -687,6 +711,33 @@ async fn docker_launch_intent_is_proof_gated_stable_and_durable() {
     let recovered = reopened.container_launch(run_id()).unwrap().unwrap();
     assert_eq!(recovered.state, ContainerLaunchState::LaunchIntentPersisted);
     assert_eq!(recovered.container_name, intent.container_name);
+}
+
+#[tokio::test]
+async fn queue_descriptor_cannot_start_with_the_synthetic_profile() {
+    let directory = tempdir().unwrap();
+    let path = state_path(directory.path());
+    let envelope = QueueEnvelope::parse(include_bytes!(
+        "../../fossil-core/tests/fixtures/queue-v1-valid.json"
+    ))
+    .unwrap();
+    let (store, started_authorization) =
+        authorized_store_with_descriptor(&path, ExecutionDescriptor::from(&envelope)).await;
+    let gate = execution_gate_authorization_for(&started_authorization).await;
+    store.reserve_execution_slot(run_id()).unwrap();
+
+    let result = store.begin_container_launch(
+        run_id(),
+        SyntheticScenario::Success,
+        synthetic_launch_profile(900_000),
+        gate,
+    );
+
+    assert!(matches!(
+        result,
+        Err(StoreError::InvalidContainerLaunchResult)
+    ));
+    assert_eq!(store.container_launch(run_id()).unwrap(), None);
 }
 
 #[tokio::test]
