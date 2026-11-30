@@ -3,10 +3,7 @@
 # until the matching supervisor integration has been reviewed and enabled.
 services:
   fossil-gateway-broker:
-    image: ${RUSTY_FOSSIL_IMAGE:-rusty-fossil:local}
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ${RUSTY_FOSSIL_IMAGE:-cyanautomation/rusty-fossil:latest}
     profiles:
       - pi-pilot
     entrypoint:

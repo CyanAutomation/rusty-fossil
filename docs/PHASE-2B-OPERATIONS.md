@@ -6,7 +6,7 @@ Phase 2B is a synthetic-only execution capability. The current production binary
 
 - Linux AMD64 or ARM64 with Docker Engine 20.10 or newer (Engine API v1.41 minimum), cgroup memory, CPU quota and PID controls enabled, and the Docker default seccomp profile enabled. `fossil-supervisord` negotiates the Engine API and refuses daemons that do not report these required controls.
 - The host clock must remain synchronized. Runtime deadlines use Docker's persisted `StartedAt` wall-clock value so a supervisor restart does not reset the deadline.
-- A trusted Docker Engine installation and the fixed synthetic worker image published as `ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:<digest>`. The supervisor never pulls an image; provision the digest-pinned image before starting it. The included Dockerfile builds `linux/amd64` and `linux/arm64` images.
+- A trusted Docker Engine installation and the fixed synthetic worker image published as `ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:<digest>`. The supervisor never pulls an image; provision the digest-pinned image before starting it. The controller/supervisor runtime is published separately to Docker Hub for `linux/amd64` and `linux/arm64`; Compose pulls it, so hosts do not need a Rusty-Fossil source checkout or local build.
 - Rusty-Fossil and the supervisor must share the same private SQLite file (`fossil.sqlite3`) and run under the same Unix identity. The database and parent directories contain task metadata and must remain mode 0700/0600.
 - A private Unix socket parent directory (0700), socket (0600), Soyuz token file (0400), and IPC token file (0400). Secret files must be owned by the supervisor service account so that mode 0400 still permits it to read them. The IPC token must contain 32–256 visible ASCII bytes. Do not put token values in environment variables, command arguments or logs.
 
@@ -22,7 +22,7 @@ Docker references: [Engine API](https://docs.docker.com/reference/api/engine/), 
 
 ## Configure and start with Compose
 
-Copy `.env.example` to `.env`. Set the numeric host UID/GID for `pi`, the Docker socket's numeric group ID, the private state/runtime paths, Soyuz worker ID and API origin, and the digest of the trusted fixed synthetic worker image. The image must be available locally under that exact digest before startup; the supervisor never pulls it. Obtain the worker token through the authorized Soyuz process, do not reuse the Cloudflare or Senku token, and do not place secret contents in `.env`.
+Copy `.env.example` to `.env`. Set the numeric host UID/GID for `pi`, the Docker socket's numeric group ID, the private state/runtime paths, Soyuz worker ID and API origin, a published Rusty-Fossil image tag or digest, and the digest of the trusted fixed synthetic worker image. The Compose services pull the Rusty-Fossil image from Docker Hub, so the host does not need a source checkout or local build. The supervisor never pulls its synthetic worker image; provision that image under its exact digest before startup. Obtain the worker token through the authorized Soyuz process, do not reuse the Cloudflare or Senku token, and do not place secret contents in `.env`.
 
 Create the host directories and secret files with owner `pi:pi` and the required modes, then validate and start the stack:
 
@@ -35,10 +35,10 @@ openssl rand -hex 32 > secrets/fossil_supervisor_ipc_token
 chmod 0400 secrets/soyuz_worker_api_token secrets/fossil_supervisor_ipc_token
 sudo chown pi:pi secrets/soyuz_worker_api_token secrets/fossil_supervisor_ipc_token
 docker compose config --quiet
+docker compose pull rusty-fossil fossil-supervisord
 # Replace this placeholder with the digest configured in .env.
 docker pull ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:REPLACE_WITH_64_HEX_DIGEST
-docker compose build
-docker compose up -d
+docker compose up -d --no-build
 docker compose ps
 docker compose logs -f rusty-fossil fossil-supervisord
 ```

@@ -59,7 +59,7 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
         `FOSSIL_GATEWAY_HOST_STATE_DIR=${join(temporaryDirectory, "gateway-state")}`,
         `RUSTY_FOSSIL_RUNTIME_DIR=${join(temporaryDirectory, "runtime")}`,
         "RUSTY_FOSSIL_HOST_PORT=0",
-        "RUSTY_FOSSIL_IMAGE=rusty-fossil:compose-test",
+        "RUSTY_FOSSIL_IMAGE=",
         `DOCKER_SOCKET_PATH=${dockerSocket}`,
         "SOYUZ_API_ORIGIN=https://soyuz.example.test",
         "SOYUZ_WORKER_ID=compose-test-worker",
@@ -103,6 +103,10 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
 
     assert.ok(controller, "controller service is configured");
     assert.ok(supervisor, "supervisor service is configured");
+    assert.equal(controller.image, "cyanautomation/rusty-fossil:latest");
+    assert.equal(supervisor.image, "cyanautomation/rusty-fossil:latest");
+    assert.equal(controller.build, undefined, "host deployments do not require a source checkout");
+    assert.equal(supervisor.build, undefined, "host deployments do not require a source checkout");
     assert.equal(controller.environment.RUSTY_FOSSIL_QUEUE_INTAKE, "paused");
     assert.equal(supervisor.depends_on["rusty-fossil"].condition, "service_started");
     assert.equal(controller.user, "64001:64001");
@@ -228,6 +232,8 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
     const piOverlay = JSON.parse(piOverlayRendered);
     const broker = piOverlay.services["fossil-gateway-broker"];
     assert.deepEqual(broker.profiles, ["pi-pilot"]);
+    assert.equal(broker.image, "cyanautomation/rusty-fossil:latest");
+    assert.equal(broker.build, undefined, "the broker overlay uses the published runtime image");
     assert.equal(broker.user, "64002:64002", "broker uses a separate synthetic test identity");
     assert.equal(broker.environment.FOSSIL_GATEWAY_MAX_OUTPUT_TOKENS, undefined);
     assert.equal(broker.environment.FOSSIL_GATEWAY_MAX_COST_MICRO_USD, undefined);

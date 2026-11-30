@@ -22,10 +22,10 @@ Set `FOSSIL_SUPERVISOR_IMAGE` to the fixed trusted GHCR synthetic-worker reposit
 
 ```sh
 docker compose config --quiet
+docker compose pull rusty-fossil fossil-supervisord
 # Replace the placeholder with the digest configured in .env.
 docker pull ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:REPLACE_WITH_64_HEX_DIGEST
-docker compose build
-docker compose up -d
+docker compose up -d --no-build
 docker compose ps
 docker compose logs -f rusty-fossil fossil-supervisord
 ```
@@ -34,7 +34,7 @@ For normal stop/restart recovery, use `docker compose stop -t 90 fossil-supervis
 
 ## Update and rollback
 
-Use a unique local image tag for each controller/supervisor build and keep the previous tag. Before an upgrade, stop both containers and back up the entire state directory. To roll back the binaries, set `RUSTY_FOSSIL_IMAGE` in `.env` to the previous tag and run `docker compose up -d --no-build`. Preserve the current state and secrets. SQLite migrations are forward-only; only restore an older state backup when no run is active and the prior binaries and database backup are a matching pair. Never use `docker compose down -v` or Docker-wide prune commands for rollback.
+Pin each controller/supervisor deployment to the published Docker Hub manifest digest in `RUSTY_FOSSIL_IMAGE` and keep the previous digest for rollback. Before an upgrade, stop both containers and back up the entire state directory. To roll back the binaries, set `RUSTY_FOSSIL_IMAGE` in `.env` to the previous digest, run `docker compose pull rusty-fossil fossil-supervisord`, then `docker compose up -d --no-build`. Preserve the current state and secrets. SQLite migrations are forward-only; only restore an older state backup when no run is active and the prior binaries and database backup are a matching pair. Never use `docker compose down -v` or Docker-wide prune commands for rollback.
 
 The supervisor's default bridge allows outbound connectivity and does not provide destination filtering. The disposable synthetic workers currently receive `network_mode: none`. Do not treat Compose bridge membership or an ordinary published-application Tunnel route as outbound filtering. Before coding workloads start, route repository-preparation, controller, supervisor, and broker traffic through their approved Cloudflare service/port mappings; the Pi worker must reach only the broker. Verify direct and unmapped traffic is denied by the configured Cloudflare One egress path, then complete the Pi launch, repository preparation, broker, and recovery tests.
 
