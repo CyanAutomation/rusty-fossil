@@ -1,8 +1,7 @@
+# Host deployments pull the multi-architecture image from Docker Hub; set
+# RUSTY_FOSSIL_IMAGE to an immutable digest in .env for deployment pinning.
 x-runtime-image: &runtime-image
-  image: ${RUSTY_FOSSIL_IMAGE:-rusty-fossil:local}
-  build:
-    context: .
-    dockerfile: Dockerfile
+  image: ${RUSTY_FOSSIL_IMAGE:-cyanautomation/rusty-fossil:latest}
 
 services:
   rusty-fossil:
