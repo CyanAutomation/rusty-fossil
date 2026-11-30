@@ -128,12 +128,6 @@ The [Rusty Fossil image workflow](.github/workflows/publish-rusty-fossil.yml) bu
 
 The Compose template defaults to `cyanautomation/rusty-fossil:latest`, so Agentlab and other host deployments do not need a Rusty-Fossil checkout or local build. For a deployment rollout, copy the image digest from the successful workflow run into `.env` as `RUSTY_FOSSIL_IMAGE=cyanautomation/rusty-fossil@sha256:<manifest-digest>`, then run `docker compose pull` and `docker compose up -d --no-build`. Keep the prior digest in the deployment record for rollback.
 
-## Published container image
-
-The [Rusty Fossil image workflow](.github/workflows/publish-rusty-fossil.yml) builds the root `Dockerfile` for `linux/amd64` and `linux/arm64`. Pull requests build both platforms without publishing. Pushes to `main` publish `cyanautomation/rusty-fossil:main`, `:latest`, and a `:sha-*` tag; `v*` tags publish the matching version tag and commit tag. The publishing job uses the GitHub Actions environment `docker`, with `DOCKERHUB_USERNAME` as an environment variable and `DOCKERHUB_TOKEN` as an environment secret; configure the token for push access to `cyanautomation/rusty-fossil`.
-
-For a host deployment, copy the image digest from the successful workflow run into `.env` as `RUSTY_FOSSIL_IMAGE=cyanautomation/rusty-fossil@sha256:<manifest-digest>`, then run `docker compose pull` and `docker compose up -d --no-build`. Keep the prior digest in the deployment record for rollback.
-
 To rebuild the TypeScript API docs renderer after editing `docs-ui/src/docs.ts`, run `npm ci --ignore-scripts --no-audit --no-fund && npm run build` from `docs-ui/`. CI checks that the generated static bundle is current.
 
 ## Configuration
