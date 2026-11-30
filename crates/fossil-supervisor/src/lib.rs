@@ -26,6 +26,13 @@ pub use ipc::{
     read_ipc_token_file,
 };
 
+/// Reports whether this supervisor build can execute the selected workload.
+/// Pi support remains false until the repository, prompt, broker and result
+/// paths are integrated into the Docker supervisor.
+pub const fn supports_workload(workload_kind: fossil_storage::WorkloadKind) -> bool {
+    matches!(workload_kind, fossil_storage::WorkloadKind::Synthetic)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedExecution {
     run_id: RunId,
@@ -99,6 +106,8 @@ pub enum SupervisorError {
     StateUnavailable,
     #[error("execution lacks a matching durable Soyuz-authorized handoff")]
     AuthorizationRejected,
+    #[error("the selected workload is not supported by this supervisor")]
+    UnsupportedWorkload,
     #[error("canonical Soyuz authorization is unavailable")]
     SoyuzUnavailable,
     #[error("Docker Engine is unavailable or rejected an operation")]

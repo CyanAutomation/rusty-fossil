@@ -15,7 +15,7 @@ use fossil_soyuz::{
 };
 use fossil_storage::{
     CallbackEnqueueResult, CallbackOutboxRecord, CallbackPayload, ExecutionDescriptor,
-    RecoveryAction, SqliteStore, StoreError, callback_retry_deadline_ms,
+    RecoveryAction, SqliteStore, StoreError, WorkloadKind, callback_retry_deadline_ms,
 };
 use fossil_supervisor::SupervisorIpcClient;
 use std::sync::Arc;
@@ -139,6 +139,7 @@ pub struct AuthorizationCoordinator {
     processing_lock: Arc<AsyncMutex<()>>,
     decision_service: Option<Arc<dyn DecisionService>>,
     supervisor_client: Option<SupervisorIpcClient>,
+    workload_kind: WorkloadKind,
 }
 
 impl AuthorizationCoordinator {
@@ -151,7 +152,16 @@ impl AuthorizationCoordinator {
             processing_lock: Arc::new(AsyncMutex::new(())),
             decision_service: None,
             supervisor_client: None,
+            workload_kind: WorkloadKind::PiCodingV1,
         }
+    }
+
+    /// Selects the synthetic workload only in Docker integration-test builds.
+    /// Production Queue deliveries cannot select or enable synthetic success.
+    #[cfg(feature = "test-support")]
+    pub fn with_synthetic_workload_for_test(mut self) -> Self {
+        self.workload_kind = WorkloadKind::Synthetic;
+        self
     }
 
     /// Attaches the optional advisory integration. Its output is recorded only
@@ -524,6 +534,15 @@ impl AuthorizationCoordinator {
             let _ = self.store.purge_expired_records(current_time);
             return QueueDisposition::Acknowledge;
         }
+        if self.supervisor_client.is_some()
+            && !fossil_supervisor::supports_workload(self.workload_kind)
+            && self.store.get_run(run_id).is_err()
+        {
+            // Do not claim/start a new canonical run when its selected
+            // workload cannot execute on this supervisor build. Existing
+            // durable runs continue through recovery below.
+            return retry_for(attempts);
+        }
         let (mut record, newly_observed) = match self.store.get_run(run_id) {
             Ok(record) => {
                 if source == EnvelopeSource::QueueDelivery {
@@ -574,11 +593,9 @@ impl AuthorizationCoordinator {
                 Err(_) => return retry_for(attempts),
             };
         }
-        if self
-            .store
-            .persist_execution_descriptor(ExecutionDescriptor::from(&envelope))
-            .is_err()
-        {
+        let mut descriptor = ExecutionDescriptor::from(&envelope);
+        descriptor.workload_kind = self.workload_kind;
+        if self.store.persist_execution_descriptor(descriptor).is_err() {
             return self.require_manual_review(run_id, attempts);
         }
         if self.store.reserve_intake_slot(run_id).is_err() {
@@ -1603,6 +1620,34 @@ mod tests {
             .into_iter()
             .next()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn unsupported_pi_queue_work_retries_before_observation_or_claim() {
+        let directory = tempdir().unwrap();
+        let store_path = directory.path().join("state/fossil.sqlite3");
+        let store = SqliteStore::open(store_path).unwrap();
+        let soyuz = MockServer::start().await;
+        let supervisor = SupervisorIpcClient::new(
+            "/tmp/rusty-fossil-unsupported-pi-test.sock",
+            "test-supervisor-token-32-bytes-long",
+        )
+        .unwrap();
+        let coordinator = AuthorizationCoordinator::new(
+            soyuz_client(&soyuz),
+            store.clone(),
+            WorkerId::parse("fossil-host-01").unwrap(),
+        )
+        .with_supervisor_client(supervisor);
+
+        assert!(matches!(
+            coordinator.process(queue_message()).await,
+            QueueDisposition::Retry { .. }
+        ));
+        assert!(matches!(
+            store.get_run(RunId::parse(RUN_ID_TEXT).unwrap()),
+            Err(StoreError::RunNotFound)
+        ));
     }
 
     fn soyuz_client(server: &MockServer) -> Arc<dyn SoyuzApi> {

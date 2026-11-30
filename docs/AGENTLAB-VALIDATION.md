@@ -32,3 +32,14 @@ The canary was not deployed. The listener is an expected host configuration per 
 No attempt was made to bypass those gates. Production Queue polling remains disabled.
 
 No host firewall, Docker daemon, account, Cloudflare gateway, provider credential, or unrelated workload was changed. Do not treat this preflight as a simulator-backed run or as native task validation.
+
+## 29 November 2026 read-only update
+
+| Area | Observation |
+| --- | --- |
+| Platform and capacity | ARM64; approximately 3.7 GiB total RAM, 3.3 GiB available, 2 GiB swap, and 34 GiB available on the root filesystem. |
+| Running workloads | Somaris and Senku application containers were present. No Rusty-Fossil container or source checkout was found. No host files, containers, or configuration were changed. |
+| Rusty-Fossil readiness | No immutable Rusty-Fossil image was deployed. No supervisor Pi profile, workspace/prompt lifecycle, model route, or worker isolation policy was exercised. |
+| Lifecycle and publication | No Queue message was pulled, no repository was fetched, no inference was sent, no callback was delivered from Agentlab, and no publication was created. |
+
+The 29 November inspection provides a fresh capacity snapshot only. It does not verify Docker's effective restrictions, egress enforcement, the Docker TCP listener's reachability/authentication, inference data handling, a coding task, or native ARM64 execution. The Agentlab canary remains blocked until automated execution and security gates pass.

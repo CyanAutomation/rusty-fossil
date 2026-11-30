@@ -1,3 +1,5 @@
+#![cfg(feature = "test-support")]
+
 use bollard::Docker;
 use bollard::models::ContainerStateStatusEnum;
 use fossil_core::ids::{RunId, WorkerId};
@@ -178,6 +180,7 @@ impl ProcessHarness {
         let ipc_client = SupervisorIpcClient::new(&socket_path, IPC_TOKEN).unwrap();
         let coordinator = Arc::new(
             AuthorizationCoordinator::new(Arc::new(soyuz_client), store.clone(), worker_id.clone())
+                .with_synthetic_workload_for_test()
                 .with_supervisor_client(ipc_client),
         );
 

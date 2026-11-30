@@ -1,7 +1,7 @@
 use axum::serve;
 use clap::Parser;
 use fossil_queue::CloudflareQueueClient;
-use fossil_storage::SqliteStore;
+use fossil_storage::{SqliteStore, WorkloadKind};
 use rusty_fossil::api::{ApiState, router};
 use rusty_fossil::config::{AppConfig, QueueIntakeMode, RuntimeStatus};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
@@ -75,23 +75,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         if config.queue_intake_mode == QueueIntakeMode::Controlled {
-            let queue_config = config
-                .cloudflare_queue_config()?
-                .expect("controlled mode validates complete Queue configuration");
-            let queue = CloudflareQueueClient::new(queue_config)?;
-            runtime_status.queue_intake_active = true;
-            let queue_runtime = Arc::clone(&coordinator);
-            let poll_interval = config.polling_interval;
-            let queue_shutdown = shutdown_receiver.clone();
-            runtime_tasks.push(tokio::spawn(async move {
-                queue_runtime
-                    .run_queue(&queue, poll_interval, queue_shutdown)
-                    .await;
-            }));
-            tracing::warn!(
-                queue_intake = "controlled",
-                "controlled Queue intake is enabled; verify this is an isolated test Queue"
-            );
+            if fossil_supervisor::supports_workload(WorkloadKind::PiCodingV1) {
+                let queue_config = config
+                    .cloudflare_queue_config()?
+                    .expect("controlled mode validates complete Queue configuration");
+                let queue = CloudflareQueueClient::new(queue_config)?;
+                runtime_status.queue_intake_active = true;
+                let queue_runtime = Arc::clone(&coordinator);
+                let poll_interval = config.polling_interval;
+                let queue_shutdown = shutdown_receiver.clone();
+                runtime_tasks.push(tokio::spawn(async move {
+                    queue_runtime
+                        .run_queue(&queue, poll_interval, queue_shutdown)
+                        .await;
+                }));
+                tracing::warn!(
+                    queue_intake = "controlled",
+                    "controlled Queue intake is enabled; verify this is an isolated test Queue"
+                );
+            } else {
+                tracing::warn!(
+                    queue_intake = "paused",
+                    workload = "pi_coding_v1",
+                    "controlled Queue intake remains paused because the Pi workload is unsupported"
+                );
+            }
         }
     } else {
         tracing::warn!(

@@ -213,6 +213,16 @@ impl DockerSupervisor {
             .container_launch(run_id)
             .map_err(|_| SupervisorError::StateUnavailable)?
             .ok_or(SupervisorError::AuthorizationRejected)?;
+        let descriptor = self
+            .store
+            .execution_descriptor(run_id)
+            .map_err(|_| SupervisorError::StateUnavailable)?
+            .ok_or(SupervisorError::AuthorizationRejected)?;
+        if let Err(error) = validate_resume_workload(descriptor.workload_kind, launch.workload_kind)
+        {
+            self.mark_manual_review_checked(run_id)?;
+            return Err(error);
+        }
         if launch.container_id.is_some()
             && !matches!(
                 launch.state,
@@ -1346,6 +1356,15 @@ impl ExecutionSupervisor for DockerSupervisor {
         if !same_gate(&authorization, &fresh) {
             return Err(SupervisorError::AuthorizationRejected);
         }
+        let descriptor = self
+            .store
+            .execution_descriptor(authorization.run_id())
+            .map_err(|_| SupervisorError::StateUnavailable)?
+            .ok_or(SupervisorError::AuthorizationRejected)?;
+        // PiCodingV1 is selected durably for canonical Queue requests, but its
+        // repository/prompt/broker integration is not implemented in this
+        // supervisor yet. Never fall through to synthetic success.
+        ensure_workload_supported(descriptor.workload_kind)?;
         let limits = self.config.limits();
         let profile = ContainerLaunchProfile {
             workload_kind: WorkloadKind::Synthetic,
@@ -1750,16 +1769,60 @@ fn supports_required_resource_controls(info: &SystemInfo) -> bool {
         })
 }
 
+fn ensure_workload_supported(workload_kind: WorkloadKind) -> Result<(), SupervisorError> {
+    if crate::supports_workload(workload_kind) {
+        Ok(())
+    } else {
+        Err(SupervisorError::UnsupportedWorkload)
+    }
+}
+
+fn validate_resume_workload(
+    descriptor_kind: WorkloadKind,
+    launch_kind: WorkloadKind,
+) -> Result<(), SupervisorError> {
+    if descriptor_kind != launch_kind {
+        return Err(SupervisorError::UnsupportedWorkload);
+    }
+    ensure_workload_supported(launch_kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        outcome_from_launch, safe_worker_environment, supports_required_resource_controls,
-        terminal_callback, unix_nanos_to_millis,
+        ensure_workload_supported, outcome_from_launch, safe_worker_environment,
+        supports_required_resource_controls, terminal_callback, unix_nanos_to_millis,
+        validate_resume_workload,
     };
     use bollard::models::SystemInfo;
     use fossil_core::execution::SyntheticScenario;
     use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
     use fossil_storage::{ContainerLaunchRecord, ContainerLaunchState, WorkloadKind};
+
+    #[test]
+    fn pi_descriptor_is_never_routed_through_the_synthetic_supervisor() {
+        assert_eq!(
+            ensure_workload_supported(WorkloadKind::PiCodingV1),
+            Err(super::SupervisorError::UnsupportedWorkload)
+        );
+        assert_eq!(ensure_workload_supported(WorkloadKind::Synthetic), Ok(()));
+    }
+
+    #[test]
+    fn resume_requires_matching_supported_workload() {
+        assert_eq!(
+            validate_resume_workload(WorkloadKind::Synthetic, WorkloadKind::Synthetic),
+            Ok(())
+        );
+        assert_eq!(
+            validate_resume_workload(WorkloadKind::PiCodingV1, WorkloadKind::PiCodingV1),
+            Err(super::SupervisorError::UnsupportedWorkload)
+        );
+        assert_eq!(
+            validate_resume_workload(WorkloadKind::PiCodingV1, WorkloadKind::Synthetic),
+            Err(super::SupervisorError::UnsupportedWorkload)
+        );
+    }
 
     fn pi_launch_with_outcome(outcome_class: &str) -> ContainerLaunchRecord {
         ContainerLaunchRecord {

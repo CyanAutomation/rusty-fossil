@@ -5,7 +5,9 @@ use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
 use fossil_core::queue::QueueEnvelope;
 use fossil_soyuz::{SoyuzApi, SoyuzClient, SoyuzClientConfig, StartedRequest, WorkerClaimRequest};
-use fossil_storage::{CallbackPayload, ContainerLaunchState, ExecutionDescriptor, SqliteStore};
+use fossil_storage::{
+    CallbackPayload, ContainerLaunchState, ExecutionDescriptor, SqliteStore, WorkloadKind,
+};
 use fossil_supervisor::{
     DockerRuntimeConfig, DockerSupervisor, ExecutionOutcome, SupervisorLimitSettings,
     SupervisorLimits, TerminalReason,
@@ -222,9 +224,9 @@ async fn authorized_harness(limits: SupervisorLimits) -> DockerHarness {
     .unwrap();
     envelope.run_id = run_id;
     store.observe_run(run_id, worker_id.clone()).unwrap();
-    store
-        .persist_execution_descriptor(ExecutionDescriptor::from(&envelope))
-        .unwrap();
+    let mut descriptor = ExecutionDescriptor::from(&envelope);
+    descriptor.workload_kind = WorkloadKind::Synthetic;
+    store.persist_execution_descriptor(descriptor).unwrap();
     store
         .transition(run_id, LocalLifecycleState::MessageValidated)
         .unwrap();

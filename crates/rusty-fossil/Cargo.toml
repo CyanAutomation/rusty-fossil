@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+test-support = ["fossil-supervisor/test-support"]
+
 [dependencies]
 axum.workspace = true
 clap.workspace = true
