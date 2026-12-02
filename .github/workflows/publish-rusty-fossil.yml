@@ -31,7 +31,7 @@ jobs:
 
       - name: Generate image tags and labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: cyanautomation/rusty-fossil
           tags: |
@@ -70,7 +70,7 @@ jobs:
 
       - name: Generate image tags and labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: cyanautomation/rusty-fossil
           tags: |
