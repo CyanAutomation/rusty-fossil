@@ -18,7 +18,7 @@ Both services may share a host UID and SQLite directory. The container split hid
 
 For each target host, configure `.env` from [`.env.example`](../.env.example) with operator-approved service UID/GID values and the Docker socket's numeric group. Recheck those values and confirm `DOCKER_SOCKET_PATH` matches the intended socket before deployment. Create the state/runtime directories with the dedicated service identity and mode 0700. Put the authorized Soyuz worker token and a generated 32–256 byte visible-ASCII IPC token in `secrets/`, owned by that identity with mode 0400. Keep these files out of source control.
 
-Set `FOSSIL_SUPERVISOR_IMAGE` to the fixed trusted GHCR synthetic-worker repository with a published SHA-256 digest and pull that exact image before startup; the supervisor never pulls it. The current `fossil-supervisord` only accepts synthetic scenarios. Validate and start the containers with:
+For synthetic supervisor lifecycle validation, set `FOSSIL_SUPERVISOR_EXECUTION_MODE=synthetic`, set `FOSSIL_SUPERVISOR_IMAGE` to the fixed trusted GHCR synthetic-worker repository with a published SHA-256 digest, and pull that exact image before startup; the supervisor never pulls it. The default `disabled` mode starts the service stack without a worker image and rejects launches. Validate and start the containers with:
 
 ```sh
 docker compose config --quiet
@@ -27,6 +27,8 @@ docker compose pull rusty-fossil fossil-supervisord
 docker pull ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:REPLACE_WITH_64_HEX_DIGEST
 docker compose up -d --no-build
 docker compose ps
+curl --fail http://127.0.0.1:8080/health
+curl --fail http://127.0.0.1:8080/ready
 docker compose logs -f rusty-fossil fossil-supervisord
 ```
 

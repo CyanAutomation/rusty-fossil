@@ -77,7 +77,8 @@ services:
     environment:
       FOSSIL_SUPERVISOR_SOCKET: /run/rusty-fossil/supervisor.sock
       FOSSIL_SUPERVISOR_STATE_DB: /var/lib/rusty-fossil/fossil.sqlite3
-      FOSSIL_SUPERVISOR_IMAGE: ${FOSSIL_SUPERVISOR_IMAGE:?Set the trusted synthetic worker image digest}
+      FOSSIL_SUPERVISOR_EXECUTION_MODE: ${FOSSIL_SUPERVISOR_EXECUTION_MODE:-disabled}
+      FOSSIL_SUPERVISOR_IMAGE: ${FOSSIL_SUPERVISOR_IMAGE:-}
       FOSSIL_SUPERVISOR_IPC_TOKEN_FILE: /run/secrets/fossil_supervisor_ipc_token
       FOSSIL_SUPERVISOR_SCENARIO: ${FOSSIL_SUPERVISOR_SCENARIO:-success}
       SOYUZ_API_ORIGIN: ${SOYUZ_API_ORIGIN:?Set the Soyuz worker API origin}

@@ -17,7 +17,8 @@ pub mod ipc;
 pub mod pi_events;
 
 pub use docker::{
-    DockerConfigError, DockerRuntimeConfig, SupervisorLimitSettings, SupervisorLimits,
+    DockerConfigError, DockerRuntimeConfig, SupervisorExecutionMode,
+    SupervisorExecutionModeParseError, SupervisorLimitSettings, SupervisorLimits,
 };
 pub use docker_service::{DockerSupervisor, DockerSupervisorMetricsSnapshot};
 pub use fossil_core::execution::SyntheticScenario;
@@ -108,6 +109,8 @@ pub enum SupervisorError {
     AuthorizationRejected,
     #[error("the selected workload is not supported by this supervisor")]
     UnsupportedWorkload,
+    #[error("supervisor execution is disabled")]
+    ExecutionDisabled,
     #[error("canonical Soyuz authorization is unavailable")]
     SoyuzUnavailable,
     #[error("Docker Engine is unavailable or rejected an operation")]

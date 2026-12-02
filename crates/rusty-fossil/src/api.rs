@@ -212,6 +212,7 @@ async fn metrics(State(state): State<ApiState>) -> Response {
         .metrics_requests
         .fetch_add(1, Ordering::Relaxed);
     let readiness = state.readiness();
+    let service_ready = u8::from(readiness.ready);
     let ready = u8::from(readiness.execution_ready);
     let docker_supervisor_probe_known = u8::from(readiness.docker_supervisor_available.is_some());
     let docker_supervisor_available = u8::from(readiness.docker_supervisor_available == Some(true));
@@ -224,6 +225,9 @@ async fn metrics(State(state): State<ApiState>) -> Response {
         "# HELP fossil_controller_up Whether the Rusty-Fossil process is live.\n\
          # TYPE fossil_controller_up gauge\n\
          fossil_controller_up 1\n\
+         # HELP fossil_service_ready Whether the state store is usable and local recovery has no unresolved backlog.\n\
+         # TYPE fossil_service_ready gauge\n\
+         fossil_service_ready {service_ready}\n\
          # HELP fossil_execution_ready Whether the controller can safely accept execution work.\n\
          # TYPE fossil_execution_ready gauge\n\
          fossil_execution_ready {ready}\n\

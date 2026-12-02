@@ -3,8 +3,8 @@ use fossil_core::ids::WorkerId;
 use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
 use fossil_storage::SqliteStore;
 use fossil_supervisor::{
-    DockerRuntimeConfig, DockerSupervisor, SupervisorIpcServer, SupervisorLimitSettings,
-    SupervisorLimits, read_ipc_token_file,
+    DockerRuntimeConfig, DockerSupervisor, SupervisorExecutionMode, SupervisorIpcServer,
+    SupervisorLimitSettings, SupervisorLimits, read_ipc_token_file,
 };
 use secrecy::SecretString;
 use std::path::PathBuf;
@@ -17,12 +17,21 @@ use url::Url;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket_path = required_path("FOSSIL_SUPERVISOR_SOCKET")?;
     let state_database = required_path("FOSSIL_SUPERVISOR_STATE_DB")?;
-    let image = required("FOSSIL_SUPERVISOR_IMAGE")?;
+    let execution_mode = std::env::var("FOSSIL_SUPERVISOR_EXECUTION_MODE")
+        .unwrap_or_else(|_| "disabled".to_owned())
+        .parse::<SupervisorExecutionMode>()?;
+    let image = std::env::var("FOSSIL_SUPERVISOR_IMAGE")
+        .ok()
+        .filter(|image| !image.trim().is_empty());
     let worker_id = WorkerId::parse(required("SOYUZ_WORKER_ID")?)?;
     let origin = Url::parse(&required("SOYUZ_API_ORIGIN")?)?;
     let soyuz_token = read_secret_file("SOYUZ_WORKER_API_TOKEN_FILE")?;
     let ipc_token = read_ipc_token_file(required_path("FOSSIL_SUPERVISOR_IPC_TOKEN_FILE")?)?;
-    let scenario = parse_scenario(&required("FOSSIL_SUPERVISOR_SCENARIO")?)?;
+    let scenario = if execution_mode.execution_enabled() {
+        parse_scenario(&required("FOSSIL_SUPERVISOR_SCENARIO")?)?
+    } else {
+        SyntheticScenario::Success
+    };
     let docker_socket = std::env::var_os("FOSSIL_SUPERVISOR_DOCKER_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/run/docker.sock"));
@@ -69,23 +78,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = SqliteStore::open(state_database)?;
     let soyuz_config = SoyuzClientConfig::new(origin, soyuz_token, Duration::from_secs(10))?;
     let soyuz = Arc::new(SoyuzClient::new(soyuz_config)?);
-    let docker_config = runtime_config(image, docker_socket, limits)?;
+    let docker_config = runtime_config(execution_mode, image, docker_socket, limits)?;
     let supervisor =
         DockerSupervisor::connect(docker_config, store.clone(), soyuz, worker_id).await?;
     let server =
         SupervisorIpcServer::new(socket_path.clone(), ipc_token, scenario, store, supervisor)?;
-    tracing::info!(socket = %socket_path.display(), "restricted supervisor IPC listening");
+    tracing::info!(
+        socket = %socket_path.display(),
+        execution_mode = ?execution_mode,
+        "restricted supervisor IPC listening"
+    );
     server.serve_until(shutdown_signal()).await?;
     Ok(())
 }
 
 fn runtime_config(
-    image: String,
+    execution_mode: SupervisorExecutionMode,
+    image: Option<String>,
     docker_socket: PathBuf,
     limits: SupervisorLimits,
 ) -> Result<DockerRuntimeConfig, Box<dyn std::error::Error>> {
     #[cfg(feature = "test-support")]
-    if let Ok(test_image_id) = std::env::var("FOSSIL_SUPERVISOR_TEST_IMAGE_ID") {
+    if execution_mode == SupervisorExecutionMode::Synthetic
+        && let Ok(test_image_id) = std::env::var("FOSSIL_SUPERVISOR_TEST_IMAGE_ID")
+    {
         return Ok(DockerRuntimeConfig::with_test_image_id(
             test_image_id,
             docker_socket,
@@ -93,7 +109,8 @@ fn runtime_config(
         )?);
     }
 
-    Ok(DockerRuntimeConfig::with_limits(
+    Ok(DockerRuntimeConfig::with_mode(
+        execution_mode,
         image,
         docker_socket,
         limits,

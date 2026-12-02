@@ -3,6 +3,7 @@ use fossil_core::execution::SyntheticScenario;
 use fossil_storage::{ContainerLaunchRecord, WorkloadKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -20,12 +21,45 @@ const TRUSTED_WORKER_IMAGE: &str = "ghcr.io/cyanautomation/rusty-fossil-syntheti
 pub enum DockerConfigError {
     #[error("synthetic worker image must be pinned by a sha256 digest")]
     ImageNotPinned,
+    #[error("synthetic execution requires a pinned worker image")]
+    ImageRequired,
+    #[error("worker container creation is disabled")]
+    ExecutionDisabled,
     #[error("Docker socket must be an absolute Unix socket path")]
     InvalidSocketPath,
     #[error("Docker resource limits are outside the supported safe bounds")]
     InvalidLimits,
     #[error("Docker runtime only accepts the configured synthetic workload")]
     UnsupportedWorkload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SupervisorExecutionMode {
+    #[default]
+    Disabled,
+    Synthetic,
+}
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[error("supervisor execution mode must be 'disabled' or 'synthetic'")]
+pub struct SupervisorExecutionModeParseError;
+
+impl FromStr for SupervisorExecutionMode {
+    type Err = SupervisorExecutionModeParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "disabled" => Ok(Self::Disabled),
+            "synthetic" => Ok(Self::Synthetic),
+            _ => Err(SupervisorExecutionModeParseError),
+        }
+    }
+}
+
+impl SupervisorExecutionMode {
+    pub const fn execution_enabled(self) -> bool {
+        matches!(self, Self::Synthetic)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +155,8 @@ impl Default for SupervisorLimits {
 
 #[derive(Debug, Clone)]
 pub struct DockerRuntimeConfig {
-    image: String,
+    execution_mode: SupervisorExecutionMode,
+    image: Option<String>,
     socket_path: PathBuf,
     limits: SupervisorLimits,
 }
@@ -140,10 +175,40 @@ impl DockerRuntimeConfig {
         limits: SupervisorLimits,
     ) -> Result<Self, DockerConfigError> {
         let image = image.into();
-        if !is_digest_pinned_image(&image) {
-            return Err(DockerConfigError::ImageNotPinned);
-        }
-        Self::build(image, socket_path.into(), limits)
+        Self::with_mode(
+            SupervisorExecutionMode::Synthetic,
+            Some(image),
+            socket_path,
+            limits,
+        )
+    }
+
+    pub fn disabled(
+        socket_path: impl Into<PathBuf>,
+        limits: SupervisorLimits,
+    ) -> Result<Self, DockerConfigError> {
+        Self::with_mode(SupervisorExecutionMode::Disabled, None, socket_path, limits)
+    }
+
+    pub fn with_mode(
+        execution_mode: SupervisorExecutionMode,
+        image: Option<String>,
+        socket_path: impl Into<PathBuf>,
+        limits: SupervisorLimits,
+    ) -> Result<Self, DockerConfigError> {
+        let image = match execution_mode {
+            SupervisorExecutionMode::Disabled => None,
+            SupervisorExecutionMode::Synthetic => {
+                let image = image
+                    .filter(|image| !image.trim().is_empty())
+                    .ok_or(DockerConfigError::ImageRequired)?;
+                if !is_digest_pinned_image(&image) {
+                    return Err(DockerConfigError::ImageNotPinned);
+                }
+                Some(image)
+            }
+        };
+        Self::build(execution_mode, image, socket_path.into(), limits)
     }
 
     #[cfg(feature = "test-support")]
@@ -157,11 +222,17 @@ impl DockerRuntimeConfig {
         if !is_local_image_id(&image_id) {
             return Err(DockerConfigError::ImageNotPinned);
         }
-        Self::build(image_id, socket_path.into(), limits)
+        Self::build(
+            SupervisorExecutionMode::Synthetic,
+            Some(image_id),
+            socket_path.into(),
+            limits,
+        )
     }
 
     fn build(
-        image: String,
+        execution_mode: SupervisorExecutionMode,
+        image: Option<String>,
         socket_path: PathBuf,
         limits: SupervisorLimits,
     ) -> Result<Self, DockerConfigError> {
@@ -172,14 +243,23 @@ impl DockerRuntimeConfig {
             return Err(DockerConfigError::InvalidSocketPath);
         }
         Ok(Self {
+            execution_mode,
             image,
             socket_path,
             limits,
         })
     }
 
-    pub fn image(&self) -> &str {
-        &self.image
+    pub fn image(&self) -> Option<&str> {
+        self.image.as_deref()
+    }
+
+    pub const fn execution_mode(&self) -> SupervisorExecutionMode {
+        self.execution_mode
+    }
+
+    pub const fn execution_enabled(&self) -> bool {
+        self.execution_mode.execution_enabled()
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -212,10 +292,11 @@ impl DockerRuntimeConfig {
         &self,
         launch: &ContainerLaunchRecord,
     ) -> Result<ContainerCreateBody, DockerConfigError> {
+        let image = self.image().ok_or(DockerConfigError::ExecutionDisabled)?;
         if launch.workload_kind != WorkloadKind::Synthetic
             || launch.workload_version != 1
             || launch.profile_version != "synthetic-v1"
-            || launch.image_identity.as_deref() != Some(self.image())
+            || launch.image_identity.as_deref() != Some(image)
             || launch.repository_url.is_some()
             || launch.authorized_git_ref.is_some()
             || launch.resolved_commit.is_some()
@@ -283,7 +364,7 @@ impl DockerRuntimeConfig {
             ..Default::default()
         };
         Ok(ContainerCreateBody {
-            image: Some(self.image.clone()),
+            image: Some(image.to_owned()),
             user: Some("65532:65532".to_owned()),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
@@ -398,6 +479,48 @@ mod tests {
             DockerRuntimeConfig::new("alpine:latest", "/var/run/docker.sock").unwrap_err(),
             DockerConfigError::ImageNotPinned
         );
+    }
+
+    #[test]
+    fn disabled_mode_does_not_require_or_select_a_worker_image() {
+        let config = DockerRuntimeConfig::with_mode(
+            SupervisorExecutionMode::Disabled,
+            None,
+            "/var/run/docker.sock",
+            SupervisorLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(config.execution_mode(), SupervisorExecutionMode::Disabled);
+        assert_eq!(config.image(), None);
+        assert!(!config.execution_enabled());
+    }
+
+    #[test]
+    fn synthetic_mode_requires_the_pinned_worker_image() {
+        assert_eq!(
+            DockerRuntimeConfig::with_mode(
+                SupervisorExecutionMode::Synthetic,
+                None,
+                "/var/run/docker.sock",
+                SupervisorLimits::default(),
+            )
+            .unwrap_err(),
+            DockerConfigError::ImageRequired
+        );
+    }
+
+    #[test]
+    fn execution_mode_parser_accepts_only_explicit_modes() {
+        assert_eq!(
+            "disabled".parse::<SupervisorExecutionMode>().unwrap(),
+            SupervisorExecutionMode::Disabled
+        );
+        assert_eq!(
+            "synthetic".parse::<SupervisorExecutionMode>().unwrap(),
+            SupervisorExecutionMode::Synthetic
+        );
+        assert!("pi".parse::<SupervisorExecutionMode>().is_err());
     }
 
     #[test]

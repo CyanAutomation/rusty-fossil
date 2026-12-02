@@ -232,6 +232,7 @@ impl ProcessHarness {
         command
             .env("FOSSIL_SUPERVISOR_SOCKET", &self.socket_path)
             .env("FOSSIL_SUPERVISOR_STATE_DB", &self.state_path)
+            .env("FOSSIL_SUPERVISOR_EXECUTION_MODE", "synthetic")
             .env("FOSSIL_SUPERVISOR_IMAGE", &self.image)
             .env("FOSSIL_SUPERVISOR_TEST_IMAGE_ID", &self.image)
             .env("FOSSIL_SUPERVISOR_IPC_TOKEN_FILE", &self.token_path)

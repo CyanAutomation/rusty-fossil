@@ -171,9 +171,12 @@ async fn health_ready_and_metrics_are_distinct_and_task_routes_do_not_exist() {
         )
         .await
         .unwrap();
-    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready.status(), StatusCode::OK);
     let body = ready.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["ready"], true);
+    assert_eq!(json["stateStoreReady"], true);
+    assert_eq!(json["recoveryBacklogHealthy"], true);
     assert_eq!(json["executionReady"], false);
     assert_eq!(json["executionHandoffReady"], false);
     assert_eq!(json["dockerSupervisorAvailable"], serde_json::Value::Null);
@@ -210,6 +213,7 @@ async fn health_ready_and_metrics_are_distinct_and_task_routes_do_not_exist() {
     let body = metrics.into_body().collect().await.unwrap().to_bytes();
     let text = std::str::from_utf8(&body).unwrap();
     assert!(text.contains("fossil_controller_up 1"));
+    assert!(text.contains("fossil_service_ready 1"));
     assert!(text.contains("fossil_execution_ready 0"));
     assert!(text.contains("fossil_docker_supervisor_probe_known 0"));
     assert!(text.contains("fossil_docker_supervisor_available 0"));
@@ -323,9 +327,11 @@ async fn openapi_document_covers_the_api_get_routes() {
         )
         .await
         .unwrap();
-    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready.status(), StatusCode::OK);
     let body = ready.into_body().collect().await.unwrap().to_bytes();
     let readiness: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(readiness["ready"], true);
+    assert_eq!(readiness["executionReady"], false);
     let actual_fields = readiness
         .as_object()
         .unwrap()
