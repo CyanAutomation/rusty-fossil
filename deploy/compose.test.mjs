@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +63,7 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
         `DOCKER_SOCKET_PATH=${dockerSocket}`,
         "SOYUZ_API_ORIGIN=https://soyuz.example.test",
         "SOYUZ_WORKER_ID=compose-test-worker",
+        "FOSSIL_SUPERVISOR_EXECUTION_MODE=disabled",
         `SOYUZ_WORKER_API_TOKEN_HOST_FILE=${soyuzToken}`,
         "RUSTY_FOSSIL_CONTROLLED_QUEUE_ID=isolated-test-queue",
         "CLOUDFLARE_ACCOUNT_ID=synthetic-account",
@@ -76,7 +77,6 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
         "FOSSIL_GATEWAY_MODEL=compose-test-model",
         `SENKU_API_TOKEN_HOST_FILE=${senkuToken}`,
         "SENKU_API_ORIGIN=https://senku.example.test",
-        `FOSSIL_SUPERVISOR_IMAGE=ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:${"a".repeat(64)}`,
       ].join("\n") + "\n",
     );
 
@@ -105,6 +105,8 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
     assert.ok(supervisor, "supervisor service is configured");
     assert.equal(controller.image, "cyanautomation/rusty-fossil:latest");
     assert.equal(supervisor.image, "cyanautomation/rusty-fossil:latest");
+    assert.equal(supervisor.environment.FOSSIL_SUPERVISOR_EXECUTION_MODE, "disabled");
+    assert.equal(supervisor.environment.FOSSIL_SUPERVISOR_IMAGE, "");
     assert.equal(controller.build, undefined, "host deployments do not require a source checkout");
     assert.equal(supervisor.build, undefined, "host deployments do not require a source checkout");
     assert.equal(controller.environment.RUSTY_FOSSIL_QUEUE_INTAKE, "paused");
@@ -158,6 +160,40 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
     assert.equal(supervisor.read_only, true);
     assert.equal(controller.restart, "unless-stopped");
     assert.equal(supervisor.restart, "unless-stopped");
+
+    const syntheticEnvFile = join(temporaryDirectory, "synthetic-compose.env");
+    writeFileSync(
+      syntheticEnvFile,
+      readFileSync(envFile, "utf8").replace(
+        "FOSSIL_SUPERVISOR_EXECUTION_MODE=disabled",
+        `FOSSIL_SUPERVISOR_EXECUTION_MODE=synthetic\nFOSSIL_SUPERVISOR_IMAGE=ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:${"a".repeat(64)}`,
+      ),
+    );
+    const syntheticRendered = execFileSync(
+      "docker",
+      [
+        "compose",
+        "--project-directory",
+        repositoryRoot,
+        "--env-file",
+        syntheticEnvFile,
+        "-f",
+        join(repositoryRoot, "docker-compose.yml"),
+        "config",
+        "--format",
+        "json",
+      ],
+      { cwd: repositoryRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const syntheticConfig = JSON.parse(syntheticRendered);
+    assert.equal(
+      syntheticConfig.services["fossil-supervisord"].environment.FOSSIL_SUPERVISOR_EXECUTION_MODE,
+      "synthetic",
+    );
+    assert.equal(
+      syntheticConfig.services["fossil-supervisord"].environment.FOSSIL_SUPERVISOR_IMAGE,
+      `ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:${"a".repeat(64)}`,
+    );
 
     const controlledRendered = execFileSync(
       "docker",

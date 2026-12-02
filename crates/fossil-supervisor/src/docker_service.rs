@@ -164,6 +164,10 @@ impl DockerSupervisor {
         }
     }
 
+    pub fn execution_enabled(&self) -> bool {
+        self.config.execution_enabled()
+    }
+
     pub(crate) fn record_duplicate_launch_prevented(&self) {
         self.metrics
             .duplicate_launch_preventions
@@ -195,6 +199,9 @@ impl DockerSupervisor {
         run_id: RunId,
         scenario: SyntheticScenario,
     ) -> Result<PreparedExecution, SupervisorError> {
+        if !self.execution_enabled() {
+            return Err(SupervisorError::ExecutionDisabled);
+        }
         let authorization = self.refresh_gate(run_id).await?;
         self.prepare(authorization, scenario).await
     }
@@ -205,6 +212,9 @@ impl DockerSupervisor {
         &self,
         run_id: RunId,
     ) -> Result<ExecutionOutcome, SupervisorError> {
+        if !self.execution_enabled() {
+            return Err(SupervisorError::ExecutionDisabled);
+        }
         self.metrics
             .restart_reconciliation_attempts
             .fetch_add(1, Ordering::Relaxed);
@@ -268,6 +278,9 @@ impl DockerSupervisor {
         &self,
         prepared: PreparedExecution,
     ) -> Result<ExecutionOutcome, SupervisorError> {
+        if !self.execution_enabled() {
+            return Err(SupervisorError::ExecutionDisabled);
+        }
         self.execute(prepared).await
     }
 
@@ -334,7 +347,7 @@ impl DockerSupervisor {
         if launch.workload_kind != WorkloadKind::Synthetic
             || launch.workload_version != 1
             || launch.profile_version != WORKLOAD_VERSION
-            || launch.image_identity.as_deref() != Some(self.config.image())
+            || launch.image_identity.as_deref() != self.config.image()
             || launch.effective_policy_json != self.config.effective_policy_json()
             || launch.runtime_limit_ms != Some(self.config.limits().max_runtime.as_millis() as i64)
             || launch.repository_url.is_some()
@@ -395,7 +408,7 @@ impl DockerSupervisor {
         let limits = self.config.limits();
         let memory = (limits.memory_mib * 1024 * 1024) as i64;
         let nano_cpus = (limits.cpu_millicores * 1_000_000) as i64;
-        let profile_ok = config.image.as_deref() == Some(self.config.image())
+        let profile_ok = config.image.as_deref() == self.config.image()
             && safe_worker_environment(config.env.as_deref(), launch.scenario)
             && config.stop_timeout == Some(limits.cancellation_grace.as_secs() as i64)
             && config.user.as_deref() == Some("65532:65532")
@@ -1349,6 +1362,9 @@ impl ExecutionSupervisor for DockerSupervisor {
         authorization: ExecutionGateAuthorization,
         scenario: SyntheticScenario,
     ) -> Result<PreparedExecution, SupervisorError> {
+        if !self.execution_enabled() {
+            return Err(SupervisorError::ExecutionDisabled);
+        }
         if authorization.worker_id() != &self.worker_id {
             return Err(SupervisorError::WrongWorker);
         }
@@ -1366,10 +1382,15 @@ impl ExecutionSupervisor for DockerSupervisor {
         // supervisor yet. Never fall through to synthetic success.
         ensure_workload_supported(descriptor.workload_kind)?;
         let limits = self.config.limits();
+        let image_identity = self
+            .config
+            .image()
+            .ok_or(SupervisorError::ExecutionDisabled)?
+            .to_owned();
         let profile = ContainerLaunchProfile {
             workload_kind: WorkloadKind::Synthetic,
             workload_version: 1,
-            image_identity: self.config.image().to_owned(),
+            image_identity,
             profile_version: WORKLOAD_VERSION.to_owned(),
             effective_policy_json: self.config.effective_policy_json(),
             runtime_limit_ms: limits.max_runtime.as_millis() as i64,
@@ -1393,6 +1414,9 @@ impl ExecutionSupervisor for DockerSupervisor {
         &self,
         prepared: PreparedExecution,
     ) -> Result<ExecutionOutcome, SupervisorError> {
+        if !self.execution_enabled() {
+            return Err(SupervisorError::ExecutionDisabled);
+        }
         let mut launch = self
             .store
             .container_launch(prepared.run_id)

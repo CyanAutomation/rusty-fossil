@@ -508,7 +508,10 @@ impl AppConfig {
             && runtime.callback_replay_active
             && !limitations.contains(&"queue_intake_paused".to_owned());
         let execution_ready = execution_handoff_ready;
-        let ready = state_store_ready && execution_ready;
+        // Service readiness is local availability: the state store works and
+        // there is no unresolved recovery backlog. Execution readiness is a
+        // separate gate because Queue or workload support may be disabled.
+        let ready = state_store_ready && recovery_backlog_healthy;
         ReadinessReport {
             ready,
             execution_ready,

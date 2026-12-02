@@ -22,7 +22,7 @@ Docker references: [Engine API](https://docs.docker.com/reference/api/engine/), 
 
 ## Configure and start with Compose
 
-Copy `.env.example` to `.env`. Set the numeric host UID/GID for `pi`, the Docker socket's numeric group ID, the private state/runtime paths, Soyuz worker ID and API origin, a published Rusty-Fossil image tag or digest, and the digest of the trusted fixed synthetic worker image. The Compose services pull the Rusty-Fossil image from Docker Hub, so the host does not need a source checkout or local build. The supervisor never pulls its synthetic worker image; provision that image under its exact digest before startup. Obtain the worker token through the authorized Soyuz process, do not reuse the Cloudflare or Senku token, and do not place secret contents in `.env`.
+Copy `.env.example` to `.env`. Set the numeric host UID/GID for `pi`, the Docker socket's numeric group ID, the private state/runtime paths, Soyuz worker ID and API origin, and a published Rusty-Fossil image tag or digest. The Compose services pull the Rusty-Fossil image from Docker Hub, so the host does not need a source checkout or local build. The default `disabled` supervisor mode needs no worker image. To exercise the synthetic lifecycle path, set `FOSSIL_SUPERVISOR_EXECUTION_MODE=synthetic`, provide the digest of the trusted fixed synthetic worker image, and provision that image under its exact digest before startup. The supervisor never pulls its synthetic worker image. Obtain the worker token through the authorized Soyuz process, do not reuse the Cloudflare or Senku token, and do not place secret contents in `.env`.
 
 Create the host directories and secret files with owner `pi:pi` and the required modes, then validate and start the stack:
 
@@ -36,12 +36,14 @@ chmod 0400 secrets/soyuz_worker_api_token secrets/fossil_supervisor_ipc_token
 sudo chown pi:pi secrets/soyuz_worker_api_token secrets/fossil_supervisor_ipc_token
 docker compose config --quiet
 docker compose pull rusty-fossil fossil-supervisord
-# Replace this placeholder with the digest configured in .env.
+# This is required only when FOSSIL_SUPERVISOR_EXECUTION_MODE=synthetic.
 docker pull ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:REPLACE_WITH_64_HEX_DIGEST
 docker compose up -d --no-build
 docker compose ps
 docker compose logs -f rusty-fossil fossil-supervisord
 ```
+
+In `disabled` mode, omit the worker-image pull and check `http://127.0.0.1:8080/health` and `/ready`. A healthy `/ready` response means the local state store is usable and no recovery backlog is unresolved; `executionReady` remains false while execution is disabled or Queue intake is paused.
 
 The Compose stack points `FOSSIL_SUPERVISOR_STATE_DB` to the exact `fossil.sqlite3` file used by the controller. It applies restart policies, forwards SIGTERM, gives the supervisor a 90-second stop window and mounts the Docker socket only into that container. `fossil-supervisord` checks configuration, the API version and host resource controls before creating its private socket. The controller diagnostics endpoint is published on host loopback only.
 

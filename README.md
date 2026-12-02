@@ -83,8 +83,8 @@ The service binds to `127.0.0.1:8080` by default and creates `./state/fossil.sql
 - `GET /docs/` serves the hand-built API reference; `/docs` redirects there.
 - `GET /openapi.json` serves the OpenAPI 3.1.1 contract used by the page. The page renderer is written in TypeScript and compiled to a checked-in static asset without a runtime UI dependency.
 - `GET /health` reports process liveness.
-- `GET /ready` reports configuration, local state, Queue probe, recovery backlog, handoff readiness, supervisor probe state, synthetic execution availability, and production coding readiness. It remains 503 by default because Queue intake is paused and Pi coding execution is not ready.
-- `GET /metrics` reports read-only diagnostics, callback backlog, recovery outcomes, intake blocking, local slot availability, Docker-supervisor probe state, synthetic execution availability, and production coding readiness. Senku is optional and advisory; its metrics are not yet exported by this service endpoint.
+- `GET /ready` reports service readiness, configuration, local state, Queue probe, recovery backlog, handoff readiness, supervisor probe state, synthetic execution availability, and production coding readiness. It returns 200 when the state store is usable and no recovery backlog is unresolved; `executionReady` remains false while Queue intake or workload support is unavailable.
+- `GET /metrics` reports read-only diagnostics, separate `fossil_service_ready` and `fossil_execution_ready` gauges, callback backlog, recovery outcomes, intake blocking, local slot availability, Docker-supervisor probe state, synthetic execution availability, and production coding readiness. Senku is optional and advisory; its metrics are not yet exported by this service endpoint.
 
 There are no `POST /runs`, `POST /execute`, retry, claim, or start routes. The supervisor IPC accepts only a canonical run ID, authenticates a private token, reloads the persisted handoff, and revalidates Soyuz. Queue intake remains paused unless an isolated controlled-Queue configuration is selected and the supervisor supports Pi. Queue work selects Pi and is rejected by the current supervisor until the actual Pi path is integrated. Synthetic execution is available only through the test-support build for isolated integration tests. Senku remains optional and advisory.
 
@@ -101,7 +101,7 @@ FOSSIL_SERVICE_USER=replace-with-approved-account
 FOSSIL_UID="$(id -u "$FOSSIL_SERVICE_USER")"
 FOSSIL_GID="$(id -g "$FOSSIL_SERVICE_USER")"
 FOSSIL_DOCKER_GID="$(getent group docker | cut -d: -f3)"
-# Copy those numeric values into .env; replace the Soyuz values and image digest.
+# Copy those numeric values into .env; replace the Soyuz values.
 sudo install -d -o "$FOSSIL_UID" -g "$FOSSIL_GID" -m 0700 /var/lib/rusty-fossil /var/lib/rusty-fossil/run
 install -d -m 0700 secrets
 # Copy the authorized Soyuz worker token to secrets/soyuz_worker_api_token.
@@ -111,14 +111,14 @@ chmod 0400 secrets/soyuz_worker_api_token secrets/fossil_supervisor_ipc_token
 sudo chown "$FOSSIL_UID:$FOSSIL_GID" secrets/soyuz_worker_api_token secrets/fossil_supervisor_ipc_token
 docker compose config --quiet
 docker compose pull rusty-fossil fossil-supervisord
-# Replace the placeholder with the digest configured in .env.
-docker pull ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:REPLACE_WITH_64_HEX_DIGEST
 docker compose up -d --no-build
 docker compose ps
+curl --fail http://127.0.0.1:8080/health
+curl --fail http://127.0.0.1:8080/ready
 docker compose logs -f rusty-fossil fossil-supervisord
 ```
 
-Set `FOSSIL_SUPERVISOR_IMAGE` to the trusted synthetic worker in the fixed GHCR repository, pinned by its published SHA-256 digest, and pull that exact image before startup. The supervisor does not pull worker images. Do not put token contents in `.env`, environment variables or command arguments. `docker compose down` stops and removes only this Compose project's containers and network; it leaves the state directory and secret files intact. The controller's diagnostics port is bound to `127.0.0.1`; use an SSH tunnel for remote access. The supervisor's Compose bridge currently has direct outbound connectivity and does not enforce destination mappings. Before enabling coding execution, route its approved API traffic through the per-host Cloudflare egress path described in [ADR 0015](docs/DECISIONS/0015-cloudflared-egress-path.md).
+The default supervisor mode is `disabled`: it starts without a worker image and rejects launches. To exercise synthetic lifecycle scenarios, set `FOSSIL_SUPERVISOR_EXECUTION_MODE=synthetic`, set `FOSSIL_SUPERVISOR_IMAGE` to the trusted GHCR worker pinned by its published SHA-256 digest, and pull that exact image before startup. The supervisor does not pull worker images. Disabled mode requires an empty supervisor recovery backlog; use synthetic mode to recover existing launches before switching modes. Do not put token contents in `.env`, environment variables or command arguments. `docker compose down` stops and removes only this Compose project's containers and network; it leaves the state directory and secret files intact. The controller's diagnostics port is bound to `127.0.0.1`; use an SSH tunnel for remote access. The supervisor's Compose bridge currently has direct outbound connectivity and does not enforce destination mappings. Before enabling coding workloads, route its approved API traffic through the per-host Cloudflare egress path described in [ADR 0015](docs/DECISIONS/0015-cloudflared-egress-path.md).
 
 This layout does not make Pi execution ready. The supervisor currently accepts the fixed synthetic workload only when selected explicitly and rejects Queue-selected Pi work. No broker token issuance, worker network attachment, or Cloudflare egress route/policy is enabled. The dormant Pi Compose overlay is a deployment scaffold, not verified enforcement. Production Queue polling remains disabled. See the [Phase 2C-A operations guide](docs/PHASE-2C-A-OPERATIONS.md) for startup, recovery, rollback and enablement gates.
 

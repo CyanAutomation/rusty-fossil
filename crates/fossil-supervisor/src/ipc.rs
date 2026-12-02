@@ -43,6 +43,10 @@ pub struct SupervisorIpcMetricsSnapshot {
 pub enum SupervisorIpcError {
     #[error("supervisor IPC configuration is invalid")]
     InvalidConfiguration,
+    #[error("supervisor execution is disabled")]
+    ExecutionDisabled,
+    #[error("pending executions require synthetic mode for recovery")]
+    ActiveLaunchesRequireSyntheticMode,
     #[error("supervisor IPC authentication failed")]
     Unauthorized,
     #[error("supervisor IPC connection or protocol failed")]
@@ -177,6 +181,9 @@ impl SupervisorIpcClient {
             let response: Response = serde_json::from_slice(&response[..response.len() - 1])
                 .map_err(|_| SupervisorIpcError::Protocol)?;
             if !response.ok {
+                if response.result == "execution_disabled" {
+                    return Err(SupervisorIpcError::ExecutionDisabled);
+                }
                 return Err(SupervisorIpcError::Service);
             }
             Ok(response.result)
@@ -247,6 +254,14 @@ impl SupervisorIpcServer {
     where
         F: Future<Output = ()> + Send,
     {
+        let pending_launches = self
+            .store
+            .container_launches_requiring_reconciliation()
+            .map_err(|_| SupervisorIpcError::Service)?;
+        validate_startup_recovery_state(
+            self.supervisor.execution_enabled(),
+            pending_launches.len(),
+        )?;
         prepare_socket_directory(&self.socket_path).map_err(|_| SupervisorIpcError::Service)?;
         remove_stale_socket(&self.socket_path).await?;
         let listener =
@@ -411,6 +426,10 @@ async fn handle_connection(
     let response = match read_request(&mut stream).await {
         Ok(request) if request.version == 1 && secure_eq(&request.token, &expected_token) => {
             match request.command {
+                Command::Launch { .. } if !supervisor.execution_enabled() => Response {
+                    ok: false,
+                    result: "execution_disabled".to_owned(),
+                },
                 Command::Launch { run_id } => {
                     let existing = store.container_launch(run_id).ok().flatten();
                     if let Some(launch) = existing {
@@ -558,6 +577,17 @@ fn should_resume(state: ContainerLaunchState) -> bool {
         state,
         ContainerLaunchState::CleanupCompleted | ContainerLaunchState::ManualReviewRequired
     )
+}
+
+fn validate_startup_recovery_state(
+    execution_enabled: bool,
+    pending_launches: usize,
+) -> Result<(), SupervisorIpcError> {
+    if !execution_enabled && pending_launches > 0 {
+        Err(SupervisorIpcError::ActiveLaunchesRequireSyntheticMode)
+    } else {
+        Ok(())
+    }
 }
 
 async fn read_request(stream: &mut UnixStream) -> Result<Request, SupervisorIpcError> {
@@ -740,6 +770,45 @@ mod tests {
         assert!(!should_resume(ContainerLaunchState::CleanupCompleted));
         assert!(!should_resume(ContainerLaunchState::ManualReviewRequired));
         assert!(should_resume(ContainerLaunchState::ContainerRunning));
+    }
+
+    #[test]
+    fn disabled_mode_starts_only_without_pending_launches() {
+        assert!(validate_startup_recovery_state(false, 0).is_ok());
+        assert_eq!(
+            validate_startup_recovery_state(false, 1)
+                .unwrap_err()
+                .to_string(),
+            "pending executions require synthetic mode for recovery"
+        );
+        assert!(validate_startup_recovery_state(true, 1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ipc_client_preserves_the_execution_disabled_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket_path = directory.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            {
+                let mut reader = BufReader::new(&mut stream);
+                reader.read_until(b'\n', &mut request).await.unwrap();
+            }
+            stream
+                .write_all(b"{\"ok\":false,\"result\":\"execution_disabled\"}\n")
+                .await
+                .unwrap();
+        });
+        let client = SupervisorIpcClient::new(socket_path, "x".repeat(32)).unwrap();
+        let run_id = RunId::parse("f8a0c4c5-d628-7b93-a7cf-4b4629a28853").unwrap();
+
+        assert!(matches!(
+            client.launch(run_id).await,
+            Err(SupervisorIpcError::ExecutionDisabled)
+        ));
+        server.await.unwrap();
     }
 
     #[test]

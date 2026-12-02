@@ -40,10 +40,10 @@
         "operationId": "getReadiness",
         "tags": ["Diagnostics"],
         "summary": "Check service readiness",
-        "description": "Returns the same readiness report with either status. A 503 response means one or more requirements are not met; inspect the report fields for details. Readiness checks do not pull Queue messages, create claims, or invoke inference.",
+        "description": "Returns 200 when the local state store is usable and has no unresolved recovery backlog. Execution readiness is reported separately by executionReady and executionHandoffReady. A 503 response means the state store is unavailable or local recovery is unresolved. This check does not pull Queue messages, create claims, or invoke inference.",
         "responses": {
           "200": {
-            "description": "The service reports ready.",
+            "description": "The service can serve requests and has no unresolved local recovery backlog. Execution may remain disabled.",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ReadinessResponse" }
@@ -51,7 +51,7 @@
             }
           },
           "503": {
-            "description": "The service is not ready. The response has the same schema as a successful readiness response.",
+            "description": "The state store is unavailable or local recovery is unresolved. The response has the same schema as a successful readiness response.",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ReadinessResponse" }
@@ -66,14 +66,14 @@
         "operationId": "getMetrics",
         "tags": ["Diagnostics"],
         "summary": "Read Prometheus metrics",
-        "description": "Returns low-cardinality process and recovery metrics in Prometheus text exposition format.",
+        "description": "Returns low-cardinality process and recovery metrics in Prometheus text exposition format, including distinct service and execution readiness gauges.",
         "responses": {
           "200": {
             "description": "Prometheus metrics.",
             "content": {
               "text/plain; version=0.0.4; charset=utf-8": {
                 "schema": { "type": "string" },
-                "example": "# HELP fossil_controller_up Whether the Rusty-Fossil process is live.\n# TYPE fossil_controller_up gauge\nfossil_controller_up 1\n"
+                "example": "# HELP fossil_controller_up Whether the Rusty-Fossil process is live.\n# TYPE fossil_controller_up gauge\nfossil_controller_up 1\n# HELP fossil_service_ready Whether the state store is usable and local recovery has no unresolved backlog.\n# TYPE fossil_service_ready gauge\nfossil_service_ready 1\n"
               }
             }
           }
@@ -189,7 +189,7 @@
           "limitations"
         ],
         "properties": {
-          "ready": { "type": "boolean", "description": "Overall service readiness." },
+          "ready": { "type": "boolean", "description": "Service is available: the state store is usable and local recovery has no unresolved backlog." },
           "executionReady": { "type": "boolean" },
           "executionHandoffReady": { "type": "boolean" },
           "stateStoreReady": { "type": "boolean" },
@@ -211,8 +211,16 @@
           "callbackReplayActive": { "type": "boolean" },
           "queueIntakeActive": { "type": "boolean" },
           "supervisorIpcConfigured": { "type": "boolean" },
-          "missingDependencies": { "type": "array", "items": { "type": "string" } },
-          "limitations": { "type": "array", "items": { "type": "string" } }
+          "missingDependencies": {
+            "type": "array",
+            "description": "Configuration missing for execution handoff; these gaps do not make the diagnostics service unready.",
+            "items": { "type": "string" }
+          },
+          "limitations": {
+            "type": "array",
+            "description": "Execution readiness constraints; inspect executionReady separately from ready.",
+            "items": { "type": "string" }
+          }
         }
       }
     }
