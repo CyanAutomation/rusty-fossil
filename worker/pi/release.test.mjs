@@ -27,3 +27,36 @@ try { release = readFileSync(new URL("../../.github/workflows/publish-pi-worker.
 
 test("Pi npm audit fails closed in CI and release preflight", () => auditContract(ci, release));
 test("Pi release is main-only, gated, separately tagged and digest-verified", () => publishContract(ci, release));
+
+// Temporary same-major overrides for GHSA-ghv9-86vm-4v8m and the three minimatch advisories.
+function checkPatchedGraph(manifest,lock) {
+  for(const [name,version] of Object.entries({"cross-spawn":"7.1.2","minimatch":"11.0.8"})){
+    if(manifest.overrides?.[name]!==version)throw new Error(`${name}: missing security override ${version}`);
+    const entries=Object.entries(lock.packages).filter(([key])=>key.endsWith(`/node_modules/${name}`)||key===`node_modules/${name}`);
+    if(entries.length===0||entries.some(([,pkg])=>pkg.version!==version||!/^sha512-/.test(pkg.integrity)))throw new Error(`${name}: unexpected locked resolution`);
+  }
+  if(lock.packages["node_modules/@isaacs/nonrecursive-glob-match"].version!=="1.1.0")throw new Error("minimatch requires the patched helper resolution");
+  if(manifest.dependencies["@earendil-works/pi-coding-agent"]!=="1.6.0"||lock.packages["node_modules/@earendil-works/pi-coding-agent"].version!=="1.6.0")throw new Error("Pi must remain pinned");
+}
+
+test("locks patched security overrides without changing Pi 1.6.0", () => {
+  checkPatchedGraph(
+    JSON.parse(readFileSync(new URL("package.json", import.meta.url), "utf8")),
+    JSON.parse(readFileSync(new URL("package-lock.json", import.meta.url), "utf8")),
+  );
+});
+
+test("installed patched dependencies retain Linux spawning and glob matching", async () => {
+  const { createRequire } = await import("node:module");
+  const { default: assert } = await import("node:assert/strict");
+  const require = createRequire(import.meta.url);
+  const spawn = require("cross-spawn");
+  const { minimatch } = require("minimatch");
+  assert.equal(require("cross-spawn/package.json").version, "7.1.2");
+  assert.equal(require("minimatch/package.json").version, "11.0.8");
+  const result = spawn.sync(process.execPath, ["-e", "process.stdout.write('ok')"], { encoding: "utf8" });
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, "ok");
+  assert.equal(minimatch("src/nested/example.ts", "src/**/*.ts"), true);
+  assert.equal(minimatch("src/nested/example.js", "src/**/*.ts"), false);
+});
