@@ -49,6 +49,18 @@ jobs:
       - name: Audit dependencies
         run: cargo audit
 
+  pi-dependency-audit:
+    name: Audit locked Pi production dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+      - name: Audit npm production lockfile
+        working-directory: worker/pi
+        run: npm audit --omit=dev --audit-level=high --package-lock-only --ignore-scripts
+
   synthetic-worker-multiplatform:
     name: Build synthetic worker (AMD64 and ARM64)
     runs-on: ubuntu-latest
@@ -77,7 +89,7 @@ jobs:
         working-directory: worker/pi
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Test the worker wrapper
-        run: node --test worker/pi/worker.test.mjs
+        run: node --test worker/pi/worker.test.mjs worker/pi/release.test.mjs
 
   compose-config-tests:
     name: Validate Docker Compose service boundaries

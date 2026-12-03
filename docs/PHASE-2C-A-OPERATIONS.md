@@ -66,6 +66,29 @@ docker buildx build \
 
 The build uses the digest-pinned Node 26 Bookworm slim image and Pi 1.6.0 lockfile. It runs `pi --version` during image construction. Dependency lifecycle scripts are disabled. CI also emits SBOM and provenance attestations. Do not treat a successful cross-architecture build as a Raspberry Pi runtime test.
 
+## Pi worker image release and security updates
+
+Pi 1.6.0 pins vulnerable transitive versions of `cross-spawn` and `minimatch`. The root npm manifest temporarily overrides them to `7.1.2` and `11.0.8` respectively (with `@isaacs/nonrecursive-glob-match` locked to `1.1.0`). This addresses GHSA-ghv9-86vm-4v8m, GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4 and GHSA-hqmv-qgp3-jx75 without downgrading Pi or weakening the audit. Review and remove these overrides when a separately reviewed Pi upgrade pins fixed versions; update the regression assertions together with the reviewed lockfile. CI must validate a clean install and the fresh audit before release.
+
+The [Pi worker release workflow](../.github/workflows/publish-pi-worker.yml) is separate from the controller/supervisor/broker image workflow. Every push to `main`, or manual dispatch on `main`, audits the production npm lockfile (high/critical findings or audit errors fail the job), installs locked dependencies with lifecycle scripts disabled, and runs the worker and release-policy tests before accessing registry credentials. Manual dispatch from any other ref fails explicitly before checkout or registry access. Pull requests run the npm audit and the existing multi-platform build without publication. Structural YAML contract tests exercise reordered jobs and negative credential, branch and audit-policy fixtures. Do not bypass a failed audit; resolve or explicitly review the advisory before releasing.
+
+Provision the Docker Hub repository `cyanautomation/rusty-fossil-pi-worker` with the intended visibility and push access for the existing GitHub Actions `docker` environment's `DOCKERHUB_USERNAME` variable and `DOCKERHUB_TOKEN` secret. Do not put registry credentials in the worker. The release publishes AMD64 and ARM64 with SBOM and provenance, tagged `sha-<full-commit-sha>` only (no floating latest tag). It pulls and checks the actual installed `ws` version against the lockfile for both architectures using the published manifest digest, without network access inside the test container. Use only a digest from a successful workflow; a failed post-push smoke check may leave a tag in the registry, which is not an approved release.
+
+For Agentlab, copy the verified manifest digest from the workflow summary and run this offline-runtime smoke check before any later enablement:
+
+```sh
+# Set the actual verified manifest digest (not the commit SHA).
+image=cyanautomation/rusty-fossil-pi-worker@sha256:REPLACE_WITH_64_HEX_DIGEST
+docker pull --platform linux/arm64 "$image"
+docker run --rm --platform linux/arm64 --network none --read-only \
+  --cap-drop ALL --security-opt no-new-privileges --entrypoint node "$image" \
+  -p "require('/opt/pi/node_modules/ws/package.json').version"
+```
+
+Compare the printed version with the release's lockfile and audit outcome (PR #42 updated `ws` to 8.23.1). Record the release commit, manifest digest, ARM64 smoke result and the prior approved digest. The supervisor does not pull worker images; pre-pull only the approved digest. The current supervisor rejects Pi execution, so do **not** set its synthetic image to this Pi image, start a coding container manually, enable Queue intake, or change the dormant broker profile. Publication and this dependency-inspection smoke check are not a live coding canary.
+
+Once the separately reviewed Pi runtime and image allowlist exist, pause new intake, reconcile or drain active runs and recovery state, and select the approved immutable worker digest through that reviewed configuration. Preserve the previous digest for rollback (only use a security-approved prior image; otherwise keep execution disabled). Verify the configured digest and a Soyuz-authorised disposable-repository canary before resuming intake. Never retag a vulnerable image as an approved rollback or mutate an in-flight run's image identity.
+
 ## Enablement gates
 
 The `docker-compose.pi.yml` overlay is configuration scaffolding for a future broker integration. Do not start `fossil-gateway-broker` from the `pi-pilot` profile as a usable worker service: the supervisor has no token issuer or revocation path, it does not attach workers to `pi_worker_internal`, and no tested per-host Cloudflare egress mapping or worker egress policy is in place. A later deployment also needs an operator-provisioned dedicated gateway UID/GID, its private mode-0700 state directory, mode-0400 credential, signing-key, and TLS private-key files owned by that identity, and a certificate whose SAN matches `fossil-gateway`. Mount the certificate's CA into each Pi worker at `/run/fossil/gateway-ca.pem`; the wrapper passes that path as `NODE_EXTRA_CA_CERTS`, so Node verifies the broker certificate. Compose-profile rendering tests validate declared secret references and network membership; they do not validate certificate contents, Cloudflare routes/policies, or actual container egress.

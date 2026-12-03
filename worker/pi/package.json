@@ -8,5 +8,12 @@
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.6.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.8"
+  },
+  "devDependencies": {
+    "yaml": "2.9.0"
   }
 }

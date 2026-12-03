@@ -128,6 +128,8 @@ The [Rusty Fossil image workflow](.github/workflows/publish-rusty-fossil.yml) bu
 
 The Compose template defaults to `cyanautomation/rusty-fossil:latest`, so Agentlab and other host deployments do not need a Rusty-Fossil checkout or local build. For a deployment rollout, copy the image digest from the successful workflow run into `.env` as `RUSTY_FOSSIL_IMAGE=cyanautomation/rusty-fossil@sha256:<manifest-digest>`, then run `docker compose pull` and `docker compose up -d --no-build`. Keep the prior digest in the deployment record for rollback.
 
+The separate [Pi worker release workflow](.github/workflows/publish-pi-worker.yml) publishes `cyanautomation/rusty-fossil-pi-worker` for AMD64 and ARM64 from `main` only, after production npm auditing and worker tests. Use the verified manifest digest in the successful workflow summary, not a floating tag. Provision the registry repository and push permissions first. See the [Pi worker release and rollout guide](docs/PHASE-2C-A-OPERATIONS.md#pi-worker-image-release-and-security-updates). Publication does not enable Pi execution or change Queue intake.
+
 To rebuild the TypeScript API docs renderer after editing `docs-ui/src/docs.ts`, run `npm ci --ignore-scripts --no-audit --no-fund && npm run build` from `docs-ui/`. CI checks that the generated static bundle is current.
 
 ## Configuration
