@@ -1,32 +1,131 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { parse, stringify } from "yaml";
 
-function auditContract(ci,release) {
-  const audit = /(?:^|\n)  pi-dependency-audit:\n([\s\S]*?)(?=\n  [\w-]+:|\s*$)/.exec(ci)?.[1] ?? "";
-  if (!/working-directory: worker\/pi/.test(audit) || !/run: npm audit --omit=dev --audit-level=high --package-lock-only --ignore-scripts(?:\n|$)/.test(audit)) throw new Error("CI must audit the locked production Pi dependencies at high severity");
-  if (/continue-on-error:|(?:\|\||&&)\s*true/.test(audit)) throw new Error("CI audit must fail closed");
-  const preflight=/(?:^|\n)  preflight:\n([\s\S]*?)(?=\n  [\w-]+:|\s*$)/.exec(release)?.[1]??"";
-  if (!/working-directory: worker\/pi/.test(preflight) || !/run: npm audit --omit=dev --audit-level=high --package-lock-only --ignore-scripts(?:\n|$)/.test(preflight) || /continue-on-error:/.test(preflight)) throw new Error("Release preflight must audit independently");
-  if (!/node --test worker\/pi\/worker\.test\.mjs worker\/pi\/release\.test\.mjs/.test(preflight)) throw new Error("Release preflight must run wrapper and release tests");
+const AUDIT = "npm audit --omit=dev --audit-level=high --package-lock-only --ignore-scripts";
+const TESTS = "node --test worker/pi/worker.test.mjs worker/pi/release.test.mjs";
+const INSTALL = "npm ci --omit=dev --ignore-scripts --no-audit --no-fund";
+const MAIN = "github.ref == 'refs/heads/main'";
+const GUARD = "set -euo pipefail\nif [[ \"$GITHUB_REF\" != \"refs/heads/main\" ]]; then\n  echo \"::error::Pi worker releases require main\"\n  exit 1\nfi\n";
+
+function workflow(source) {
+  return parse(source, { version: "1.2", uniqueKeys: true });
 }
 
-function publishContract(ci,release) {
-  if (!release) throw new Error("Dedicated Pi worker publishing workflow is missing");
-  if (!/\n  push:\n    branches:\n      - main\n  workflow_dispatch:\n/.test(release) || /(?:^|\n)  pull_request(?:_target)?:/.test(release)) throw new Error("Release may only be triggered by trusted main pushes or manual dispatch");
-  const publish=/(?:^|\n)  publish-worker:\n([\s\S]*)/.exec(release)?.[1]??"";
-  if (!/needs: preflight/.test(publish) || !/if: github\.ref == 'refs\/heads\/main'/.test(publish)) throw new Error("Publication must be gated by successful preflight and main ref");
-  if (!/environment: docker/.test(publish) || !/images: cyanautomation\/rusty-fossil-pi-worker/.test(publish) || !/type=sha,prefix=sha-,format=long/.test(publish) || /type=raw|type=ref|:latest/.test(publish)) throw new Error("Publish only a separate full-SHA tagged worker");
-  if (!/file: worker\/pi\/Dockerfile\.pi-worker/.test(publish) || !/platforms: linux\/amd64,linux\/arm64/.test(publish) || !/push: true/.test(publish) || !/sbom: true/.test(publish) || !/provenance: mode=max/.test(publish)) throw new Error("Release must publish the attested multi-platform Pi image");
-  if (!/steps\.build\.outputs\.digest/.test(publish) || !/docker run/.test(publish) || !/--network none/.test(publish) || !/\/opt\/pi\/node_modules\/ws\/package\.json/.test(publish) || !/GITHUB_STEP_SUMMARY/.test(publish)) throw new Error("Release must verify installed ws by digest and report the digest");
-  if (/docker\/login-action|DOCKERHUB_TOKEN/.test(release.split("\n  publish-worker:")[0])) throw new Error("Preflight must not access registry credentials");
+function onlyKeys(value, allowed, label) {
+  assert.ok(value && typeof value === "object" && !Array.isArray(value), label);
+  for (const key of Object.keys(value)) {
+    assert.ok(allowed.includes(key), `${label}: unexpected ${key}`);
+  }
 }
 
-const ci = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
-let release = "";
-try { release = readFileSync(new URL("../../.github/workflows/publish-pi-worker.yml", import.meta.url), "utf8"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+function checkAudit(job) {
+  assert.ok(job, "missing audit job");
+  assert.equal(job.if, undefined, "audit job must not skip");
+  assert.equal(job["continue-on-error"], undefined, "audit job must fail closed");
+  const steps = job.steps.filter(step => step.run === AUDIT);
+  assert.equal(steps.length, 1, "one locked production audit is required");
+  const [step] = steps;
+  assert.equal(step["working-directory"], "worker/pi");
+  assert.equal(step.if, undefined, "audit step must not skip");
+  assert.equal(step["continue-on-error"], undefined, "audit step must fail closed");
+}
 
-test("Pi npm audit fails closed in CI and release preflight", () => auditContract(ci, release));
-test("Pi release is main-only, gated, separately tagged and digest-verified", () => publishContract(ci, release));
+function checkRelease(release) {
+  onlyKeys(release, ["name", "on", "permissions", "jobs"], "release workflow");
+  assert.deepEqual(release.on, { push: { branches: ["main"] }, workflow_dispatch: null });
+  assert.deepEqual(release.permissions, { contents: "read" });
+  onlyKeys(release.jobs, ["preflight", "publish-worker"], "release jobs");
+  const preflight = release.jobs.preflight;
+  onlyKeys(preflight, ["name", "runs-on", "steps"], "credential-free preflight");
+  assert.equal(preflight["runs-on"], "ubuntu-latest");
+  checkAudit(preflight);
+  // Allow only reviewed actions and commands; reject extra credential paths,
+  // environments, conditional steps, and arbitrary commands.
+  const [gate, checkout, setup, audit, install, tests] = preflight.steps;
+  assert.equal(preflight.steps.length, 6);
+  assert.deepEqual(gate, { name: "Require main branch", shell: "bash", run: GUARD });
+  assert.deepEqual(checkout, { uses: "actions/checkout@v7", with: { "persist-credentials": false } });
+  assert.deepEqual(setup, { uses: "actions/setup-node@v7", with: { "node-version": "22.19.0" } });
+  assert.deepEqual(audit, { name: "Audit npm production lockfile", "working-directory": "worker/pi", run: AUDIT });
+  assert.deepEqual(install, { name: "Install locked runtime without lifecycle scripts", "working-directory": "worker/pi", run: INSTALL });
+  assert.deepEqual(tests, { name: "Verify wrapper and release policy", run: TESTS });
+
+  const publish = release.jobs["publish-worker"];
+  assert.ok(publish, "missing publish job");
+  assert.equal(publish.needs, "preflight");
+  assert.equal(publish.if, MAIN);
+  assert.equal(publish.environment, "docker");
+  const meta = publish.steps.find(step => step.id === "meta");
+  assert.ok(meta.uses.startsWith("docker/metadata-action@"));
+  assert.equal(meta.with.images, "cyanautomation/rusty-fossil-pi-worker");
+  assert.equal(meta.with.tags.trim(), "type=sha,prefix=sha-,format=long");
+  const build = publish.steps.find(step => step.id === "build");
+  assert.ok(build.uses.startsWith("docker/build-push-action@"));
+  assert.equal(build.with.file, "worker/pi/Dockerfile.pi-worker");
+  assert.equal(build.with.platforms, "linux/amd64,linux/arm64");
+  assert.equal(build.with.push, true);
+  assert.equal(build.with.sbom, true);
+  assert.equal(build.with.provenance, "mode=max");
+  const verify = publish.steps.find(step => step.name === "Verify the published dependency on both platforms");
+  assert.equal(verify.env.IMAGE_DIGEST, "${{ steps.build.outputs.digest }}");
+  for (const required of ["docker run", "--network none", "--read-only", "--cap-drop ALL", "/opt/pi/node_modules/ws/package.json", "GITHUB_STEP_SUMMARY"]) {
+    assert.ok(verify.run.includes(required), `missing digest verification: ${required}`);
+  }
+}
+
+const ci = workflow(readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"));
+const release = workflow(readFileSync(new URL("../../.github/workflows/publish-pi-worker.yml", import.meta.url), "utf8"));
+
+test("Pi npm audit fails closed in CI and release preflight", () => {
+  checkAudit(ci.jobs["pi-dependency-audit"]);
+  checkAudit(release.jobs.preflight);
+});
+
+test("Pi release is main-only, gated, separately tagged and digest-verified", () => checkRelease(release));
+
+test("equivalent YAML formatting and reordered jobs preserve the release contract", () => {
+  const reordered = structuredClone(release);
+  reordered.jobs = { "publish-worker": reordered.jobs["publish-worker"], preflight: reordered.jobs.preflight };
+  checkRelease(workflow("# alternate formatting\n" + stringify(reordered, { indent: 4 })));
+  checkRelease(workflow(JSON.stringify(reordered)));
+});
+
+const unsafeChanges = [
+  ["silent non-main skip", w => { w.jobs.preflight.if = MAIN; }],
+  ["missing preflight", w => { delete w.jobs.preflight; }],
+  ["preflight environment", w => { w.jobs.preflight.environment = "docker"; }],
+  ["preflight registry login", w => { w.jobs.preflight.steps.push({ uses: "docker/login-action@v4" }); }],
+  ["alternate registry secret", w => { w.jobs.preflight.steps[2].env = { PASSWORD: "${{ secrets.REGISTRY_PASSWORD }}" }; }],
+  ["workflow-wide secret", w => { w.env = { PASSWORD: "${{ secrets.REGISTRY_PASSWORD }}" }; }],
+  ["checkout credentials persisted", w => { w.jobs.preflight.steps[1].with["persist-credentials"] = true; }],
+  ["conditional audit", w => { w.jobs.preflight.steps[3].if = "false"; }],
+  ["ignored audit failure", w => { w.jobs.preflight.steps[3]["continue-on-error"] = true; }],
+  ["missing dependency", w => { delete w.jobs["publish-worker"].needs; }],
+  ["publishing off main", w => { delete w.jobs["publish-worker"].if; }],
+  ["unsupported dispatch filter", w => { w.on.workflow_dispatch = { branches: ["main"] }; }],
+  ["PR publishing trigger", w => { w.on.pull_request = null; }],
+];
+
+for (const [label, mutate] of unsafeChanges) {
+  test(`release policy rejects ${label}`, () => {
+    const changed = structuredClone(release);
+    mutate(changed);
+    assert.throws(() => checkRelease(workflow(stringify(changed))));
+  });
+}
+
+test("main guard exits successfully only for main, without checkout or registry access", () => {
+  const gate = release.jobs.preflight.steps[0];
+  for (const [ref, status] of [["refs/heads/main", 0], ["refs/heads/feature", 1], ["refs/tags/v1", 1], ["refs/pull/43/merge", 1], ["", 1]]) {
+    const result = spawnSync("bash", ["-c", gate.run], { encoding: "utf8", env: { ...process.env, GITHUB_REF: ref } });
+    assert.ifError(result.error);
+    assert.equal(result.status, status, ref);
+    if (status !== 0) assert.ok(result.stdout.includes("Pi worker releases require main"));
+  }
+});
 
 // Temporary same-major overrides for GHSA-ghv9-86vm-4v8m and the three minimatch advisories.
 function checkPatchedGraph(manifest,lock) {

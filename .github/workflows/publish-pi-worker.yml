@@ -12,9 +12,16 @@ permissions:
 jobs:
   preflight:
     name: Verify Pi worker dependencies before release
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
+      - name: Require main branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Pi worker releases require main"
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
