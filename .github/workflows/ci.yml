@@ -158,6 +158,21 @@ jobs:
       - name: Run coordinator-to-supervisor process integration
         run: FOSSIL_SUPERVISORD_BIN="$GITHUB_WORKSPACE/target/debug/fossil-supervisord" cargo test -p rusty-fossil --test synthetic_execution_engine --locked -- --ignored
 
+  pi-docker-fixture:
+    name: Run isolated real-Pi Docker fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify Docker Engine is available
+        run: docker info
+      - name: Run isolated Pi fixture and publish redacted summary
+        run: bash worker/pi/test/run-docker-pilot.sh
+
   linux-targets:
     name: Cross build (${{ matrix.target }})
     runs-on: ubuntu-latest

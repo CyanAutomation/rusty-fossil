@@ -48,6 +48,7 @@ services:
       FOSSIL_GATEWAY_TEST_MOCK_MODE: "1"
       FOSSIL_GATEWAY_ENDPOINT: http://pi-mock-inference:8788/v1/chat/completions
       FOSSIL_GATEWAY_MODEL: gateway/disposable-test-model
+      FOSSIL_GATEWAY_TEST_MAX_REQUESTS: ${PI_PILOT_TEST_MAX_REQUESTS:-32}
       FOSSIL_GATEWAY_AUTH_TOKEN_FILE: /run/pilot/auth-token
       FOSSIL_GATEWAY_SIGNING_KEY_FILE: /run/pilot/signing-key
       FOSSIL_GATEWAY_TLS_CERT_FILE: /run/pilot/ca.pem

@@ -10,6 +10,7 @@ use bollard::{API_DEFAULT_VERSION, Docker};
 use fossil_core::contract::SoyuzRunStatus;
 use fossil_core::ids::{RunId, WorkerId};
 use fossil_core::queue::{CloudflarePullResponse, CloudflareQueueMessage};
+use fossil_gateway::GatewayTokenSigner;
 use fossil_queue::QueueDisposition;
 use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
 use fossil_storage::{ContainerLaunchState, SqliteStore};
@@ -20,6 +21,8 @@ use fossil_supervisor::{
 use fossil_workspace::{RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, WorkspaceIdentity};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
 use secrecy::SecretString;
+use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -36,6 +39,58 @@ const FIXTURE_COMMIT: &str = "13af0760607eb9a898ea4951515df3c10b93d138";
 const TASK_PROMPT: &str = "Read README.md and use the write tool once to replace its entire contents with exactly: # Pi fixture\n\nChanged by the real Pi tool call.\n . Do not change any other file.";
 const FIXTURE_CONTENT: &[u8] = b"# Pi fixture\n\nChanged by the real Pi tool call.\n";
 const BASE_CONTENT: &[u8] = b"# Pi fixture\n\nOriginal text.\n";
+const NETWORK_PROBE_SCRIPT: &str = r#"
+const health = await fetch('https://fossil-gateway:8787/healthz');
+if (health.status !== 204) throw new Error('broker health check failed');
+let providerBlocked = false;
+try {
+  await fetch('http://pi-mock-inference:8788/healthz', { signal: AbortSignal.timeout(750) });
+} catch {
+  providerBlocked = true;
+}
+if (!providerBlocked) throw new Error('worker network reached the mock provider directly');
+console.log(JSON.stringify({ brokerHealth: health.status, providerBlocked }));
+"#;
+const TOKEN_SCOPE_PROBE_SCRIPT: &str = r#"
+const token = (await import('node:fs')).readFileSync('/run/pilot/token', 'utf8').trim();
+const auth = { authorization: `Bearer ${token}` };
+const cost = await fetch('https://fossil-gateway:8787/v1/cost', { headers: auth });
+if (cost.status !== 200) throw new Error('run-scoped broker token was rejected');
+const report = await cost.json();
+const parts = token.split('.');
+const claims = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+claims.runId = '018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02';
+const changedPayload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+const changedToken = `${changedPayload}.${parts[1]}`;
+const changed = await fetch('https://fossil-gateway:8787/v1/cost', {
+  headers: { authorization: `Bearer ${changedToken}` },
+});
+if (changed.status !== 401) throw new Error('modified run fence was accepted');
+console.log(JSON.stringify({ alteredFence: changed.status, requestCount: report.requestCount }));
+"#;
+const REVOKE_PROBE_SCRIPT: &str = r#"
+const token = (await import('node:fs')).readFileSync('/run/pilot/token', 'utf8').trim();
+const auth = { authorization: `Bearer ${token}` };
+const revoked = await fetch('https://fossil-gateway:8787/__test/revoke', { method: 'POST', headers: auth });
+if (revoked.status !== 204) throw new Error('fixture token revocation failed');
+const replay = await fetch('https://fossil-gateway:8787/v1/cost', { headers: auth });
+if (replay.status !== 401) throw new Error('revoked token remained valid');
+console.log(JSON.stringify({ revoked: revoked.status, replay: replay.status }));
+"#;
+const BUDGET_PROBE_SCRIPT: &str = r#"
+const token = (await import('node:fs')).readFileSync('/run/pilot/token', 'utf8').trim();
+const auth = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+const request = await fetch('https://fossil-gateway:8787/v1/chat/completions', {
+  method: 'POST',
+  headers: auth,
+  body: JSON.stringify({ model: 'gateway/disposable-test-model', messages: [{ role: 'user', content: 'fixture probe' }], stream: true }),
+});
+if (request.status !== 429) throw new Error('exhausted fixture budget did not fail closed');
+const report = await fetch('https://fossil-gateway:8787/v1/cost', { headers: auth });
+if (report.status !== 200) throw new Error('budget report could not be read');
+const cost = await report.json();
+console.log(JSON.stringify({ exhausted: request.status, recordedRequests: cost.requestCount }));
+"#;
 
 struct IpcService {
     shutdown: watch::Sender<bool>,
@@ -56,6 +111,7 @@ struct Harness {
     store: SqliteStore,
     coordinator: Arc<AuthorizationCoordinator>,
     soyuz_client: SoyuzClient,
+    gateway_signing_key: SecretString,
     config: DockerRuntimeConfig,
     worker_id: WorkerId,
     run_id: RunId,
@@ -97,14 +153,16 @@ impl Harness {
         )
         .unwrap();
         let docker_socket = required_path("DOCKER_SOCKET_PATH");
+        let gateway_signing_key = required_secret_file("FOSSIL_PI_PILOT_SIGNING_KEY_FILE");
+        let gateway_auth_token = required_secret_file("FOSSIL_PI_PILOT_AUTH_TOKEN_FILE");
         let fixture = PiFixtureRuntime {
             workspace_root: workspace_root.clone(),
             fixture_repository: source_repository.clone(),
             fixture_commit: FIXTURE_COMMIT.to_owned(),
             worker_network: required("FOSSIL_PI_PILOT_NETWORK"),
             gateway_ca_certificate: required_path("FOSSIL_PI_PILOT_GATEWAY_CA"),
-            gateway_signing_key: required_secret_file("FOSSIL_PI_PILOT_SIGNING_KEY_FILE"),
-            gateway_auth_token: required_secret_file("FOSSIL_PI_PILOT_AUTH_TOKEN_FILE"),
+            gateway_signing_key: gateway_signing_key.clone(),
+            gateway_auth_token,
             model: "gateway/disposable-test-model".to_owned(),
             task_prompt: TASK_PROMPT.to_owned(),
             expected_file: "README.md".to_owned(),
@@ -138,6 +196,7 @@ impl Harness {
             store,
             coordinator,
             soyuz_client,
+            gateway_signing_key,
             config,
             worker_id,
             run_id,
@@ -238,6 +297,13 @@ impl Harness {
                 .join(format!("{}.gateway-token", identity.as_str()))
                 .exists()
         );
+        assert!(
+            std::fs::read_dir(&self.workspace_root)
+                .unwrap()
+                .next()
+                .is_none(),
+            "the fixture workspace root contains no run data or credentials"
+        );
     }
 }
 
@@ -288,9 +354,35 @@ async fn real_pi_run_is_authorised_diffed_and_replayed_once() {
         .fail_after_commit_once(harness.run_id, "completed")
         .await;
     assert_eq!(harness.deliver().await, QueueDisposition::Acknowledge);
+    let running = harness
+        .wait_for_state(ContainerLaunchState::ContainerRunning)
+        .await;
+    assert_broker_only_network(
+        running
+            .container_id
+            .as_deref()
+            .expect("running Pi fixture has a container ID"),
+    );
+    let token_path = run_token_path(&harness, &running);
+    let signer = GatewayTokenSigner::new(harness.gateway_signing_key.clone()).unwrap();
+    let token = std::fs::read_to_string(&token_path).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let claims = signer.verify(token.trim(), now_ms).unwrap();
+    assert_eq!(claims.run_id, running.run_id);
+    assert_eq!(claims.worker_id, running.worker_id);
+    assert_eq!(claims.claim_callback_id, running.claim_callback_id);
+    assert_eq!(claims.start_callback_id, running.start_callback_id);
+    let network_probe = run_node_probe(&token_path, NETWORK_PROBE_SCRIPT);
+    assert_eq!(network_probe["brokerHealth"], 204);
+    assert_eq!(network_probe["providerBlocked"], true);
+
     let launch = harness
         .wait_for_state(ContainerLaunchState::CleanupCompleted)
         .await;
+    assert_eq!(launch.container_id, running.container_id);
     assert_eq!(
         launch.workload_kind,
         fossil_storage::WorkloadKind::PiCodingV1
@@ -368,6 +460,9 @@ async fn real_pi_run_is_authorised_diffed_and_replayed_once() {
     assert_eq!(canonical.callback_count("completed"), 1);
     assert_eq!(canonical.request_count("completed"), 2);
     assert_eq!(harness.store.pending_callbacks().unwrap().len(), 0);
+    let scoped_token_probe = run_node_probe(&token_path, TOKEN_SCOPE_PROBE_SCRIPT);
+    assert_eq!(scoped_token_probe["alteredFence"], 401);
+    let requests_before_replay = scoped_token_probe["requestCount"].as_u64().unwrap();
 
     assert_eq!(harness.deliver().await, QueueDisposition::Acknowledge);
     let replayed_launch = harness
@@ -381,6 +476,14 @@ async fn real_pi_run_is_authorised_diffed_and_replayed_once() {
         ContainerLaunchState::CleanupCompleted
     );
     assert_container_absent(&docker, &launch.container_name).await;
+    let requests_after_replay =
+        run_node_probe(&token_path, TOKEN_SCOPE_PROBE_SCRIPT)["requestCount"]
+            .as_u64()
+            .unwrap();
+    assert_eq!(requests_after_replay, requests_before_replay);
+    let revoked = run_node_probe(&token_path, REVOKE_PROBE_SCRIPT);
+    assert_eq!(revoked["revoked"], 204);
+    assert_eq!(revoked["replay"], 401);
     harness.cleanup_workspace(&launch).await;
     harness.stop_ipc().await;
     let _ = std::fs::metadata(harness._directory.path());
@@ -414,6 +517,77 @@ async fn incomplete_pi_result_fails_closed_and_cleans_up() {
             .status,
         SoyuzRunStatus::Failed
     );
+    let docker = docker(&harness.docker_socket).await;
+    assert_container_absent(&docker, &launch.container_name).await;
+    harness.cleanup_workspace(&launch).await;
+    harness.stop_ipc().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and the local fixture stack with the broker stopped for this case"]
+async fn broker_outage_fails_closed_and_cleans_up() {
+    let mut harness = Harness::new().await;
+    stop_fixture_broker();
+    assert_eq!(harness.deliver().await, QueueDisposition::Acknowledge);
+    let launch = harness
+        .wait_for_state(ContainerLaunchState::CleanupCompleted)
+        .await;
+    assert_ne!(launch.outcome_class.as_deref(), Some("pi_completed"));
+    assert_eq!(
+        harness
+            .coordinator
+            .replay_pending_callbacks(100)
+            .await
+            .delivered,
+        1,
+        "the broker outage is recorded through the durable callback path"
+    );
+    assert_eq!(
+        harness
+            .simulator
+            .snapshot(harness.run_id)
+            .await
+            .unwrap()
+            .status,
+        SoyuzRunStatus::Failed
+    );
+    let docker = docker(&harness.docker_socket).await;
+    assert_container_absent(&docker, &launch.container_name).await;
+    harness.cleanup_workspace(&launch).await;
+    harness.stop_ipc().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and the local test broker Compose stack with a one-request fixture budget"]
+async fn fixture_budget_exhaustion_fails_closed_and_cleans_up() {
+    let mut harness = Harness::new().await;
+    assert_eq!(harness.deliver().await, QueueDisposition::Acknowledge);
+    let launch = harness
+        .wait_for_state(ContainerLaunchState::CleanupCompleted)
+        .await;
+    assert_ne!(launch.outcome_class.as_deref(), Some("pi_completed"));
+    assert_eq!(
+        harness
+            .coordinator
+            .replay_pending_callbacks(100)
+            .await
+            .delivered,
+        1,
+        "budget exhaustion is delivered through the durable failure callback"
+    );
+    assert_eq!(
+        harness
+            .simulator
+            .snapshot(harness.run_id)
+            .await
+            .unwrap()
+            .status,
+        SoyuzRunStatus::Failed
+    );
+    let token_path = run_token_path(&harness, &launch);
+    let budget_report = run_node_probe(&token_path, BUDGET_PROBE_SCRIPT);
+    assert_eq!(budget_report["exhausted"], 429);
+    assert_eq!(budget_report["recordedRequests"], 1);
     let docker = docker(&harness.docker_socket).await;
     assert_container_absent(&docker, &launch.container_name).await;
     harness.cleanup_workspace(&launch).await;
@@ -587,6 +761,128 @@ async fn assert_container_absent(docker: &Docker, name: &str) {
         Err(error) => panic!("unexpected container inspection error: {error}"),
         Ok(_) => panic!("per-run worker container {name} was not removed"),
     }
+}
+
+fn run_token_path(harness: &Harness, launch: &fossil_storage::ContainerLaunchRecord) -> PathBuf {
+    let identity = WorkspaceIdentity::parse(launch.workspace_identity.as_deref().unwrap()).unwrap();
+    harness
+        .workspace_root
+        .join(format!("{}.gateway-token", identity.as_str()))
+}
+
+fn assert_broker_only_network(worker_container_id: &str) {
+    let worker_network = required("FOSSIL_PI_PILOT_NETWORK");
+    let gateway_network = required("FOSSIL_PI_PILOT_GATEWAY_NETWORK");
+    let broker_id = required("FOSSIL_PI_PILOT_BROKER_CONTAINER_ID");
+    let provider_id = required("FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID");
+    assert!(docker_network_is_internal(&worker_network));
+    assert!(docker_network_is_internal(&gateway_network));
+    assert_eq!(
+        docker_container_networks(worker_container_id),
+        HashSet::from([worker_network.clone()]),
+        "the Pi worker is attached only to its internal broker network"
+    );
+    assert_eq!(
+        docker_container_networks(&broker_id),
+        HashSet::from([worker_network, gateway_network.clone()]),
+        "only the broker bridges the two internal fixture networks"
+    );
+    assert_eq!(
+        docker_container_networks(&provider_id),
+        HashSet::from([gateway_network]),
+        "the mock provider is reachable only from the broker network"
+    );
+}
+
+fn docker_container_networks(container_id: &str) -> HashSet<String> {
+    let output = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{json .NetworkSettings.Networks}}",
+            container_id,
+        ])
+        .output()
+        .expect("Docker CLI inspects fixture network attachments");
+    assert!(
+        output.status.success(),
+        "Docker CLI inspected a fixture container"
+    );
+    let networks: Value = serde_json::from_slice(&output.stdout).unwrap();
+    networks.as_object().unwrap().keys().cloned().collect()
+}
+
+fn docker_network_is_internal(network: &str) -> bool {
+    let output = Command::new("docker")
+        .args(["network", "inspect", "--format", "{{.Internal}}", network])
+        .output()
+        .expect("Docker CLI inspects fixture network policy");
+    assert!(
+        output.status.success(),
+        "Docker CLI inspected a fixture network"
+    );
+    String::from_utf8(output.stdout).unwrap().trim() == "true"
+}
+
+fn stop_fixture_broker() {
+    let broker_id = required("FOSSIL_PI_PILOT_BROKER_CONTAINER_ID");
+    let output = Command::new("docker")
+        .args(["stop", &broker_id])
+        .output()
+        .expect("Docker CLI stops the fixture broker for the outage case");
+    assert!(
+        output.status.success(),
+        "the fixture broker stopped for the outage case"
+    );
+}
+
+fn run_node_probe(token_path: &Path, script: &str) -> Value {
+    let network = required("FOSSIL_PI_PILOT_NETWORK");
+    let ca = required_path("FOSSIL_PI_PILOT_GATEWAY_CA");
+    let image = required("FOSSIL_PI_PILOT_NODE_IMAGE");
+    let instance = required("FOSSIL_PI_PILOT_INSTANCE_ID");
+    let label = format!("io.rusty-fossil.test-pilot-instance={instance}");
+    let ca_mount = format!("{}:/run/pilot/ca.pem:ro", ca.display());
+    let token_mount = format!("{}:/run/pilot/token:ro", token_path.display());
+    let output = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--user",
+            "65532:65532",
+            "--network",
+            &network,
+            "--label",
+            &label,
+            "--volume",
+            &ca_mount,
+            "--volume",
+            &token_mount,
+            "--env",
+            "NODE_EXTRA_CA_CERTS=/run/pilot/ca.pem",
+            "--entrypoint",
+            "node",
+            &image,
+            "-e",
+            script,
+        ])
+        .output()
+        .expect("Docker CLI runs a disposable fixture network probe");
+    let probe_error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the disposable fixture network probe succeeded (exit {}): {}",
+        output.status.code().unwrap_or(-1),
+        probe_error.trim()
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)
+        .expect("the fixture network probe returned a redacted JSON result");
+    report
 }
 
 fn required(name: &str) -> String {

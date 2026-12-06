@@ -22,6 +22,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(feature = "test-support")]
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -46,6 +48,9 @@ pub enum BrokerError {
     ProviderFailure,
     #[error("gateway request ledger is unavailable")]
     LedgerUnavailable,
+    #[cfg(feature = "test-support")]
+    #[error("fixture model request budget is exhausted")]
+    BudgetExceeded,
     #[error("system clock is unavailable")]
     ClockUnavailable,
 }
@@ -458,6 +463,28 @@ impl GatewayRequestLedger {
         claims: &GatewayTokenClaims,
         request_id: EventId,
     ) -> Result<(), BrokerError> {
+        self.begin_request_inner(claims, request_id, None)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn begin_request_with_test_limit(
+        &self,
+        claims: &GatewayTokenClaims,
+        request_id: EventId,
+        max_requests: u64,
+    ) -> Result<(), BrokerError> {
+        if !(1..=64).contains(&max_requests) {
+            return Err(BrokerError::InvalidConfiguration);
+        }
+        self.begin_request_inner(claims, request_id, Some(max_requests))
+    }
+
+    fn begin_request_inner(
+        &self,
+        claims: &GatewayTokenClaims,
+        request_id: EventId,
+        max_requests: Option<u64>,
+    ) -> Result<(), BrokerError> {
         let mut connection = self
             .connection
             .lock()
@@ -502,6 +529,23 @@ impl GatewayRequestLedger {
                     )
                     .map_err(|_| BrokerError::LedgerUnavailable)?;
             }
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(max_requests) = max_requests {
+            let recorded_requests: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM gateway_request_cost WHERE run_id = ?1",
+                    [claims.run_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(|_| BrokerError::LedgerUnavailable)?;
+            if u64::try_from(recorded_requests).unwrap_or(u64::MAX) >= max_requests {
+                return Err(BrokerError::BudgetExceeded);
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        if max_requests.is_some() {
+            return Err(BrokerError::InvalidConfiguration);
         }
         transaction
             .execute(
@@ -944,6 +988,10 @@ pub struct GatewayBroker {
     ledger: GatewayRequestLedger,
     log_reader: std::sync::Arc<dyn GatewayLogReader>,
     upstream: std::sync::Arc<dyn GatewayUpstream>,
+    #[cfg(feature = "test-support")]
+    test_max_requests: Option<u64>,
+    #[cfg(feature = "test-support")]
+    test_revoked_fences: Mutex<HashSet<String>>,
 }
 
 impl GatewayBroker {
@@ -980,8 +1028,12 @@ impl GatewayBroker {
         gateway_auth_token: SecretString,
         signer: GatewayTokenSigner,
         ledger: GatewayRequestLedger,
+        max_requests: Option<u64>,
     ) -> Result<Self, BrokerError> {
         if endpoint.as_str() != "http://pi-mock-inference:8788/v1/chat/completions" {
+            return Err(BrokerError::InvalidConfiguration);
+        }
+        if max_requests.is_some_and(|limit| !(1..=64).contains(&limit)) {
             return Err(BrokerError::InvalidConfiguration);
         }
         struct NoopLogReader;
@@ -993,7 +1045,7 @@ impl GatewayBroker {
         }
 
         let upstream = std::sync::Arc::new(ReqwestGatewayUpstream::new()?);
-        Self::with_clients(
+        let mut broker = Self::with_clients(
             endpoint,
             model,
             gateway_auth_token,
@@ -1001,7 +1053,9 @@ impl GatewayBroker {
             ledger,
             std::sync::Arc::new(NoopLogReader),
             upstream,
-        )
+        )?;
+        broker.test_max_requests = max_requests;
+        Ok(broker)
     }
 
     fn with_clients(
@@ -1030,14 +1084,21 @@ impl GatewayBroker {
             ledger,
             log_reader,
             upstream,
+            #[cfg(feature = "test-support")]
+            test_max_requests: None,
+            #[cfg(feature = "test-support")]
+            test_revoked_fences: Mutex::new(HashSet::new()),
         })
     }
 
     pub fn router(self: std::sync::Arc<Self>) -> Router {
-        Router::new()
+        let router = Router::new()
             .route("/healthz", get(health))
             .route("/v1/chat/completions", post(infer))
-            .route("/v1/cost", get(cost_report))
+            .route("/v1/cost", get(cost_report));
+        #[cfg(feature = "test-support")]
+        let router = router.route("/__test/revoke", post(revoke_test_token));
+        router
             .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
             .with_state(self)
     }
@@ -1050,9 +1111,22 @@ impl GatewayBroker {
         let token = bearer_token(headers).ok_or(BrokerError::InvalidToken)?;
         let now = now_ms()?;
         let claims = self.signer.verify(token, now)?;
+        #[cfg(feature = "test-support")]
+        if self.test_token_is_revoked(&claims)? {
+            return Err(BrokerError::InvalidToken);
+        }
         let request = validate_completion_request(body, &self.model)?;
         let request_body = serde_json::to_vec(&request).map_err(|_| BrokerError::InvalidRequest)?;
         let request_id = EventId::new();
+        #[cfg(feature = "test-support")]
+        match self.test_max_requests {
+            Some(max_requests) => {
+                self.ledger
+                    .begin_request_with_test_limit(&claims, request_id, max_requests)?
+            }
+            None => self.ledger.begin_request(&claims, request_id)?,
+        }
+        #[cfg(not(feature = "test-support"))]
         self.ledger.begin_request(&claims, request_id)?;
 
         let response = self
@@ -1094,12 +1168,34 @@ impl GatewayBroker {
             .map_err(|_| BrokerError::ProviderFailure)
     }
 
+    #[cfg(feature = "test-support")]
+    fn revoke_test_token(&self, token: &str) -> Result<(), BrokerError> {
+        let claims = self.signer.verify(token, now_ms()?)?;
+        self.test_revoked_fences
+            .lock()
+            .map_err(|_| BrokerError::LedgerUnavailable)?
+            .insert(test_fence_key(&claims));
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    fn test_token_is_revoked(&self, claims: &GatewayTokenClaims) -> Result<bool, BrokerError> {
+        self.test_revoked_fences
+            .lock()
+            .map(|revoked| revoked.contains(&test_fence_key(claims)))
+            .map_err(|_| BrokerError::LedgerUnavailable)
+    }
+
     async fn refresh_cost_report(
         &self,
         headers: &HeaderMap,
     ) -> Result<GatewayCostReport, BrokerError> {
         let token = bearer_token(headers).ok_or(BrokerError::InvalidToken)?;
         let claims = self.signer.verify(token, now_ms()?)?;
+        #[cfg(feature = "test-support")]
+        if self.test_token_is_revoked(&claims)? {
+            return Err(BrokerError::InvalidToken);
+        }
         for log_id in self.ledger.pending_log_ids(&claims)? {
             if let Some(cost_usd) = self.log_reader.cost_usd(&log_id).await? {
                 self.ledger.record_gateway_cost(&log_id, cost_usd)?;
@@ -1120,8 +1216,36 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         })
 }
 
+#[cfg(feature = "test-support")]
+fn test_fence_key(claims: &GatewayTokenClaims) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}",
+        claims.run_id,
+        claims.worker_id,
+        claims.claim_callback_id,
+        claims.start_callback_id,
+        claims.issued_at_ms,
+        claims.expires_at_ms
+    )
+}
+
 async fn health() -> impl IntoResponse {
     StatusCode::NO_CONTENT
+}
+
+#[cfg(feature = "test-support")]
+async fn revoke_test_token(
+    State(broker): State<std::sync::Arc<GatewayBroker>>,
+    headers: HeaderMap,
+) -> StatusCode {
+    let Some(token) = bearer_token(&headers) else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    match broker.revoke_test_token(token) {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(BrokerError::InvalidToken) => StatusCode::UNAUTHORIZED,
+        Err(_) => StatusCode::BAD_GATEWAY,
+    }
 }
 
 async fn infer(
@@ -1135,6 +1259,8 @@ async fn infer(
             let status = match error {
                 BrokerError::InvalidToken => StatusCode::UNAUTHORIZED,
                 BrokerError::InvalidRequest => StatusCode::BAD_REQUEST,
+                #[cfg(feature = "test-support")]
+                BrokerError::BudgetExceeded => StatusCode::TOO_MANY_REQUESTS,
                 BrokerError::InvalidConfiguration
                 | BrokerError::LedgerUnavailable
                 | BrokerError::ClockUnavailable
@@ -1147,7 +1273,9 @@ async fn infer(
             } else if matches!(error, BrokerError::InvalidRequest) {
                 tracing::warn!("model gateway rejected an invalid completion request");
             }
-            let body = if status == StatusCode::BAD_GATEWAY {
+            let body = if status == StatusCode::TOO_MANY_REQUESTS {
+                r#"{"error":{"type":"budget_exhausted","message":"fixture request limit reached"}}"#
+            } else if status == StatusCode::BAD_GATEWAY {
                 r#"{"error":{"type":"upstream_error","message":"model gateway request failed"}}"#
             } else {
                 r#"{"error":{"type":"request_rejected","message":"model request rejected"}}"#
@@ -1178,6 +1306,8 @@ async fn cost_report(
             let status = match error {
                 BrokerError::InvalidToken => StatusCode::UNAUTHORIZED,
                 BrokerError::InvalidRequest => StatusCode::BAD_REQUEST,
+                #[cfg(feature = "test-support")]
+                BrokerError::BudgetExceeded => StatusCode::TOO_MANY_REQUESTS,
                 BrokerError::InvalidConfiguration
                 | BrokerError::LedgerUnavailable
                 | BrokerError::ClockUnavailable
@@ -1388,6 +1518,37 @@ mod tests {
         assert_eq!(report.pending_request_count, 0);
         assert!(report.complete);
         assert!((report.estimated_cost_usd - 0.025).abs() < 0.000_001);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn fixture_request_budget_rejects_before_recording_or_forwarding_an_extra_request() {
+        let ledger = GatewayRequestLedger::open_in_memory().unwrap();
+        let now = now_ms().unwrap();
+        let run = claims(now);
+        ledger
+            .begin_request_with_test_limit(&run, EventId::new(), 1)
+            .unwrap();
+        assert_eq!(
+            ledger.begin_request_with_test_limit(&run, EventId::new(), 1),
+            Err(BrokerError::BudgetExceeded)
+        );
+        assert_eq!(ledger.cost_report(&run).unwrap().request_count, 1);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn fixture_revocation_is_limited_to_the_signed_run_fence() {
+        let (broker, _, token) = test_broker(200, "application/json", b"{}");
+        let signer = GatewayTokenSigner::new(SecretString::from("s".repeat(48))).unwrap();
+        let claims = signer.verify(&token, now_ms().unwrap()).unwrap();
+        assert!(!broker.test_token_is_revoked(&claims).unwrap());
+        broker.revoke_test_token(&token).unwrap();
+        assert!(broker.test_token_is_revoked(&claims).unwrap());
+
+        let mut other_run = claims.clone();
+        other_run.run_id = RunId::parse("018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02").unwrap();
+        assert!(!broker.test_token_is_revoked(&other_run).unwrap());
     }
 
     #[tokio::test]
