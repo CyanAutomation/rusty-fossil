@@ -55,7 +55,34 @@ supervisor IPC service, and redelivers the Queue message to check that execution
 is not repeated.
 
 The no-tool case must fail closed as execution_uncertain; the cancellation case
-must end cancelled; denied authorization must not claim or start a run. Each
-Docker test verifies the worker container is gone. The successful test also
-verifies cleanup of the checkout, prompt and run-scoped token. The Compose trap
-removes the broker, mock provider and internal networks.
+must end cancelled; denied authorization must not claim or start a run. The
+broker outage and one-request budget exhaustion cases must end in failure and
+must not become pi_completed. The budget is test-support-only; normal broker
+builds remain uncapped and do not include the fixture token-revocation route.
+
+The successful case independently checks the changed file bytes and exact Git
+change list, then checks that a tampered run fence is rejected, a revoked token
+is rejected, the worker can reach the broker but not the mock provider, and
+the worker is attached only to the internal broker network. It simulates a
+lost response after Soyuz commits a terminal callback, retries the same
+durable callback, restarts the supervisor IPC service, and redelivers the
+Queue message. It asserts one logical terminal callback and no additional
+model requests or worker container on replay. Every terminal case checks that
+the worker container, checkout, staged prompt, and run token are removed. The
+Compose trap removes the broker, mock provider, internal networks, and
+generated fixture credentials.
+
+## Repeatable CI
+
+The dedicated `pi-docker-fixture` job in `.github/workflows/ci.yml` invokes the
+same script above on a Docker Engine runner. It builds the test-only broker and
+mock provider plus the pinned Pi image, then runs success, no-tool,
+cancellation, broker-outage, budget-exhaustion, and denied-authorization
+cases. It records the three local image IDs, outcomes, resource limits, and
+network boundaries in the GitHub Actions step summary. The summary is
+allowlisted and redaction-checked; it contains no task prompt, provider
+credential, run token, signing key, or TLS key. The CI host is AMD64, so this is
+repeatable Docker fixture evidence, not a native ARM64 run.
+
+For an operator-approved native ARM64 run and its rollback procedure, see the
+[native ARM64 runbook](PHASE-2C.2B-NATIVE-ARM64-RUNBOOK.md).

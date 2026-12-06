@@ -72,6 +72,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ledger = GatewayRequestLedger::open(&ledger_path)?;
     let signer = GatewayTokenSigner::new(signing_key)?;
     #[cfg(feature = "test-support")]
+    let test_max_requests = if test_mock {
+        Some(std::env::var("FOSSIL_GATEWAY_TEST_MAX_REQUESTS")?.parse::<u64>()?)
+    } else {
+        None
+    };
+    #[cfg(feature = "test-support")]
     let broker = if test_mock {
         std::sync::Arc::new(GatewayBroker::new_mock_for_test(
             endpoint,
@@ -79,6 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             gateway_auth_token,
             signer,
             ledger,
+            test_max_requests,
         )?)
     } else {
         std::sync::Arc::new(GatewayBroker::new(
