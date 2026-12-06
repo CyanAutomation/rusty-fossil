@@ -1649,7 +1649,7 @@ impl SqliteStore {
                 // Docker supervisor rejects Pi records before interpreting it.
                 profile.profile_version == "pi-coding-v1"
                     && scenario == fossil_core::execution::SyntheticScenario::Success
-                    && is_pinned_pi_worker_image(&profile.image_identity)
+                    && is_allowed_pi_worker_image(&profile.image_identity)
                     && profile
                         .repository_url
                         .as_deref()
@@ -3607,6 +3607,62 @@ fn is_pinned_pi_worker_image(image: &str) -> bool {
         return false;
     };
     repository == TRUSTED_PI_WORKER_IMAGE && is_sha256_digest(Some(digest))
+}
+
+fn is_allowed_pi_worker_image(image: &str) -> bool {
+    if is_pinned_pi_worker_image(image) {
+        return true;
+    }
+    #[cfg(feature = "test-support")]
+    {
+        return image.strip_prefix("sha256:").is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        });
+    }
+    #[cfg(not(feature = "test-support"))]
+    false
+}
+
+#[cfg(test)]
+mod pi_worker_image_tests {
+    use super::{is_allowed_pi_worker_image, is_pinned_pi_worker_image};
+
+    #[test]
+    fn registry_worker_requires_its_exact_sha256_digest() {
+        assert!(is_pinned_pi_worker_image(&format!(
+            "ghcr.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
+            "a".repeat(64)
+        )));
+        assert!(!is_pinned_pi_worker_image(
+            "ghcr.io/attacker/rusty-fossil-pi-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn pilot_only_accepts_an_immutable_local_image_id() {
+        assert!(is_allowed_pi_worker_image(&format!(
+            "sha256:{}",
+            "a".repeat(64)
+        )));
+        assert!(!is_allowed_pi_worker_image("rusty-fossil/pi-worker:pilot"));
+        assert!(!is_allowed_pi_worker_image(&format!(
+            "sha256:{}",
+            "A".repeat(64)
+        )));
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn production_policy_rejects_local_image_ids() {
+        assert!(!is_allowed_pi_worker_image(&format!(
+            "sha256:{}",
+            "a".repeat(64)
+        )));
+    }
 }
 
 fn parse_synthetic_scenario(

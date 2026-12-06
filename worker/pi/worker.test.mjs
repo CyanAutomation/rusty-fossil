@@ -215,7 +215,8 @@ test("pins a multiarch Node image and runs the worker without root", async () =>
   assert.match(dockerfile, /^FROM node:26-bookworm-slim@sha256:[a-f0-9]{64} AS worker$/m);
   assert.match(dockerfile, /^USER 65532:65532$/m);
   assert.match(dockerfile, /npm ci --omit=dev/);
-  assert.match(dockerfile, /ca-certificates git/);
+  assert.doesNotMatch(dockerfile, /apt-get/);
+  assert.doesNotMatch(dockerfile, /\bgit\b/);
   assert.match(dockerfile, /mkdir -p [^\n]*\/run\/fossil/);
   assert.match(dockerfile, /touch \/run\/fossil\/task-prompt\.txt/);
   assert.match(dockerfile, /\/run\/fossil\/gateway-token/);

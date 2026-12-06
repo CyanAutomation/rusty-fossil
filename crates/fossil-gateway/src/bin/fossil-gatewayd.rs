@@ -15,6 +15,13 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "test-support")]
+    if std::env::args().nth(1).as_deref() == Some("--healthcheck") {
+        let address = "127.0.0.1:8787".parse()?;
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))?;
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -22,7 +29,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
-    let endpoint = GatewayEndpoint::parse(&required("FOSSIL_GATEWAY_ENDPOINT")?)?;
+    let test_mock = match std::env::var("FOSSIL_GATEWAY_TEST_MOCK_MODE") {
+        Ok(value) if value == "1" => true,
+        Ok(_) => return Err("FOSSIL_GATEWAY_TEST_MOCK_MODE must be unset or 1".into()),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(_) => return Err("FOSSIL_GATEWAY_TEST_MOCK_MODE is invalid".into()),
+    };
+    let endpoint_value = required("FOSSIL_GATEWAY_ENDPOINT")?;
+    #[cfg(feature = "test-support")]
+    let endpoint = if test_mock {
+        GatewayEndpoint::parse_mock_for_test(&endpoint_value)?
+    } else {
+        GatewayEndpoint::parse(&endpoint_value)?
+    };
+    #[cfg(not(feature = "test-support"))]
+    let endpoint = {
+        if test_mock {
+            return Err("test mock endpoint requires a test-support build".into());
+        }
+        GatewayEndpoint::parse(&endpoint_value)?
+    };
     let model = required("FOSSIL_GATEWAY_MODEL")?;
     let gateway_auth_token = read_secret_file("FOSSIL_GATEWAY_AUTH_TOKEN_FILE", 32, 4096)?;
     let signing_key = read_secret_file("FOSSIL_GATEWAY_SIGNING_KEY_FILE", 32, 512)?;
@@ -45,6 +71,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ledger = GatewayRequestLedger::open(&ledger_path)?;
     let signer = GatewayTokenSigner::new(signing_key)?;
+    #[cfg(feature = "test-support")]
+    let broker = if test_mock {
+        std::sync::Arc::new(GatewayBroker::new_mock_for_test(
+            endpoint,
+            model,
+            gateway_auth_token,
+            signer,
+            ledger,
+        )?)
+    } else {
+        std::sync::Arc::new(GatewayBroker::new(
+            endpoint,
+            model,
+            gateway_auth_token,
+            signer,
+            ledger,
+        )?)
+    };
+    #[cfg(not(feature = "test-support"))]
     let broker = std::sync::Arc::new(GatewayBroker::new(
         endpoint,
         model,

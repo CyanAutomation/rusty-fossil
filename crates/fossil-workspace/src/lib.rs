@@ -10,9 +10,15 @@
 use fossil_core::queue::{PublishMode, SoyuzRunRequest, TaskMode};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+#[cfg(feature = "test-support")]
+use std::fs::OpenOptions;
 use std::io;
+#[cfg(feature = "test-support")]
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "test-support")]
+use std::process::Command as StdCommand;
 use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
@@ -25,6 +31,9 @@ use url::Url;
 use uuid::Uuid;
 
 pub const PILOT_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/somatic";
+#[cfg(feature = "test-support")]
+pub const TEST_PI_FIXTURE_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/rusty-fossil";
+pub const MAX_TASK_PROMPT_BYTES: usize = 32 * 1024;
 
 const GIT_OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -170,6 +179,15 @@ pub struct PreparedWorkspace {
     repository_url: String,
     authorized_git_ref: String,
     resolved_commit: String,
+}
+
+/// Identity of an immutable staged task-prompt payload. The path is derived
+/// from the workspace identity and never comes from the run request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptPayload {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub byte_count: usize,
 }
 
 /// Bounded metadata from the trusted Git diff between a prepared workspace's
@@ -392,6 +410,167 @@ impl RepositoryPolicy {
         Ok(self.prepared_workspace(identity, final_path, resolved))
     }
 
+    /// Prepare a local test fixture with the same repository policy and
+    /// inspection rules as the remote pilot. This method is compiled only in
+    /// `test-support` builds; it accepts a local Git object store so the test
+    /// never fetches an external repository.
+    #[cfg(feature = "test-support")]
+    pub async fn prepare_local_fixture_for_test(
+        &self,
+        request: &SoyuzRunRequest,
+        source_repository: impl AsRef<Path>,
+        resolved_commit: &str,
+        identity: WorkspaceIdentity,
+    ) -> Result<PreparedWorkspace, WorkspaceError> {
+        let approved = self.authorize_request(request)?;
+        validate_commit(resolved_commit)?;
+        let source_repository = fs::canonicalize(source_repository.as_ref())?;
+        if !source_repository.is_dir() || source_repository.starts_with(&self.workspace_root) {
+            return Err(WorkspaceError::RepositoryNotApproved);
+        }
+
+        let final_path = self.workspace_path(&identity);
+        if path_exists_no_follow(&final_path)? {
+            let resolved = ResolvedRepository {
+                approved,
+                resolved_commit: resolved_commit.to_owned(),
+            };
+            let workspace = self
+                .restore_prepared_workspace(
+                    identity,
+                    resolved.repository_url(),
+                    resolved.authorized_git_ref(),
+                    resolved.resolved_commit(),
+                )
+                .await?;
+            self.inspect_changes(&workspace).await?;
+            return Ok(workspace);
+        }
+
+        let source_head = local_git_text(&source_repository, &["rev-parse", "--verify", "HEAD"])?;
+        let source_commit = local_git_text(
+            &source_repository,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{resolved_commit}^{{commit}}"),
+            ],
+        )?;
+        if source_commit != resolved_commit || source_head != resolved_commit {
+            return Err(WorkspaceError::WorkspaceIdentityConflict);
+        }
+        let tree = local_git_output(
+            &source_repository,
+            &["ls-tree", "--full-tree", "-r", "-l", "-z", resolved_commit],
+        )?;
+        validate_repository_tree(&tree)?;
+
+        let staging_path = self
+            .workspace_root
+            .join(format!(".{}.preparing", identity.as_str()));
+        if path_exists_no_follow(&staging_path)? {
+            return Err(WorkspaceError::WorkspaceIdentityConflict);
+        }
+        fs::create_dir(&staging_path)?;
+        set_private_permissions(&staging_path)?;
+        let result = (|| {
+            local_git_clone(&self.workspace_root, &source_repository, &staging_path)?;
+            local_git_quiet(&staging_path, &["checkout", "--detach", resolved_commit])?;
+            local_git_quiet(
+                &staging_path,
+                &[
+                    "config",
+                    "--local",
+                    "remote.origin.url",
+                    approved.repository_url(),
+                ],
+            )?;
+            let head = local_git_text(&staging_path, &["rev-parse", "--verify", "HEAD"])?;
+            if head != resolved_commit {
+                return Err(WorkspaceError::WorkspaceIdentityConflict);
+            }
+            make_fixture_checkout_writable(&staging_path)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = remove_direct_child(&self.workspace_root, &staging_path);
+            return Err(error);
+        }
+        if path_exists_no_follow(&final_path)? {
+            let _ = remove_direct_child(&self.workspace_root, &staging_path);
+            return Err(WorkspaceError::WorkspaceIdentityConflict);
+        }
+        fs::rename(&staging_path, &final_path)
+            .map_err(|_| WorkspaceError::WorkspaceIdentityConflict)?;
+
+        Ok(PreparedWorkspace {
+            identity,
+            path: final_path,
+            repository_url: approved.repository_url().to_owned(),
+            authorized_git_ref: approved.authorized_git_ref,
+            resolved_commit: resolved_commit.to_owned(),
+        })
+    }
+
+    /// Atomically stage the existing bounded prompt payload as an immutable
+    /// file beside the per-run checkout. Replays reuse it only when its bytes
+    /// match the canonical descriptor exactly.
+    #[cfg(feature = "test-support")]
+    pub fn stage_prompt_for_test(
+        &self,
+        identity: &WorkspaceIdentity,
+        prompt: &str,
+    ) -> Result<PromptPayload, WorkspaceError> {
+        let bytes = prompt.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_TASK_PROMPT_BYTES || prompt.trim().is_empty() {
+            return Err(WorkspaceError::MissingTaskPrompt);
+        }
+        let path = self.prompt_path(identity);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                if metadata.file_type().is_symlink()
+                    || !metadata.is_file()
+                    || metadata.len() as usize != bytes.len()
+                    || metadata.permissions().mode() & 0o222 != 0
+                {
+                    return Err(WorkspaceError::WorkspaceIdentityConflict);
+                }
+                let mut existing = Vec::with_capacity(bytes.len());
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&path)?
+                    .take((MAX_TASK_PROMPT_BYTES + 1) as u64)
+                    .read_to_end(&mut existing)?;
+                if existing != bytes {
+                    return Err(WorkspaceError::WorkspaceIdentityConflict);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true).mode(0o444);
+                let mut file = options.open(&path)?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
+            Err(error) => return Err(WorkspaceError::Io(error)),
+        }
+        Ok(PromptPayload {
+            path,
+            sha256: hex_digest(&ring::digest::digest(&ring::digest::SHA256, bytes)),
+            byte_count: bytes.len(),
+        })
+    }
+
+    /// The immutable prompt path associated with one safe workspace identity.
+    #[cfg(feature = "test-support")]
+    pub fn prompt_path(&self, identity: &WorkspaceIdentity) -> PathBuf {
+        self.workspace_root
+            .join(format!("{}.task-prompt", identity.as_str()))
+    }
+
     /// Reopen an existing per-run checkout from persisted host metadata after
     /// restart. The pinned HEAD and exact origin are verified, but worktree
     /// changes are retained for trusted validation and publication inspection.
@@ -544,10 +723,21 @@ impl RepositoryPolicy {
     /// container is gone.
     pub fn cleanup(&self, identity: &WorkspaceIdentity) -> Result<(), WorkspaceError> {
         let path = self.workspace_path(identity);
-        if !path_exists_no_follow(&path)? {
-            return Ok(());
+        if path_exists_no_follow(&path)? {
+            remove_direct_child(&self.workspace_root, &path)?;
         }
-        remove_direct_child(&self.workspace_root, &path)
+        #[cfg(feature = "test-support")]
+        {
+            let prompt = self.prompt_path(identity);
+            if path_exists_no_follow(&prompt)? {
+                let metadata = fs::symlink_metadata(&prompt)?;
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(WorkspaceError::UnsafeCleanupTarget);
+                }
+                fs::remove_file(prompt)?;
+            }
+        }
+        Ok(())
     }
 
     fn authorize_repository(
@@ -1155,6 +1345,149 @@ fn remove_direct_child(root: &Path, path: &Path) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+fn local_git_command(cwd: &Path) -> StdCommand {
+    let mut command = StdCommand::new("git");
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+        .env("HOME", "/")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("diff.external=")
+        .arg("-c")
+        .arg("credential.helper=")
+        .arg("-c")
+        .arg("protocol.file.allow=always")
+        .arg("-c")
+        .arg("protocol.ext.allow=never")
+        .arg("-c")
+        .arg("protocol.ssh.allow=never")
+        .arg("-c")
+        .arg("fetch.recurseSubmodules=false")
+        .arg("-c")
+        .arg("submodule.recurse=false");
+    command
+}
+
+#[cfg(feature = "test-support")]
+fn local_git_quiet(cwd: &Path, args: &[&str]) -> Result<(), WorkspaceError> {
+    let status = local_git_command(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| WorkspaceError::GitFailed)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(WorkspaceError::GitFailed)
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn local_git_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, WorkspaceError> {
+    let output = local_git_command(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| WorkspaceError::GitFailed)?;
+    if !output.status.success() {
+        return Err(WorkspaceError::GitFailed);
+    }
+    if output.stdout.len() > MAX_GIT_TREE_BYTES {
+        return Err(WorkspaceError::GitOutputTooLarge);
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(feature = "test-support")]
+fn local_git_text(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+    let output = local_git_output(cwd, args)?;
+    let text = std::str::from_utf8(&output).map_err(|_| WorkspaceError::InvalidGitOutput)?;
+    Ok(text.trim().to_owned())
+}
+
+#[cfg(feature = "test-support")]
+fn local_git_clone(
+    cwd: &Path,
+    source_repository: &Path,
+    destination: &Path,
+) -> Result<(), WorkspaceError> {
+    let source = source_repository
+        .to_str()
+        .ok_or(WorkspaceError::RepositoryNotApproved)?;
+    let destination = destination
+        .to_str()
+        .ok_or(WorkspaceError::UnsafeCleanupTarget)?;
+    local_git_quiet(
+        cwd,
+        &[
+            "clone",
+            "--no-hardlinks",
+            "--no-checkout",
+            "--quiet",
+            "--",
+            source,
+            destination,
+        ],
+    )
+}
+
+#[cfg(feature = "test-support")]
+fn make_fixture_checkout_writable(root: &Path) -> Result<(), WorkspaceError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn visit(directory: &Path) -> Result<(), WorkspaceError> {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                return Err(WorkspaceError::UnsafeRepositoryTree);
+            }
+            if metadata.is_dir() {
+                if path.file_name().is_some_and(|name| name == ".git") {
+                    continue;
+                }
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o777))?;
+                visit(&path)?;
+            } else if metadata.is_file() {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
+            } else {
+                return Err(WorkspaceError::UnsafeRepositoryTree);
+            }
+        }
+        Ok(())
+    }
+
+    fs::set_permissions(root, fs::Permissions::from_mode(0o777))?;
+    visit(root)
+}
+
+#[cfg(feature = "test-support")]
+fn hex_digest(digest: &ring::digest::Digest) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn validate_repository_url(value: &str) -> Result<Url, WorkspaceError> {
     if value.is_empty() || value.len() > 2048 || value.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(WorkspaceError::RepositoryNotApproved);
@@ -1560,6 +1893,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "test-support")]
+    use super::TEST_PI_FIXTURE_REPOSITORY_URL;
     use super::{
         GitConnectProxy, PILOT_REPOSITORY_URL, PreparedWorkspace, RepositoryPolicy, WorkspaceError,
         WorkspaceIdentity, allowed_connect_authority, is_public_destination,
@@ -1793,6 +2128,16 @@ mod tests {
             policy.authorize_request(&request(PILOT_REPOSITORY_URL, "main", "branch")),
             Err(WorkspaceError::PublishModeNotAllowed)
         ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn pi_fixture_repository_is_the_requested_rusty_fossil_repository() {
+        assert_eq!(
+            TEST_PI_FIXTURE_REPOSITORY_URL,
+            "https://github.com/CyanAutomation/rusty-fossil"
+        );
+        assert_ne!(TEST_PI_FIXTURE_REPOSITORY_URL, PILOT_REPOSITORY_URL);
     }
 
     #[test]
@@ -2140,5 +2485,93 @@ mod tests {
             Err(WorkspaceError::UnsafeCleanupTarget)
         ));
         assert_eq!(std::fs::read_to_string(outside_file).unwrap(), "preserve");
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn local_fixture_checkout_and_prompt_are_pinned_reusable_and_cleanable() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::process::Command;
+
+        fn git(cwd: &Path, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+
+        let directory = tempdir().unwrap();
+        let source = directory.path().join("fixture-source");
+        fs::create_dir(&source).unwrap();
+        git(&source, &["init", "--quiet", "-b", "main"]);
+        git(&source, &["config", "user.name", "Rusty Fossil Fixture"]);
+        git(
+            &source,
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        fs::write(
+            source.join("README.md"),
+            "# Pi pilot fixture\n\nOriginal line.\n",
+        )
+        .unwrap();
+        git(&source, &["add", "README.md"]);
+        let output = Command::new("git")
+            .current_dir(&source)
+            .env("GIT_AUTHOR_DATE", "2026-12-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-01T00:00:00Z")
+            .args(["commit", "--quiet", "-m", "Seed Pi pilot fixture"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let commit = git(&source, &["rev-parse", "HEAD"]);
+
+        let policy = policy(directory.path());
+        let identity = WorkspaceIdentity::new();
+        let request = request(PILOT_REPOSITORY_URL, "main", "none");
+        let workspace = policy
+            .prepare_local_fixture_for_test(&request, &source, &commit, identity.clone())
+            .await
+            .unwrap();
+        assert_eq!(workspace.resolved_commit(), commit);
+        assert_eq!(
+            git(
+                &workspace.path,
+                &["config", "--local", "--get", "remote.origin.url"]
+            ),
+            PILOT_REPOSITORY_URL
+        );
+
+        let prompt = "Edit only README.md and replace the original line.\n";
+        let payload = policy.stage_prompt_for_test(&identity, prompt).unwrap();
+        assert_eq!(payload.byte_count, prompt.len());
+        assert_eq!(fs::read(&payload.path).unwrap(), prompt.as_bytes());
+        assert_eq!(
+            fs::metadata(&payload.path).unwrap().permissions().mode() & 0o222,
+            0
+        );
+
+        fs::write(
+            workspace.path.join("README.md"),
+            "# Pi pilot fixture\n\nUpdated by the real Pi worker.\n",
+        )
+        .unwrap();
+        let changes = policy.inspect_changes(&workspace).await.unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "README.md");
+        assert_eq!(changes[0].status, 'M');
+
+        policy.cleanup(&identity).unwrap();
+        assert!(!policy.workspace_path(&identity).exists());
+        assert!(!payload.path.exists());
     }
 }

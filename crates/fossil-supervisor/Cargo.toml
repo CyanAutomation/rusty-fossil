@@ -6,15 +6,24 @@ rust-version.workspace = true
 repository.workspace = true
 
 [features]
-test-support = []
+test-support = [
+    "dep:fossil-gateway",
+    "dep:fossil-workspace",
+    "fossil-gateway/test-support",
+    "fossil-storage/test-support",
+    "fossil-workspace/test-support",
+]
 
 [dependencies]
 async-trait.workspace = true
 bollard.workspace = true
 futures-util.workspace = true
 fossil-core.workspace = true
+fossil-gateway = { workspace = true, optional = true }
 fossil-soyuz.workspace = true
 fossil-storage.workspace = true
+fossil-workspace = { workspace = true, optional = true }
+libc.workspace = true
 ring.workspace = true
 secrecy.workspace = true
 serde.workspace = true
