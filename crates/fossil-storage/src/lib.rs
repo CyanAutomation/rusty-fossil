@@ -3610,58 +3610,19 @@ fn is_pinned_pi_worker_image(image: &str) -> bool {
 }
 
 fn is_allowed_pi_worker_image(image: &str) -> bool {
-    if is_pinned_pi_worker_image(image) {
-        return true;
-    }
     #[cfg(feature = "test-support")]
     {
-        return image.strip_prefix("sha256:").is_some_and(|digest| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        });
+        is_pinned_pi_worker_image(image)
+            || image.strip_prefix("sha256:").is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            })
     }
     #[cfg(not(feature = "test-support"))]
-    false
-}
-
-#[cfg(test)]
-mod pi_worker_image_tests {
-    use super::{is_allowed_pi_worker_image, is_pinned_pi_worker_image};
-
-    #[test]
-    fn registry_worker_requires_its_exact_sha256_digest() {
-        assert!(is_pinned_pi_worker_image(&format!(
-            "ghcr.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
-            "a".repeat(64)
-        )));
-        assert!(!is_pinned_pi_worker_image(
-            "ghcr.io/attacker/rusty-fossil-pi-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ));
-    }
-
-    #[cfg(feature = "test-support")]
-    #[test]
-    fn pilot_only_accepts_an_immutable_local_image_id() {
-        assert!(is_allowed_pi_worker_image(&format!(
-            "sha256:{}",
-            "a".repeat(64)
-        )));
-        assert!(!is_allowed_pi_worker_image("rusty-fossil/pi-worker:pilot"));
-        assert!(!is_allowed_pi_worker_image(&format!(
-            "sha256:{}",
-            "A".repeat(64)
-        )));
-    }
-
-    #[cfg(not(feature = "test-support"))]
-    #[test]
-    fn production_policy_rejects_local_image_ids() {
-        assert!(!is_allowed_pi_worker_image(&format!(
-            "sha256:{}",
-            "a".repeat(64)
-        )));
+    {
+        is_pinned_pi_worker_image(image)
     }
 }
 
@@ -3935,4 +3896,43 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis()
         .min(i64::MAX as u128) as i64
+}
+
+#[cfg(test)]
+mod pi_worker_image_tests {
+    use super::{is_allowed_pi_worker_image, is_pinned_pi_worker_image};
+
+    #[test]
+    fn registry_worker_requires_its_exact_sha256_digest() {
+        assert!(is_pinned_pi_worker_image(&format!(
+            "ghcr.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
+            "a".repeat(64)
+        )));
+        assert!(!is_pinned_pi_worker_image(
+            "ghcr.io/attacker/rusty-fossil-pi-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn pilot_only_accepts_an_immutable_local_image_id() {
+        assert!(is_allowed_pi_worker_image(&format!(
+            "sha256:{}",
+            "a".repeat(64)
+        )));
+        assert!(!is_allowed_pi_worker_image("rusty-fossil/pi-worker:pilot"));
+        assert!(!is_allowed_pi_worker_image(&format!(
+            "sha256:{}",
+            "A".repeat(64)
+        )));
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn production_policy_rejects_local_image_ids() {
+        assert!(!is_allowed_pi_worker_image(&format!(
+            "sha256:{}",
+            "a".repeat(64)
+        )));
+    }
 }

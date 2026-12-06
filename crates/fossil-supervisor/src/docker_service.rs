@@ -553,14 +553,12 @@ impl DockerSupervisor {
                 pi_worker_environment_matches(config.env.as_deref(), &fixture.model)
             })
         } else {
-            config.env == expected_container.env
+            safe_worker_environment(config.env.as_deref(), launch.scenario)
         };
         #[cfg(not(feature = "test-support"))]
-        let environment_ok = config.env == expected_container.env;
+        let environment_ok = safe_worker_environment(config.env.as_deref(), launch.scenario);
         let profile_ok = config.image.as_deref() == self.config.image()
             && environment_ok
-            && (launch.workload_kind != WorkloadKind::Synthetic
-                || safe_worker_environment(config.env.as_deref(), launch.scenario))
             && config.stop_timeout == Some(limits.cancellation_grace.as_secs() as i64)
             && config.user.as_deref() == Some("65532:65532")
             && host.privileged == Some(false)
@@ -824,6 +822,13 @@ impl DockerSupervisor {
                     process_test_barrier("after_docker_start_before_running_commit").await;
                 }
                 if start_result.is_err() {
+                    if let Err(error) = &start_result {
+                        tracing::warn!(
+                            container_name = %launch.container_name,
+                            error = %error,
+                            "Docker start request returned an error"
+                        );
+                    }
                     let inspect = self
                         .inspect_named(&launch)
                         .await?
