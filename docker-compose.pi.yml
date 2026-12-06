@@ -1,6 +1,5 @@
-# Dormant Phase 2C-A broker profile. The supervisor does not yet create Pi
-# workers or issue run-scoped broker tokens, so this service is not usable
-# until the matching supervisor integration has been reviewed and enabled.
+# Production Pi execution remains disabled. This profile is separate from the
+# test-support-only fixture broker defined by docker-compose.pi-pilot-test.yml.
 services:
   fossil-gateway-broker:
     image: ${RUSTY_FOSSIL_IMAGE:-cyanautomation/rusty-fossil:latest}

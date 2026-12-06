@@ -1,7 +1,13 @@
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use fossil_core::execution::SyntheticScenario;
+#[cfg(feature = "test-support")]
+use fossil_gateway::GatewayTokenSigner;
 use fossil_storage::{ContainerLaunchRecord, WorkloadKind};
+#[cfg(feature = "test-support")]
+use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
+#[cfg(feature = "test-support")]
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -159,6 +165,28 @@ pub struct DockerRuntimeConfig {
     image: Option<String>,
     socket_path: PathBuf,
     limits: SupervisorLimits,
+    #[cfg(feature = "test-support")]
+    pi_fixture: Option<PiFixtureRuntime>,
+}
+
+/// Inputs for the exact Docker-only Pi fixture pilot. This type and its
+/// constructor are excluded from production builds.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone)]
+pub struct PiFixtureRuntime {
+    pub workspace_root: PathBuf,
+    pub fixture_repository: PathBuf,
+    pub fixture_commit: String,
+    pub worker_network: String,
+    pub gateway_ca_certificate: PathBuf,
+    pub gateway_signing_key: SecretString,
+    pub gateway_auth_token: SecretString,
+    pub model: String,
+    pub task_prompt: String,
+    pub expected_file: String,
+    pub expected_contents: Vec<u8>,
+    pub preserve_workspace_after_terminal: bool,
+    pub test_instance_id: String,
 }
 
 impl DockerRuntimeConfig {
@@ -213,6 +241,63 @@ impl DockerRuntimeConfig {
 
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
+    pub fn with_pi_fixture_for_test(
+        image_id: impl Into<String>,
+        socket_path: impl Into<PathBuf>,
+        limits: SupervisorLimits,
+        fixture: PiFixtureRuntime,
+    ) -> Result<Self, DockerConfigError> {
+        let image_id = image_id.into();
+        if !is_local_image_id(&image_id)
+            || !fixture.workspace_root.is_absolute()
+            || !fixture.fixture_repository.is_absolute()
+            || !fixture.gateway_ca_certificate.is_absolute()
+            || fixture.fixture_commit.len() != 40
+            || !fixture
+                .fixture_commit
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+            || fixture.worker_network.is_empty()
+            || fixture.worker_network.len() > 64
+            || !fixture
+                .worker_network
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            || fixture.model != "gateway/disposable-test-model"
+            || fixture.task_prompt.is_empty()
+            || fixture.task_prompt.len() > 32 * 1024
+            || fixture.expected_file != "README.md"
+            || fixture.expected_contents.is_empty()
+            || fixture.expected_contents.len() > 4096
+            || fixture.test_instance_id.len() != 32
+            || !fixture
+                .test_instance_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || GatewayTokenSigner::new(fixture.gateway_signing_key.clone()).is_err()
+            || !valid_fixture_secret(fixture.gateway_auth_token.expose_secret())
+        {
+            return Err(DockerConfigError::UnsupportedWorkload);
+        }
+        let config = Self::build(
+            SupervisorExecutionMode::Synthetic,
+            Some(image_id),
+            socket_path.into(),
+            limits,
+        )?;
+        let ca_metadata = fs::symlink_metadata(&fixture.gateway_ca_certificate)
+            .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        if ca_metadata.file_type().is_symlink() || !ca_metadata.is_file() {
+            return Err(DockerConfigError::UnsupportedWorkload);
+        }
+        Ok(Self {
+            pi_fixture: Some(fixture),
+            ..config
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
     pub fn with_test_image_id(
         image_id: impl Into<String>,
         socket_path: impl Into<PathBuf>,
@@ -247,6 +332,8 @@ impl DockerRuntimeConfig {
             image,
             socket_path,
             limits,
+            #[cfg(feature = "test-support")]
+            pi_fixture: None,
         })
     }
 
@@ -270,7 +357,33 @@ impl DockerRuntimeConfig {
         self.limits
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn pi_fixture(&self) -> Option<&PiFixtureRuntime> {
+        self.pi_fixture.as_ref()
+    }
+
     pub(crate) fn effective_policy_json(&self) -> String {
+        #[cfg(feature = "test-support")]
+        if let Some(fixture) = &self.pi_fixture {
+            return serde_json::json!({
+                "capabilities": "drop_all",
+                "cpu_millicores": self.limits.cpu_millicores,
+                "memory_mib": self.limits.memory_mib,
+                "network_mode": fixture.worker_network,
+                "no_new_privileges": true,
+                "pid_limit": self.limits.pid_limit,
+                "read_only_rootfs": true,
+                "runtime_limit_ms": self.limits.max_runtime.as_millis(),
+                "temporary_storage_mib": self.limits.temporary_storage_mib,
+                "user": "65532:65532",
+                "workload": "pi-coding-v1",
+                "workspace_mount": "run-scoped-read-write",
+                "prompt_mount": "read-only",
+                "token_mount": "run-scoped-read-only",
+                "gateway_ca_mount": "read-only"
+            })
+            .to_string();
+        }
         serde_json::json!({
             "capabilities": "drop_all",
             "cancellation_grace_ms": self.limits.cancellation_grace.as_millis(),
@@ -293,6 +406,16 @@ impl DockerRuntimeConfig {
         launch: &ContainerLaunchRecord,
     ) -> Result<ContainerCreateBody, DockerConfigError> {
         let image = self.image().ok_or(DockerConfigError::ExecutionDisabled)?;
+        if launch.workload_kind == WorkloadKind::PiCodingV1 {
+            #[cfg(feature = "test-support")]
+            {
+                return self.pi_fixture_container_config(launch, image);
+            }
+            #[cfg(not(feature = "test-support"))]
+            {
+                return Err(DockerConfigError::UnsupportedWorkload);
+            }
+        }
         if launch.workload_kind != WorkloadKind::Synthetic
             || launch.workload_version != 1
             || launch.profile_version != "synthetic-v1"
@@ -381,6 +504,168 @@ impl DockerRuntimeConfig {
             ..Default::default()
         })
     }
+
+    #[cfg(feature = "test-support")]
+    fn pi_fixture_container_config(
+        &self,
+        launch: &ContainerLaunchRecord,
+        image: &str,
+    ) -> Result<ContainerCreateBody, DockerConfigError> {
+        use fossil_workspace::{
+            RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, WorkspaceIdentity,
+        };
+
+        let fixture = self
+            .pi_fixture
+            .as_ref()
+            .ok_or(DockerConfigError::UnsupportedWorkload)?;
+        let identity = WorkspaceIdentity::parse(
+            launch
+                .workspace_identity
+                .as_deref()
+                .ok_or(DockerConfigError::UnsupportedWorkload)?,
+        )
+        .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        if launch.workload_version != 1
+            || launch.profile_version != "pi-coding-v1"
+            || launch.image_identity.as_deref() != Some(image)
+            || launch.repository_url.as_deref() != Some(TEST_PI_FIXTURE_REPOSITORY_URL)
+            || launch.authorized_git_ref.as_deref() != Some("main")
+            || launch.resolved_commit.as_deref() != Some(&fixture.fixture_commit)
+        {
+            return Err(DockerConfigError::UnsupportedWorkload);
+        }
+        let policy =
+            RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
+                .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        let workspace = policy.workspace_path(&identity);
+        let prompt = policy.prompt_path(&identity);
+        let token = fixture
+            .workspace_root
+            .join(format!("{}.gateway-token", identity.as_str()));
+        let root = std::fs::canonicalize(&fixture.workspace_root)
+            .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        let workspace =
+            std::fs::canonicalize(workspace).map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        if workspace.parent() != Some(root.as_path()) {
+            return Err(DockerConfigError::UnsupportedWorkload);
+        }
+        let git_metadata = validate_readonly_directory(&workspace.join(".git"))?;
+        let prompt = validate_readonly_file(&prompt)?;
+        let token = validate_readonly_file(&token)?;
+        let ca = validate_readonly_file(&fixture.gateway_ca_certificate)?;
+        let mounts = vec![
+            format!("{}:/workspace:rw", workspace.display()),
+            format!("{}:/workspace/.git:ro", git_metadata.display()),
+            format!("{}:/run/fossil/task-prompt.txt:ro", prompt.display()),
+            format!("{}:/run/fossil/gateway-token:ro", token.display()),
+            format!("{}:/run/fossil/gateway-ca.pem:ro", ca.display()),
+        ];
+        let labels = HashMap::from([
+            ("io.rusty-fossil.managed".to_owned(), "true".to_owned()),
+            (
+                "io.rusty-fossil.run-id".to_owned(),
+                launch.run_id.to_string(),
+            ),
+            (
+                "io.rusty-fossil.worker-id".to_owned(),
+                launch.worker_id.to_string(),
+            ),
+            (
+                "io.rusty-fossil.claim-callback-id".to_owned(),
+                launch.claim_callback_id.to_string(),
+            ),
+            (
+                "io.rusty-fossil.start-callback-id".to_owned(),
+                launch.start_callback_id.to_string(),
+            ),
+            (
+                "io.rusty-fossil.workload-version".to_owned(),
+                "pi-coding-v1".to_owned(),
+            ),
+            (
+                "io.rusty-fossil.test-pilot-instance".to_owned(),
+                fixture.test_instance_id.clone(),
+            ),
+        ]);
+        let mut temporary_filesystems = HashMap::new();
+        temporary_filesystems.insert(
+            "/tmp".to_owned(),
+            format!(
+                "rw,noexec,nosuid,nodev,size={}",
+                self.limits.temporary_storage_mib * 1024 * 1024
+            ),
+        );
+        let mut logging_options = HashMap::new();
+        logging_options.insert("max-size".to_owned(), "1m".to_owned());
+        logging_options.insert("max-file".to_owned(), "1".to_owned());
+        let memory_bytes = (self.limits.memory_mib * 1024 * 1024) as i64;
+        let nano_cpus = (self.limits.cpu_millicores * 1_000_000) as i64;
+        let host_config = HostConfig {
+            auto_remove: Some(false),
+            cap_drop: Some(vec!["ALL".to_owned()]),
+            devices: None,
+            binds: Some(mounts),
+            memory: Some(memory_bytes),
+            memory_swap: Some(memory_bytes),
+            nano_cpus: Some(nano_cpus),
+            oom_kill_disable: Some(false),
+            pids_limit: Some(self.limits.pid_limit as i64),
+            privileged: Some(false),
+            readonly_rootfs: Some(true),
+            security_opt: Some(vec!["no-new-privileges:true".to_owned()]),
+            tmpfs: Some(temporary_filesystems),
+            log_config: Some(HostConfigLogConfig {
+                typ: Some("json-file".to_owned()),
+                config: Some(logging_options),
+            }),
+            network_mode: Some(fixture.worker_network.clone()),
+            ..Default::default()
+        };
+        Ok(ContainerCreateBody {
+            image: Some(image.to_owned()),
+            user: Some("65532:65532".to_owned()),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            attach_stdin: Some(false),
+            open_stdin: Some(false),
+            tty: Some(false),
+            env: Some(vec![format!("FOSSIL_PI_MODEL={}", fixture.model)]),
+            labels: Some(labels),
+            stop_timeout: Some(self.limits.cancellation_grace.as_secs() as i64),
+            host_config: Some(host_config),
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn valid_fixture_secret(value: &str) -> bool {
+    (32..=4096).contains(&value.len()) && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+#[cfg(feature = "test-support")]
+fn validate_readonly_file(path: &Path) -> Result<PathBuf, DockerConfigError> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.permissions().mode() & 0o222 != 0
+    {
+        return Err(DockerConfigError::UnsupportedWorkload);
+    }
+    std::fs::canonicalize(path).map_err(|_| DockerConfigError::UnsupportedWorkload)
+}
+
+#[cfg(feature = "test-support")]
+fn validate_readonly_directory(path: &Path) -> Result<PathBuf, DockerConfigError> {
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(DockerConfigError::UnsupportedWorkload);
+    }
+    std::fs::canonicalize(path).map_err(|_| DockerConfigError::UnsupportedWorkload)
 }
 
 fn is_digest_pinned_image(image: &str) -> bool {

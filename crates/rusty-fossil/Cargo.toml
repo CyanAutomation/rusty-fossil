@@ -6,7 +6,11 @@ rust-version.workspace = true
 repository.workspace = true
 
 [features]
-test-support = ["fossil-supervisor/test-support"]
+test-support = [
+    "fossil-supervisor/test-support",
+    "fossil-workspace/test-support",
+    "fossil-gateway/test-support",
+]
 
 [dependencies]
 axum.workspace = true
@@ -18,6 +22,7 @@ fossil-soyuz.workspace = true
 fossil-senku.workspace = true
 fossil-storage.workspace = true
 fossil-supervisor.workspace = true
+fossil-workspace.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,6 +35,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 bollard.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

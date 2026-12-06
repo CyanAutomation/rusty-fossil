@@ -16,6 +16,8 @@ mod docker_service;
 pub mod ipc;
 pub mod pi_events;
 
+#[cfg(feature = "test-support")]
+pub use docker::PiFixtureRuntime;
 pub use docker::{
     DockerConfigError, DockerRuntimeConfig, SupervisorExecutionMode,
     SupervisorExecutionModeParseError, SupervisorLimitSettings, SupervisorLimits,
@@ -27,9 +29,9 @@ pub use ipc::{
     read_ipc_token_file,
 };
 
-/// Reports whether this supervisor build can execute the selected workload.
-/// Pi support remains false until the repository, prompt, broker and result
-/// paths are integrated into the Docker supervisor.
+/// Reports whether this build can execute the selected workload. Normal
+/// builds accept only Synthetic; the local fixture pilot is compiled only
+/// with test-support and still requires an explicitly configured fixture.
 pub const fn supports_workload(workload_kind: fossil_storage::WorkloadKind) -> bool {
     matches!(workload_kind, fossil_storage::WorkloadKind::Synthetic)
 }

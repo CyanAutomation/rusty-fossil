@@ -384,6 +384,9 @@ pub fn classify_pi_execution(
         PiCompletion::ProviderError => PiExecutionClass::ProviderError,
         PiCompletion::Aborted => PiExecutionClass::PiProcessFailure,
         PiCompletion::Incomplete => PiExecutionClass::ExecutionUncertain,
+        PiCompletion::Completed if summary.tool_call_count == 0 => {
+            PiExecutionClass::ExecutionUncertain
+        }
         PiCompletion::Completed => match process_exit_code {
             Some(0) => PiExecutionClass::Completed,
             Some(_) => PiExecutionClass::PiProcessFailure,
@@ -609,14 +612,40 @@ mod tests {
         let completed = summarize_pi_jsonl(SUCCESS.as_bytes(), false).unwrap();
         assert_eq!(
             classify_pi_execution(Ok(completed), Some(0), None),
-            PiExecutionClass::Completed
+            PiExecutionClass::ExecutionUncertain,
+            "a coding run without a real Pi tool call cannot be success"
         );
         assert_eq!(
             classify_pi_execution(Ok(completed), Some(1), None),
-            PiExecutionClass::PiProcessFailure
+            PiExecutionClass::ExecutionUncertain
         );
         assert_eq!(
             classify_pi_execution(Ok(completed), None, None),
+            PiExecutionClass::ExecutionUncertain
+        );
+
+        let with_tool_call = concat!(
+            r#"{"type":"session"}"#,
+            "\n",
+            r#"{"type":"tool_execution_start","toolCallId":"fixture-write","toolName":"write","args":{"path":"README.md"}}"#,
+            "\n",
+            r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}"#,
+            "\n",
+            r#"{"type":"agent_settled","aborted":false}"#,
+            "\n"
+        );
+        let summary = summarize_pi_jsonl(with_tool_call.as_bytes(), false).unwrap();
+        assert_eq!(summary.tool_call_count, 1);
+        assert_eq!(
+            classify_pi_execution(Ok(summary), Some(0), None),
+            PiExecutionClass::Completed
+        );
+        assert_eq!(
+            classify_pi_execution(Ok(summary), Some(1), None),
+            PiExecutionClass::PiProcessFailure
+        );
+        assert_eq!(
+            classify_pi_execution(Ok(summary), None, None),
             PiExecutionClass::ExecutionUncertain
         );
     }

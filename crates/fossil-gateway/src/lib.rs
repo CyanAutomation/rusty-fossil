@@ -166,6 +166,19 @@ impl GatewayEndpoint {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
+
+    /// The Docker pilot may use one fixed, internal mock endpoint. This
+    /// constructor is absent from normal builds and cannot select an arbitrary
+    /// host or URL.
+    #[cfg(feature = "test-support")]
+    pub fn parse_mock_for_test(value: &str) -> Result<Self, BrokerError> {
+        const MOCK_ENDPOINT: &str = "http://pi-mock-inference:8788/v1/chat/completions";
+        if value != MOCK_ENDPOINT {
+            return Err(BrokerError::InvalidConfiguration);
+        }
+        let url = Url::parse(MOCK_ENDPOINT).map_err(|_| BrokerError::InvalidConfiguration)?;
+        Ok(Self(url))
+    }
 }
 
 fn valid_cloudflare_account_id(value: &str) -> bool {
@@ -187,15 +200,31 @@ pub fn validate_completion_request(
     body: &[u8],
     expected_model: &str,
 ) -> Result<Value, BrokerError> {
-    if body.is_empty() || body.len() > MAX_REQUEST_BODY_BYTES || !valid_model_id(expected_model) {
-        return Err(BrokerError::InvalidRequest);
+    macro_rules! reject {
+        ($reason:literal) => {{
+            tracing::warn!(
+                reason = $reason,
+                "model gateway rejected completion request"
+            );
+            return Err(BrokerError::InvalidRequest);
+        }};
     }
-    let mut value: Value = serde_json::from_slice(body).map_err(|_| BrokerError::InvalidRequest)?;
-    let object = value.as_object_mut().ok_or(BrokerError::InvalidRequest)?;
+    if body.is_empty() || body.len() > MAX_REQUEST_BODY_BYTES || !valid_model_id(expected_model) {
+        reject!("invalid_body_or_model_configuration");
+    }
+    let mut value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => reject!("invalid_json"),
+    };
+    let object = match value.as_object_mut() {
+        Some(object) => object,
+        None => reject!("body_not_object"),
+    };
     const ALLOWED_FIELDS: &[&str] = &[
         "model",
         "messages",
         "stream",
+        "store",
         "stream_options",
         "tools",
         "tool_choice",
@@ -215,48 +244,68 @@ pub fn validate_completion_request(
         "logprobs",
         "top_logprobs",
     ];
-    if object
+    let unsupported_fields: Vec<_> = object
         .keys()
-        .any(|key| !ALLOWED_FIELDS.contains(&key.as_str()))
-    {
+        .filter(|key| !ALLOWED_FIELDS.contains(&key.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !unsupported_fields.is_empty() {
+        tracing::warn!(
+            fields = ?unsupported_fields,
+            "model gateway rejected unsupported completion request fields"
+        );
         return Err(BrokerError::InvalidRequest);
     }
     if object.get("model").and_then(Value::as_str) != Some(expected_model) {
-        return Err(BrokerError::InvalidRequest);
+        reject!("model_mismatch");
     }
-    let messages = object
+    let messages = match object
         .get("messages")
         .and_then(Value::as_array)
         .filter(|messages| !messages.is_empty() && messages.len() <= 128)
-        .ok_or(BrokerError::InvalidRequest)?;
+    {
+        Some(messages) => messages,
+        None => reject!("invalid_messages"),
+    };
     for message in messages {
-        let message = message.as_object().ok_or(BrokerError::InvalidRequest)?;
-        let role = message
-            .get("role")
-            .and_then(Value::as_str)
-            .filter(|role| {
-                matches!(
-                    *role,
-                    "system" | "developer" | "user" | "assistant" | "tool"
-                )
-            })
-            .ok_or(BrokerError::InvalidRequest)?;
+        let message = match message.as_object() {
+            Some(message) => message,
+            None => reject!("message_not_object"),
+        };
+        let role = match message.get("role").and_then(Value::as_str).filter(|role| {
+            matches!(
+                *role,
+                "system" | "developer" | "user" | "assistant" | "tool"
+            )
+        }) {
+            Some(role) => role,
+            None => reject!("unsupported_message_role"),
+        };
         if let Some(content) = message.get("content")
             && !is_bounded_text_content(content, role)
         {
-            return Err(BrokerError::InvalidRequest);
+            reject!("unsupported_message_content");
         }
     }
     if object
         .get("stream")
         .is_some_and(|stream| !stream.is_boolean())
     {
-        return Err(BrokerError::InvalidRequest);
+        reject!("invalid_stream_option");
+    }
+    if object
+        .get("store")
+        .is_some_and(|store| store.as_bool() != Some(false))
+    {
+        reject!("provider_storage_must_be_disabled");
     }
     if let Some(tools) = object.get("tools") {
-        let tools = tools.as_array().ok_or(BrokerError::InvalidRequest)?;
+        let tools = match tools.as_array() {
+            Some(tools) => tools,
+            None => reject!("tools_not_array"),
+        };
         if tools.len() > 64 || tools.iter().any(|tool| !is_function_tool(tool)) {
-            return Err(BrokerError::InvalidRequest);
+            reject!("unsupported_tool_shape");
         }
     }
     object.remove("max_tokens");
@@ -922,6 +971,39 @@ impl GatewayBroker {
         )
     }
 
+    /// Builds the test-only broker with the fixed internal mock endpoint and
+    /// no Cloudflare log reader. The outbound client still refuses redirects.
+    #[cfg(feature = "test-support")]
+    pub fn new_mock_for_test(
+        endpoint: GatewayEndpoint,
+        model: String,
+        gateway_auth_token: SecretString,
+        signer: GatewayTokenSigner,
+        ledger: GatewayRequestLedger,
+    ) -> Result<Self, BrokerError> {
+        if endpoint.as_str() != "http://pi-mock-inference:8788/v1/chat/completions" {
+            return Err(BrokerError::InvalidConfiguration);
+        }
+        struct NoopLogReader;
+        #[async_trait]
+        impl GatewayLogReader for NoopLogReader {
+            async fn cost_usd(&self, _log_id: &str) -> Result<Option<f64>, BrokerError> {
+                Ok(None)
+            }
+        }
+
+        let upstream = std::sync::Arc::new(ReqwestGatewayUpstream::new()?);
+        Self::with_clients(
+            endpoint,
+            model,
+            gateway_auth_token,
+            signer,
+            ledger,
+            std::sync::Arc::new(NoopLogReader),
+            upstream,
+        )
+    }
+
     fn with_clients(
         endpoint: GatewayEndpoint,
         model: String,
@@ -988,14 +1070,20 @@ impl GatewayBroker {
                 .record_gateway_log(&claims, request_id, log_id)?;
         }
         if !(200..300).contains(&response.status) {
+            tracing::warn!(
+                status = response.status,
+                "model gateway upstream returned a non-success status"
+            );
             return Err(BrokerError::ProviderFailure);
         }
         if response.body.len() > MAX_RESPONSE_BODY_BYTES {
+            tracing::warn!("model gateway upstream response exceeded the configured limit");
             return Err(BrokerError::ProviderFailure);
         }
         if !(response.content_type.starts_with("application/json")
             || response.content_type.starts_with("text/event-stream"))
         {
+            tracing::warn!("model gateway upstream returned an unsupported content type");
             return Err(BrokerError::ProviderFailure);
         }
         let mut builder = Response::builder()
@@ -1054,6 +1142,10 @@ async fn infer(
             };
             if matches!(error, BrokerError::ProviderFailure) {
                 tracing::warn!("model gateway request failed");
+            } else if matches!(error, BrokerError::InvalidToken) {
+                tracing::warn!("model gateway rejected invalid run-scoped authentication");
+            } else if matches!(error, BrokerError::InvalidRequest) {
+                tracing::warn!("model gateway rejected an invalid completion request");
             }
             let body = if status == StatusCode::BAD_GATEWAY {
                 r#"{"error":{"type":"upstream_error","message":"model gateway request failed"}}"#

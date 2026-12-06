@@ -1,0 +1,108 @@
+# Explicitly test-only local broker and mock inference. The broker's fixed
+# upstream network cannot reach the internet; Pi joins only pi_worker_internal.
+services:
+  pi-mock-inference:
+    image: rusty-fossil/pi-mock-inference:test
+    build:
+      context: .
+      dockerfile: worker/pi/test/Dockerfile.mock-provider
+    environment:
+      MOCK_AUTH_TOKEN_FILE: /run/pilot/auth-token
+      MOCK_MODE: ${PI_PILOT_MOCK_MODE:-write}
+    volumes:
+      - type: bind
+        source: ${PI_PILOT_SECRET_DIR:?Generate fixture-only test credentials}/auth-token
+        target: /run/pilot/auth-token
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    networks:
+      - pi_mock_internal
+    restart: "no"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8788/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  fossil-gateway-broker:
+    image: rusty-fossil/pi-pilot-gateway:test
+    build:
+      context: .
+      dockerfile: Dockerfile.pi-pilot-gateway
+    depends_on:
+      pi-mock-inference:
+        condition: service_healthy
+    environment:
+      FOSSIL_GATEWAY_TEST_MOCK_MODE: "1"
+      FOSSIL_GATEWAY_ENDPOINT: http://pi-mock-inference:8788/v1/chat/completions
+      FOSSIL_GATEWAY_MODEL: gateway/disposable-test-model
+      FOSSIL_GATEWAY_AUTH_TOKEN_FILE: /run/pilot/auth-token
+      FOSSIL_GATEWAY_SIGNING_KEY_FILE: /run/pilot/signing-key
+      FOSSIL_GATEWAY_TLS_CERT_FILE: /run/pilot/ca.pem
+      FOSSIL_GATEWAY_TLS_KEY_FILE: /run/pilot/tls-key.pem
+      FOSSIL_GATEWAY_LEDGER_PATH: /tmp/pilot-ledger.sqlite3
+      FOSSIL_GATEWAY_BIND: 0.0.0.0:8787
+    volumes:
+      - type: bind
+        source: ${PI_PILOT_SECRET_DIR:?Generate fixture-only test credentials}/auth-token
+        target: /run/pilot/auth-token
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PI_PILOT_SECRET_DIR:?Generate fixture-only test credentials}/signing-key
+        target: /run/pilot/signing-key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PI_PILOT_SECRET_DIR:?Generate fixture-only test credentials}/ca.pem
+        target: /run/pilot/ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PI_PILOT_SECRET_DIR:?Generate fixture-only test credentials}/tls-key.pem
+        target: /run/pilot/tls-key.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=8m
+    healthcheck:
+      test:
+        - CMD
+        - /usr/local/bin/fossil-gatewayd
+        - --healthcheck
+      interval: 1s
+      timeout: 2s
+      retries: 30
+    networks:
+      pi_worker_internal:
+        aliases:
+          - fossil-gateway
+      pi_mock_internal: {}
+    restart: "no"
+
+networks:
+  pi_worker_internal:
+    internal: true
+  pi_mock_internal:
+    internal: true

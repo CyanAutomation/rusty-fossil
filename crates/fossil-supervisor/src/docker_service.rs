@@ -15,13 +15,25 @@ use bollard::query_parameters::{
 use bollard::{API_DEFAULT_VERSION, Docker};
 use fossil_core::contract::SoyuzRunStatus;
 use fossil_core::ids::{EventId, RunId, WorkerId};
+#[cfg(feature = "test-support")]
+use fossil_core::queue::{PublishMode, TaskMode};
+#[cfg(feature = "test-support")]
+use fossil_gateway::{GatewayTokenClaims, GatewayTokenSigner};
 use fossil_soyuz::{ExecutionGateAuthorization, SoyuzApi};
 use fossil_storage::{
     CallbackOutboxRecord, CallbackPayload, ContainerExitTimes, ContainerLaunchProfile,
     ContainerLaunchRecord, ContainerLaunchState, SqliteStore, WorkloadKind,
 };
+#[cfg(feature = "test-support")]
+use fossil_workspace::{RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, WorkspaceIdentity};
 use futures_util::StreamExt;
 use std::collections::HashMap;
+#[cfg(feature = "test-support")]
+use std::fs::{self, OpenOptions};
+#[cfg(feature = "test-support")]
+use std::io::{Read, Write};
+#[cfg(feature = "test-support")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -228,8 +240,15 @@ impl DockerSupervisor {
             .execution_descriptor(run_id)
             .map_err(|_| SupervisorError::StateUnavailable)?
             .ok_or(SupervisorError::AuthorizationRejected)?;
-        if let Err(error) = validate_resume_workload(descriptor.workload_kind, launch.workload_kind)
-        {
+        #[cfg(feature = "test-support")]
+        let fixture_pilot_enabled = self.config.pi_fixture().is_some();
+        #[cfg(not(feature = "test-support"))]
+        let fixture_pilot_enabled = false;
+        if let Err(error) = validate_resume_workload(
+            descriptor.workload_kind,
+            launch.workload_kind,
+            fixture_pilot_enabled,
+        ) {
             self.mark_manual_review_checked(run_id)?;
             return Err(error);
         }
@@ -340,21 +359,121 @@ impl DockerSupervisor {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    async fn prepare_pi_fixture_profile(
+        &self,
+        request: &fossil_core::queue::SoyuzRunRequest,
+        authorization: &ExecutionGateAuthorization,
+        image_identity: String,
+    ) -> Result<ContainerLaunchProfile, SupervisorError> {
+        let fixture = self
+            .config
+            .pi_fixture()
+            .ok_or(SupervisorError::UnsupportedWorkload)?;
+        if request.repo_url.as_str() != TEST_PI_FIXTURE_REPOSITORY_URL
+            || request.git_ref != "main"
+            || request.task_mode != TaskMode::Patch
+            || request.publish_mode != PublishMode::None
+            || request.task_prompt.as_deref() != Some(fixture.task_prompt.as_str())
+        {
+            return Err(SupervisorError::AuthorizationRejected);
+        }
+        let policy =
+            RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
+                .map_err(|_| SupervisorError::StateUnavailable)?;
+        let identity = WorkspaceIdentity::new();
+        let workspace = policy
+            .prepare_local_fixture_for_test(
+                request,
+                &fixture.fixture_repository,
+                &fixture.fixture_commit,
+                identity.clone(),
+            )
+            .await
+            .map_err(|_| SupervisorError::AuthorizationRejected)?;
+        let prompt = policy
+            .stage_prompt_for_test(&identity, &fixture.task_prompt)
+            .map_err(|_| SupervisorError::StateUnavailable)?;
+        let signer = GatewayTokenSigner::new(fixture.gateway_signing_key.clone())
+            .map_err(|_| SupervisorError::StateUnavailable)?;
+        let issued_at_ms = now_ms();
+        let expires_at_ms = issued_at_ms.saturating_add(
+            self.config
+                .limits()
+                .max_runtime
+                .as_millis()
+                .min(i64::MAX as u128) as i64
+                + 300_000,
+        );
+        let claims = GatewayTokenClaims {
+            version: 1,
+            run_id: authorization.run_id(),
+            worker_id: authorization.worker_id().clone(),
+            claim_callback_id: authorization.claim_callback_id(),
+            start_callback_id: authorization.start_callback_id(),
+            issued_at_ms,
+            expires_at_ms,
+        };
+        let token = signer
+            .issue(&claims)
+            .map_err(|_| SupervisorError::StateUnavailable)?;
+        stage_run_token(&fixture.workspace_root, &identity, &token, &signer, &claims)?;
+        let _ = prompt;
+        Ok(ContainerLaunchProfile {
+            workload_kind: WorkloadKind::PiCodingV1,
+            workload_version: 1,
+            image_identity,
+            profile_version: "pi-coding-v1".to_owned(),
+            effective_policy_json: self.config.effective_policy_json(),
+            runtime_limit_ms: self.config.limits().max_runtime.as_millis() as i64,
+            repository_url: Some(workspace.repository_url().to_owned()),
+            authorized_git_ref: Some(workspace.authorized_git_ref().to_owned()),
+            resolved_commit: Some(workspace.resolved_commit().to_owned()),
+            workspace_identity: Some(identity.as_str().to_owned()),
+        })
+    }
+
     fn validate_launch_profile(
         &self,
         launch: &ContainerLaunchRecord,
     ) -> Result<(), SupervisorError> {
-        if launch.workload_kind != WorkloadKind::Synthetic
-            || launch.workload_version != 1
-            || launch.profile_version != WORKLOAD_VERSION
-            || launch.image_identity.as_deref() != self.config.image()
-            || launch.effective_policy_json != self.config.effective_policy_json()
-            || launch.runtime_limit_ms != Some(self.config.limits().max_runtime.as_millis() as i64)
-            || launch.repository_url.is_some()
-            || launch.authorized_git_ref.is_some()
-            || launch.resolved_commit.is_some()
-            || launch.workspace_identity.is_some()
-        {
+        let common = launch.workload_version == 1
+            && launch.image_identity.as_deref() == self.config.image()
+            && launch.effective_policy_json == self.config.effective_policy_json()
+            && launch.runtime_limit_ms == Some(self.config.limits().max_runtime.as_millis() as i64);
+        let valid = match launch.workload_kind {
+            WorkloadKind::Synthetic => {
+                common
+                    && launch.profile_version == WORKLOAD_VERSION
+                    && launch.repository_url.is_none()
+                    && launch.authorized_git_ref.is_none()
+                    && launch.resolved_commit.is_none()
+                    && launch.workspace_identity.is_none()
+            }
+            WorkloadKind::PiCodingV1 => {
+                #[cfg(feature = "test-support")]
+                {
+                    self.config.pi_fixture().is_some_and(|fixture| {
+                        launch.profile_version == "pi-coding-v1"
+                            && launch.repository_url.as_deref()
+                                == Some(TEST_PI_FIXTURE_REPOSITORY_URL)
+                            && launch.authorized_git_ref.as_deref() == Some("main")
+                            && launch.resolved_commit.as_deref()
+                                == Some(fixture.fixture_commit.as_str())
+                            && launch
+                                .workspace_identity
+                                .as_deref()
+                                .is_some_and(|identity| WorkspaceIdentity::parse(identity).is_ok())
+                            && common
+                    })
+                }
+                #[cfg(not(feature = "test-support"))]
+                {
+                    false
+                }
+            }
+        };
+        if !valid {
             return Err(SupervisorError::AmbiguousContainerState);
         }
         Ok(())
@@ -377,12 +496,24 @@ impl DockerSupervisor {
             (LABEL_WORKER_ID, launch.worker_id.to_string()),
             (LABEL_CLAIM_ID, launch.claim_callback_id.to_string()),
             (LABEL_START_ID, launch.start_callback_id.to_string()),
-            (LABEL_WORKLOAD_VERSION, WORKLOAD_VERSION.to_owned()),
+            (LABEL_WORKLOAD_VERSION, launch.profile_version.clone()),
         ];
         if expected
             .iter()
             .any(|(key, value)| labels.get(*key) != Some(value))
         {
+            return Err(SupervisorError::AmbiguousContainerState);
+        }
+        #[cfg(feature = "test-support")]
+        let pilot_label_ok = match launch.workload_kind {
+            WorkloadKind::Synthetic => !labels.contains_key("io.rusty-fossil.test-pilot-instance"),
+            WorkloadKind::PiCodingV1 => self.config.pi_fixture().is_some_and(|fixture| {
+                labels.get("io.rusty-fossil.test-pilot-instance") == Some(&fixture.test_instance_id)
+            }),
+        };
+        #[cfg(not(feature = "test-support"))]
+        let pilot_label_ok = !labels.contains_key("io.rusty-fossil.test-pilot-instance");
+        if !pilot_label_ok {
             return Err(SupervisorError::AmbiguousContainerState);
         }
         let id = inspect
@@ -405,11 +536,29 @@ impl DockerSupervisor {
             .host_config
             .as_ref()
             .ok_or(SupervisorError::AmbiguousContainerState)?;
+        let expected_container = self
+            .config
+            .container_config(launch)
+            .map_err(|_| SupervisorError::AmbiguousContainerState)?;
+        let expected_host = expected_container
+            .host_config
+            .as_ref()
+            .ok_or(SupervisorError::AmbiguousContainerState)?;
         let limits = self.config.limits();
         let memory = (limits.memory_mib * 1024 * 1024) as i64;
         let nano_cpus = (limits.cpu_millicores * 1_000_000) as i64;
+        #[cfg(feature = "test-support")]
+        let environment_ok = if launch.workload_kind == WorkloadKind::PiCodingV1 {
+            self.config.pi_fixture().is_some_and(|fixture| {
+                pi_worker_environment_matches(config.env.as_deref(), &fixture.model)
+            })
+        } else {
+            safe_worker_environment(config.env.as_deref(), launch.scenario)
+        };
+        #[cfg(not(feature = "test-support"))]
+        let environment_ok = safe_worker_environment(config.env.as_deref(), launch.scenario);
         let profile_ok = config.image.as_deref() == self.config.image()
-            && safe_worker_environment(config.env.as_deref(), launch.scenario)
+            && environment_ok
             && config.stop_timeout == Some(limits.cancellation_grace.as_secs() as i64)
             && config.user.as_deref() == Some("65532:65532")
             && host.privileged == Some(false)
@@ -422,7 +571,7 @@ impl DockerSupervisor {
                         .iter()
                         .any(|value| value.contains("seccomp=unconfined"))
             })
-            && host.network_mode.as_deref() == Some("none")
+            && host.network_mode == expected_host.network_mode
             && host.pid_mode.as_deref() != Some("host")
             && host.ipc_mode.as_deref() != Some("host")
             && host.uts_mode.as_deref() != Some("host")
@@ -443,7 +592,7 @@ impl DockerSupervisor {
             && host.devices.as_ref().is_none_or(Vec::is_empty)
             && host.device_requests.as_ref().is_none_or(Vec::is_empty)
             && host.device_cgroup_rules.as_ref().is_none_or(Vec::is_empty)
-            && host.binds.as_ref().is_none_or(Vec::is_empty)
+            && host.binds == expected_host.binds
             && host.mounts.as_ref().is_none_or(Vec::is_empty)
             && host.volumes_from.as_ref().is_none_or(Vec::is_empty)
             && host.extra_hosts.as_ref().is_none_or(Vec::is_empty)
@@ -673,6 +822,13 @@ impl DockerSupervisor {
                     process_test_barrier("after_docker_start_before_running_commit").await;
                 }
                 if start_result.is_err() {
+                    if let Err(error) = &start_result {
+                        tracing::warn!(
+                            container_name = %launch.container_name,
+                            error = %error,
+                            "Docker start request returned an error"
+                        );
+                    }
                     let inspect = self
                         .inspect_named(&launch)
                         .await?
@@ -1027,7 +1183,17 @@ impl DockerSupervisor {
                 ),
                 WorkloadKind::PiCodingV1 => {
                     let stream = self.read_pi_event_stream(&launch).await?;
-                    let class = classify_pi_execution(stream, Some(exit_code), None);
+                    let classified = classify_pi_execution(stream, Some(exit_code), None);
+                    #[cfg(feature = "test-support")]
+                    let class = if classified == crate::pi_events::PiExecutionClass::Completed
+                        && !self.verify_pi_fixture_diff(&launch).await
+                    {
+                        crate::pi_events::PiExecutionClass::ExecutionUncertain
+                    } else {
+                        classified
+                    };
+                    #[cfg(not(feature = "test-support"))]
+                    let class = classified;
                     let outcome = class.durable_outcome();
                     (
                         outcome.outcome_class,
@@ -1168,9 +1334,61 @@ impl DockerSupervisor {
             #[cfg(feature = "test-support")]
             process_test_barrier("after_docker_remove_before_cleanup_commit").await;
         }
+        #[cfg(feature = "test-support")]
+        if launch.workload_kind == WorkloadKind::PiCodingV1
+            && !self
+                .config
+                .pi_fixture()
+                .is_some_and(|fixture| fixture.preserve_workspace_after_terminal)
+        {
+            self.cleanup_pi_workspace(launch)?;
+        }
         self.store
             .complete_container_cleanup(launch.run_id)
             .map_err(|_| SupervisorError::StateUnavailable)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    fn cleanup_pi_workspace(&self, launch: &ContainerLaunchRecord) -> Result<(), SupervisorError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let fixture = self
+            .config
+            .pi_fixture()
+            .ok_or(SupervisorError::StateUnavailable)?;
+        let identity = WorkspaceIdentity::parse(
+            launch
+                .workspace_identity
+                .as_deref()
+                .ok_or(SupervisorError::StateUnavailable)?,
+        )
+        .map_err(|_| SupervisorError::StateUnavailable)?;
+        let policy =
+            RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
+                .map_err(|_| SupervisorError::StateUnavailable)?;
+        policy
+            .cleanup(&identity)
+            .map_err(|_| SupervisorError::CleanupPending)?;
+        let token_path = fixture
+            .workspace_root
+            .join(format!("{}.gateway-token", identity.as_str()));
+        match fs::symlink_metadata(&token_path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(SupervisorError::CleanupPending);
+                }
+                let mut options = OpenOptions::new();
+                options
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                options
+                    .open(&token_path)
+                    .map_err(|_| SupervisorError::CleanupPending)?;
+                fs::remove_file(token_path).map_err(|_| SupervisorError::CleanupPending)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(SupervisorError::CleanupPending),
+        }
         Ok(())
     }
 
@@ -1263,6 +1481,71 @@ impl DockerSupervisor {
             return Ok(Err(PiStreamError::StreamSealMismatch));
         }
         Ok(parser.finish(false))
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn verify_pi_fixture_diff(&self, launch: &ContainerLaunchRecord) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Some(fixture) = self.config.pi_fixture() else {
+            return false;
+        };
+        let Some(identity) = launch
+            .workspace_identity
+            .as_deref()
+            .and_then(|value| WorkspaceIdentity::parse(value).ok())
+        else {
+            return false;
+        };
+        if launch.repository_url.as_deref() != Some(TEST_PI_FIXTURE_REPOSITORY_URL)
+            || launch.authorized_git_ref.as_deref() != Some("main")
+            || launch.resolved_commit.as_deref() != Some(fixture.fixture_commit.as_str())
+        {
+            return false;
+        }
+        let Ok(policy) =
+            RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
+        else {
+            return false;
+        };
+        let Ok(workspace) = policy
+            .restore_prepared_workspace(
+                identity,
+                TEST_PI_FIXTURE_REPOSITORY_URL,
+                "main",
+                &fixture.fixture_commit,
+            )
+            .await
+        else {
+            return false;
+        };
+        let Ok(changes) = policy.inspect_changes(&workspace).await else {
+            return false;
+        };
+        if changes.len() != 1
+            || changes[0].path != fixture.expected_file
+            || changes[0].status != 'M'
+            || changes[0].old_mode != "100644"
+            || changes[0].new_mode != "100644"
+        {
+            return false;
+        }
+        let path = workspace.path().join(&fixture.expected_file);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return false;
+        }
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let mut bytes = Vec::new();
+        options
+            .open(path)
+            .and_then(|file| file.take(4097).read_to_end(&mut bytes))
+            .is_ok()
+            && bytes == fixture.expected_contents
     }
 
     fn enqueue_heartbeat(&self, launch: &ContainerLaunchRecord) {
@@ -1377,27 +1660,39 @@ impl ExecutionSupervisor for DockerSupervisor {
             .execution_descriptor(authorization.run_id())
             .map_err(|_| SupervisorError::StateUnavailable)?
             .ok_or(SupervisorError::AuthorizationRejected)?;
-        // PiCodingV1 is selected durably for canonical Queue requests, but its
-        // repository/prompt/broker integration is not implemented in this
-        // supervisor yet. Never fall through to synthetic success.
-        ensure_workload_supported(descriptor.workload_kind)?;
         let limits = self.config.limits();
         let image_identity = self
             .config
             .image()
             .ok_or(SupervisorError::ExecutionDisabled)?
             .to_owned();
-        let profile = ContainerLaunchProfile {
-            workload_kind: WorkloadKind::Synthetic,
-            workload_version: 1,
-            image_identity,
-            profile_version: WORKLOAD_VERSION.to_owned(),
-            effective_policy_json: self.config.effective_policy_json(),
-            runtime_limit_ms: limits.max_runtime.as_millis() as i64,
-            repository_url: None,
-            authorized_git_ref: None,
-            resolved_commit: None,
-            workspace_identity: None,
+        let profile = match descriptor.workload_kind {
+            WorkloadKind::Synthetic => {
+                ensure_workload_supported(descriptor.workload_kind)?;
+                ContainerLaunchProfile {
+                    workload_kind: WorkloadKind::Synthetic,
+                    workload_version: 1,
+                    image_identity,
+                    profile_version: WORKLOAD_VERSION.to_owned(),
+                    effective_policy_json: self.config.effective_policy_json(),
+                    runtime_limit_ms: limits.max_runtime.as_millis() as i64,
+                    repository_url: None,
+                    authorized_git_ref: None,
+                    resolved_commit: None,
+                    workspace_identity: None,
+                }
+            }
+            WorkloadKind::PiCodingV1 => {
+                #[cfg(feature = "test-support")]
+                {
+                    self.prepare_pi_fixture_profile(&descriptor.request, &fresh, image_identity)
+                        .await?
+                }
+                #[cfg(not(feature = "test-support"))]
+                {
+                    return Err(SupervisorError::UnsupportedWorkload);
+                }
+            }
         };
         #[cfg(feature = "test-support")]
         process_test_barrier("before_launch_intent_commit").await;
@@ -1741,6 +2036,39 @@ fn safe_worker_environment(env: Option<&[String]>, scenario: SyntheticScenario) 
         && env.iter().any(|value| value == "PATH=/")
 }
 
+#[cfg(feature = "test-support")]
+fn pi_worker_environment_matches(env: Option<&[String]>, model: &str) -> bool {
+    let Some(env) = env else {
+        return false;
+    };
+    let mut actual = HashMap::new();
+    for entry in env {
+        let Some((key, value)) = entry.split_once('=') else {
+            return false;
+        };
+        if key.is_empty() || actual.insert(key, value).is_some() {
+            return false;
+        }
+    }
+    let expected = [
+        (
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ),
+        ("NODE_VERSION", "26.13.0"),
+        ("HOME", "/tmp/pi-home"),
+        ("PI_CODING_AGENT_DIR", "/tmp/pi-agent"),
+        ("PI_SKIP_VERSION_CHECK", "1"),
+        ("PI_TELEMETRY", "0"),
+        ("TMPDIR", "/tmp"),
+        ("FOSSIL_PI_MODEL", model),
+    ];
+    actual.len() == expected.len()
+        && expected
+            .iter()
+            .all(|(key, value)| actual.get(key).is_some_and(|actual| actual == value))
+}
+
 fn docker_timestamp_ms(value: &str) -> Option<i64> {
     OffsetDateTime::parse(value, &Rfc3339)
         .ok()
@@ -1760,6 +2088,61 @@ fn format_timestamp_ms(value: i64) -> Option<String> {
 fn now_ms() -> i64 {
     unix_nanos_to_millis(OffsetDateTime::now_utc().unix_timestamp_nanos())
         .expect("current Unix millisecond timestamp fits in i64")
+}
+
+#[cfg(feature = "test-support")]
+fn stage_run_token(
+    root: &std::path::Path,
+    identity: &WorkspaceIdentity,
+    token: &str,
+    signer: &GatewayTokenSigner,
+    expected: &GatewayTokenClaims,
+) -> Result<(), SupervisorError> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = root.join(format!("{}.gateway-token", identity.as_str()));
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink()
+                || !metadata.is_file()
+                || metadata.permissions().mode() & 0o222 != 0
+            {
+                return Err(SupervisorError::StateUnavailable);
+            }
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            let mut current = String::new();
+            options
+                .open(&path)
+                .and_then(|file| file.take(4097).read_to_string(&mut current))
+                .map_err(|_| SupervisorError::StateUnavailable)?;
+            if current != token {
+                let claims = signer
+                    .verify(current.trim_end(), now_ms())
+                    .map_err(|_| SupervisorError::StateUnavailable)?;
+                if claims.run_id != expected.run_id
+                    || claims.worker_id != expected.worker_id
+                    || claims.claim_callback_id != expected.claim_callback_id
+                    || claims.start_callback_id != expected.start_callback_id
+                {
+                    return Err(SupervisorError::StateUnavailable);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(0o444);
+            let mut file = options
+                .open(&path)
+                .map_err(|_| SupervisorError::StateUnavailable)?;
+            file.write_all(token.as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|_| SupervisorError::StateUnavailable)?;
+        }
+        Err(_) => return Err(SupervisorError::StateUnavailable),
+    }
+    Ok(())
 }
 
 /// Test-only deterministic process barrier for crash-boundary integration
@@ -1804,9 +2187,13 @@ fn ensure_workload_supported(workload_kind: WorkloadKind) -> Result<(), Supervis
 fn validate_resume_workload(
     descriptor_kind: WorkloadKind,
     launch_kind: WorkloadKind,
+    fixture_pilot_enabled: bool,
 ) -> Result<(), SupervisorError> {
     if descriptor_kind != launch_kind {
         return Err(SupervisorError::UnsupportedWorkload);
+    }
+    if launch_kind == WorkloadKind::PiCodingV1 && fixture_pilot_enabled {
+        return Ok(());
     }
     ensure_workload_supported(launch_kind)
 }
@@ -1823,8 +2210,39 @@ mod tests {
     use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
     use fossil_storage::{ContainerLaunchRecord, ContainerLaunchState, WorkloadKind};
 
+    #[cfg(feature = "test-support")]
+    use super::pi_worker_environment_matches;
+
+    #[cfg(feature = "test-support")]
     #[test]
-    fn pi_descriptor_is_never_routed_through_the_synthetic_supervisor() {
+    fn pilot_pi_environment_includes_only_the_pinned_image_defaults_and_fixed_model() {
+        let mut env = vec![
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+            "NODE_VERSION=26.13.0".to_owned(),
+            "HOME=/tmp/pi-home".to_owned(),
+            "PI_CODING_AGENT_DIR=/tmp/pi-agent".to_owned(),
+            "PI_SKIP_VERSION_CHECK=1".to_owned(),
+            "PI_TELEMETRY=0".to_owned(),
+            "TMPDIR=/tmp".to_owned(),
+            "FOSSIL_PI_MODEL=gateway/disposable-test-model".to_owned(),
+        ];
+        assert!(pi_worker_environment_matches(
+            Some(&env),
+            "gateway/disposable-test-model"
+        ));
+        env.push("UNEXPECTED_SECRET=bad".to_owned());
+        assert!(!pi_worker_environment_matches(
+            Some(&env),
+            "gateway/disposable-test-model"
+        ));
+        assert!(!pi_worker_environment_matches(
+            Some(&env[..7]),
+            "gateway/disposable-test-model"
+        ));
+    }
+
+    #[test]
+    fn pilot_workload_support_is_explicitly_build_gated() {
         assert_eq!(
             ensure_workload_supported(WorkloadKind::PiCodingV1),
             Err(super::SupervisorError::UnsupportedWorkload)
@@ -1835,15 +2253,20 @@ mod tests {
     #[test]
     fn resume_requires_matching_supported_workload() {
         assert_eq!(
-            validate_resume_workload(WorkloadKind::Synthetic, WorkloadKind::Synthetic),
+            validate_resume_workload(WorkloadKind::Synthetic, WorkloadKind::Synthetic, false),
             Ok(())
         );
         assert_eq!(
-            validate_resume_workload(WorkloadKind::PiCodingV1, WorkloadKind::PiCodingV1),
+            validate_resume_workload(WorkloadKind::PiCodingV1, WorkloadKind::PiCodingV1, false),
             Err(super::SupervisorError::UnsupportedWorkload)
         );
+        #[cfg(feature = "test-support")]
         assert_eq!(
-            validate_resume_workload(WorkloadKind::PiCodingV1, WorkloadKind::Synthetic),
+            validate_resume_workload(WorkloadKind::PiCodingV1, WorkloadKind::PiCodingV1, true),
+            Ok(())
+        );
+        assert_eq!(
+            validate_resume_workload(WorkloadKind::PiCodingV1, WorkloadKind::Synthetic, true),
             Err(super::SupervisorError::UnsupportedWorkload)
         );
     }
@@ -1864,7 +2287,7 @@ mod tests {
             )),
             profile_version: "pi-coding-v1".to_owned(),
             effective_policy_json: "{}".to_owned(),
-            repository_url: Some("https://github.com/CyanAutomation/somatic".to_owned()),
+            repository_url: Some("https://github.com/CyanAutomation/rusty-fossil".to_owned()),
             authorized_git_ref: Some("refs/heads/main".to_owned()),
             resolved_commit: Some("a".repeat(40)),
             workspace_identity: Some("wsp_018f6f7b-3a1c-7cc1-8df2-2f16a7a66d01".to_owned()),

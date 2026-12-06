@@ -79,6 +79,28 @@ fn endpoint_accepts_only_the_cloudflare_universal_compatibility_route() {
     }
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn test_mock_endpoint_accepts_only_the_fixed_internal_service() {
+    let endpoint =
+        GatewayEndpoint::parse_mock_for_test("http://pi-mock-inference:8788/v1/chat/completions")
+            .unwrap();
+    assert_eq!(
+        endpoint.as_str(),
+        "http://pi-mock-inference:8788/v1/chat/completions"
+    );
+    for untrusted in [
+        "http://127.0.0.1:8788/v1/chat/completions",
+        "http://example.com/v1/chat/completions",
+        "https://pi-mock-inference:8788/v1/chat/completions",
+    ] {
+        assert!(
+            GatewayEndpoint::parse_mock_for_test(untrusted).is_err(),
+            "accepted {untrusted}"
+        );
+    }
+}
+
 #[test]
 fn request_token_fields_do_not_become_gateway_token_budgets() {
     let good = br#"{"model":"workers-ai/@cf/meta/test-model","messages":[{"role":"user","content":"hello"}],"stream":true}"#;
@@ -113,6 +135,23 @@ fn request_token_fields_do_not_become_gateway_token_budgets() {
     let unaccounted_modality = br#"{"model":"workers-ai/@cf/meta/test-model","messages":[{"role":"user","content":"hello"}],"modalities":["image"]}"#;
     assert_eq!(
         validate_completion_request(unaccounted_modality, "workers-ai/@cf/meta/test-model"),
+        Err(BrokerError::InvalidRequest)
+    );
+}
+
+#[test]
+fn completion_request_disables_provider_storage() {
+    let no_storage = br#"{"model":"workers-ai/@cf/meta/test-model","messages":[{"role":"user","content":"hello"}],"store":false}"#;
+    let parsed = validate_completion_request(no_storage, "workers-ai/@cf/meta/test-model");
+    assert!(
+        parsed.is_ok(),
+        "Pi's explicit no-storage option is supported"
+    );
+    assert_eq!(parsed.unwrap()["store"], false);
+
+    let storage_enabled = br#"{"model":"workers-ai/@cf/meta/test-model","messages":[{"role":"user","content":"hello"}],"store":true}"#;
+    assert_eq!(
+        validate_completion_request(storage_enabled, "workers-ai/@cf/meta/test-model"),
         Err(BrokerError::InvalidRequest)
     );
 }

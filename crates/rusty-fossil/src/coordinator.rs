@@ -2,6 +2,8 @@ use fossil_core::contract::{OperationalEventType, SoyuzRunStatus};
 use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
 use fossil_core::queue::{CloudflareQueueMessage, QueueEnvelope};
+#[cfg(feature = "test-support")]
+use fossil_core::queue::{PublishMode, TaskMode};
 use fossil_gateway::GatewayCostReport;
 use fossil_queue::{CloudflareQueueClient, QueueDisposition, retry_delay_seconds};
 use fossil_senku::{
@@ -140,6 +142,8 @@ pub struct AuthorizationCoordinator {
     decision_service: Option<Arc<dyn DecisionService>>,
     supervisor_client: Option<SupervisorIpcClient>,
     workload_kind: WorkloadKind,
+    #[cfg(feature = "test-support")]
+    pi_fixture_pilot_prompt: Option<String>,
 }
 
 impl AuthorizationCoordinator {
@@ -153,6 +157,8 @@ impl AuthorizationCoordinator {
             decision_service: None,
             supervisor_client: None,
             workload_kind: WorkloadKind::PiCodingV1,
+            #[cfg(feature = "test-support")]
+            pi_fixture_pilot_prompt: None,
         }
     }
 
@@ -161,6 +167,16 @@ impl AuthorizationCoordinator {
     #[cfg(feature = "test-support")]
     pub fn with_synthetic_workload_for_test(mut self) -> Self {
         self.workload_kind = WorkloadKind::Synthetic;
+        self
+    }
+
+    /// Enables the isolated Pi fixture path only for one exact test prompt and
+    /// the existing allowlisted repository. It cannot be selected by Queue
+    /// fields and is unavailable in production builds.
+    #[cfg(feature = "test-support")]
+    pub fn with_pi_fixture_pilot_for_test(mut self, task_prompt: impl Into<String>) -> Self {
+        self.workload_kind = WorkloadKind::PiCodingV1;
+        self.pi_fixture_pilot_prompt = Some(task_prompt.into());
         self
     }
 
@@ -534,8 +550,28 @@ impl AuthorizationCoordinator {
             let _ = self.store.purge_expired_records(current_time);
             return QueueDisposition::Acknowledge;
         }
+        #[cfg(feature = "test-support")]
+        if self
+            .pi_fixture_pilot_prompt
+            .as_deref()
+            .is_some_and(|prompt| {
+                let request = &envelope.request;
+                request.repo_url.as_str() != fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL
+                    || request.git_ref != "main"
+                    || request.task_mode != TaskMode::Patch
+                    || request.publish_mode != PublishMode::None
+                    || request.task_prompt.as_deref() != Some(prompt)
+            })
+        {
+            return QueueDisposition::Acknowledge;
+        }
+        #[cfg(feature = "test-support")]
+        let explicit_test_pilot = self.pi_fixture_pilot_prompt.is_some();
+        #[cfg(not(feature = "test-support"))]
+        let explicit_test_pilot = false;
         if self.supervisor_client.is_some()
             && !fossil_supervisor::supports_workload(self.workload_kind)
+            && !explicit_test_pilot
             && self.store.get_run(run_id).is_err()
         {
             // Do not claim/start a new canonical run when its selected
