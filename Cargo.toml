@@ -32,7 +32,7 @@ fossil-queue = { path = "crates/fossil-queue" }
 fossil-storage = { path = "crates/fossil-storage" }
 fossil-supervisor = { path = "crates/fossil-supervisor" }
 fossil-workspace = { path = "crates/fossil-workspace" }
-bollard = { version = "=0.21.1", default-features = false, features = ["http", "pipe"] }
+bollard = { version = "=0.22.0", default-features = false, features = ["http", "pipe"] }
 futures-util = "0.3"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "service", "tokio"] }
