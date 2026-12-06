@@ -73,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let signer = GatewayTokenSigner::new(signing_key)?;
     #[cfg(feature = "test-support")]
     let test_max_requests = if test_mock {
-        Some(std::env::var("FOSSIL_GATEWAY_TEST_MAX_REQUESTS")?.parse::<u64>()?)
+        optional_test_max_requests(std::env::var("FOSSIL_GATEWAY_TEST_MAX_REQUESTS"))?
     } else {
         None
     };
@@ -199,6 +199,17 @@ fn required(name: &'static str) -> Result<String, Box<dyn std::error::Error>> {
         .ok_or_else(|| format!("missing required configuration {name}").into())
 }
 
+#[cfg(feature = "test-support")]
+fn optional_test_max_requests(
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    match value {
+        Ok(value) => Ok(Some(value.parse()?)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(Box::new(error)),
+    }
+}
+
 fn read_secret_file(
     variable: &'static str,
     minimum: usize,
@@ -271,6 +282,30 @@ mod tests {
     use super::{read_private_secret_file, tls_server_config};
     use secrecy::ExposeSecret;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn missing_fixture_request_limit_means_uncapped_mock_mode() {
+        assert_eq!(
+            super::optional_test_max_requests(Err(std::env::VarError::NotPresent)).unwrap(),
+            None
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn configured_fixture_request_limit_is_parsed() {
+        assert_eq!(
+            super::optional_test_max_requests(Ok("1".to_owned())).unwrap(),
+            Some(1)
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn malformed_fixture_request_limit_is_rejected() {
+        assert!(super::optional_test_max_requests(Ok("unlimited".to_owned())).is_err());
+    }
 
     #[test]
     fn reads_only_bounded_private_regular_secret_files_without_following_symlinks() {
