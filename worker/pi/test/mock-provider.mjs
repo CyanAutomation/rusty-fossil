@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
 
 export const FIXTURE_CONTENT =
   "# Pi fixture\n\nChanged by the real Pi tool call.\n";
@@ -68,7 +69,9 @@ export function startMockProvider({
   host = "0.0.0.0",
   port = 8788,
   mode = process.env.MOCK_MODE ?? "write",
-  authToken = process.env.MOCK_AUTH_TOKEN,
+  authToken = process.env.MOCK_AUTH_TOKEN_FILE
+    ? readFileSync(process.env.MOCK_AUTH_TOKEN_FILE, "utf8").trim()
+    : undefined,
 } = {}) {
   const server = createServer(async (request, response) => {
     if (request.method === "GET" && request.url === "/healthz") {

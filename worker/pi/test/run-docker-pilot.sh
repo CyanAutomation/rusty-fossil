@@ -25,14 +25,13 @@ trap cleanup EXIT INT TERM
 
 openssl rand -hex 32 > "$secret_dir/auth-token"
 openssl rand -hex 32 > "$secret_dir/signing-key"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
   -keyout "$secret_dir/tls-key.pem" -out "$secret_dir/ca.pem" \
   -subj /CN=fossil-gateway -addext subjectAltName=DNS:fossil-gateway >/dev/null 2>&1
 chmod 0444 "$secret_dir/auth-token" "$secret_dir/signing-key" \
   "$secret_dir/tls-key.pem" "$secret_dir/ca.pem"
 
 export PI_PILOT_SECRET_DIR="$secret_dir"
-export PI_PILOT_AUTH_TOKEN="$(cat "$secret_dir/auth-token")"
 export PI_PILOT_MOCK_MODE=write
 worker_image_tag=rusty-fossil/pi-worker:pilot
 node_base_image=node:26-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68
@@ -66,8 +65,8 @@ run_case() {
     "${compose[@]}" up --detach --wait
   fi
   export FOSSIL_PI_PILOT_GATEWAY_CA="$secret_dir/ca.pem"
-  export FOSSIL_PI_PILOT_SIGNING_KEY="$(cat "$secret_dir/signing-key")"
-  export FOSSIL_PI_PILOT_AUTH_TOKEN="$PI_PILOT_AUTH_TOKEN"
+  export FOSSIL_PI_PILOT_SIGNING_KEY_FILE="$secret_dir/signing-key"
+  export FOSSIL_PI_PILOT_AUTH_TOKEN_FILE="$secret_dir/auth-token"
   "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker "$test_name" -- --ignored --nocapture
 }
 

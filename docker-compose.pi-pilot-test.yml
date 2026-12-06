@@ -7,8 +7,15 @@ services:
       context: .
       dockerfile: worker/pi/test/Dockerfile.mock-provider
     environment:
-      MOCK_AUTH_TOKEN: ${PI_PILOT_AUTH_TOKEN:?Generate a fixture-only token}
+      MOCK_AUTH_TOKEN_FILE: /run/pilot/auth-token
       MOCK_MODE: ${PI_PILOT_MOCK_MODE:-write}
+    volumes:
+      - type: bind
+        source: ${PI_PILOT_SECRET_DIR:?Generate fixture-only test credentials}/auth-token
+        target: /run/pilot/auth-token
+        read_only: true
+        bind:
+          create_host_path: false
     read_only: true
     cap_drop:
       - ALL

@@ -103,8 +103,8 @@ impl Harness {
             fixture_commit: FIXTURE_COMMIT.to_owned(),
             worker_network: required("FOSSIL_PI_PILOT_NETWORK"),
             gateway_ca_certificate: required_path("FOSSIL_PI_PILOT_GATEWAY_CA"),
-            gateway_signing_key: SecretString::from(required("FOSSIL_PI_PILOT_SIGNING_KEY")),
-            gateway_auth_token: SecretString::from(required("FOSSIL_PI_PILOT_AUTH_TOKEN")),
+            gateway_signing_key: required_secret_file("FOSSIL_PI_PILOT_SIGNING_KEY_FILE"),
+            gateway_auth_token: required_secret_file("FOSSIL_PI_PILOT_AUTH_TOKEN_FILE"),
             model: "gateway/disposable-test-model".to_owned(),
             task_prompt: TASK_PROMPT.to_owned(),
             expected_file: "README.md".to_owned(),
@@ -591,6 +591,18 @@ async fn assert_container_absent(docker: &Docker, name: &str) {
 
 fn required(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name} using the Docker pilot script"))
+}
+
+fn required_secret_file(name: &str) -> SecretString {
+    let path = required_path(name);
+    let value = std::fs::read_to_string(&path)
+        .unwrap_or_else(|_| panic!("read secret file configured by {name}"));
+    let value = value.trim();
+    assert!(
+        !value.is_empty(),
+        "secret file configured by {name} is empty"
+    );
+    SecretString::from(value.to_owned())
 }
 
 fn required_path(name: &str) -> PathBuf {
