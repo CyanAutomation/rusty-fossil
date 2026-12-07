@@ -243,6 +243,16 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
     assert.ok(Object.hasOwn(advisoryController.networks, "controller_internal"));
     assert.ok(Object.hasOwn(advisoryController.networks, "senku_egress"));
     assert.ok(advisoryController.secrets.some((secret) => secret.source === "senku_api_token"));
+    const senkuTokenFileEnvironmentName = readFileSync(
+      join(repositoryRoot, "crates/rusty-fossil/src/config.rs"),
+      "utf8",
+    ).match(/let senku_api_token\s*=\s*read_secret\(\s*&values,\s*"([A-Z][A-Z0-9_]*)"/)?.[1];
+    assert.ok(senkuTokenFileEnvironmentName, "the Rusty Fossil Senku token file name is declared");
+    assert.equal(
+      advisoryController.environment[senkuTokenFileEnvironmentName],
+      "/run/secrets/senku_api_token",
+      "the Senku overlay must expose the secret file under the name consumed by Rusty Fossil",
+    );
     assert.notEqual(overlay.networks.senku_egress.internal, true);
 
     const piOverlayRendered = execFileSync(
