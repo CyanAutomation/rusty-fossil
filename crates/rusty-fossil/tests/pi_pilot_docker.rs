@@ -31,6 +31,7 @@ use rusty_fossil::coordinator::AuthorizationCoordinator;
 use secrecy::SecretString;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -128,8 +129,82 @@ struct Harness {
     workspace_root: PathBuf,
     source_repository: PathBuf,
     docker_socket: PathBuf,
-    publication_barrier_marker: Option<PathBuf>,
+    publication_barrier: Option<PublicationBarrierGuard>,
     ipc: Option<IpcService>,
+}
+
+struct PublicationBarrierGuard {
+    marker: PathBuf,
+    previous_barrier: Option<OsString>,
+    previous_marker: Option<OsString>,
+}
+
+impl PublicationBarrierGuard {
+    fn install(marker: PathBuf) -> Self {
+        let guard = Self {
+            marker,
+            previous_barrier: std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER"),
+            previous_marker: std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER"),
+        };
+        unsafe {
+            std::env::set_var(
+                "FOSSIL_SUPERVISOR_TEST_BARRIER",
+                "after_docker_exit_before_terminal_persist",
+            );
+            std::env::set_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER", &guard.marker);
+        }
+        guard
+    }
+
+    fn restore_environment(&mut self) {
+        unsafe {
+            match self.previous_barrier.take() {
+                Some(value) => std::env::set_var("FOSSIL_SUPERVISOR_TEST_BARRIER", value),
+                None => std::env::remove_var("FOSSIL_SUPERVISOR_TEST_BARRIER"),
+            }
+            match self.previous_marker.take() {
+                Some(value) => std::env::set_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER", value),
+                None => std::env::remove_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER"),
+            }
+        }
+    }
+}
+
+impl Drop for PublicationBarrierGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.marker);
+        self.restore_environment();
+    }
+}
+
+#[test]
+fn publication_barrier_guard_restores_environment_during_unwind() {
+    let previous_barrier = std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER");
+    let previous_marker = std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER");
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("publication-barrier");
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = PublicationBarrierGuard::install(marker.clone());
+        assert_eq!(
+            std::env::var("FOSSIL_SUPERVISOR_TEST_BARRIER").as_deref(),
+            Ok("after_docker_exit_before_terminal_persist")
+        );
+        assert_eq!(
+            std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER").as_deref(),
+            Some(marker.as_os_str())
+        );
+        panic!("exercise barrier cleanup during unwind");
+    }));
+
+    assert!(unwind.is_err());
+    assert_eq!(
+        std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER"),
+        previous_barrier
+    );
+    assert_eq!(
+        std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER"),
+        previous_marker
+    );
 }
 
 impl Harness {
@@ -226,7 +301,7 @@ impl Harness {
             workspace_root,
             source_repository,
             docker_socket,
-            publication_barrier_marker: None,
+            publication_barrier: None,
             ipc: None,
         };
         harness.start_ipc().await;
@@ -239,17 +314,7 @@ impl Harness {
             ._directory
             .path()
             .join("after-pi-exit-before-terminal-persist");
-        // This integration binary runs the real-Pi test in its own Cargo
-        // invocation, so these test-only process settings cannot affect other
-        // cases in the fixture script.
-        unsafe {
-            std::env::set_var(
-                "FOSSIL_SUPERVISOR_TEST_BARRIER",
-                "after_docker_exit_before_terminal_persist",
-            );
-            std::env::set_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER", &marker);
-        }
-        harness.publication_barrier_marker = Some(marker);
+        harness.publication_barrier = Some(PublicationBarrierGuard::install(marker));
         harness
     }
 
@@ -321,9 +386,11 @@ impl Harness {
 
     async fn wait_for_publication_barrier(&self) {
         let marker = self
-            .publication_barrier_marker
+            .publication_barrier
             .as_ref()
-            .expect("publication barrier is configured");
+            .expect("publication barrier is configured")
+            .marker
+            .as_path();
         tokio::time::timeout(Duration::from_secs(180), async {
             while !marker.exists() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -337,13 +404,10 @@ impl Harness {
         );
     }
 
-    fn release_publication_barrier(&self) {
-        if let Some(marker) = &self.publication_barrier_marker {
-            std::fs::remove_file(marker).unwrap();
-            unsafe {
-                std::env::remove_var("FOSSIL_SUPERVISOR_TEST_BARRIER");
-                std::env::remove_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER");
-            }
+    fn release_publication_barrier(&mut self) {
+        if let Some(barrier) = self.publication_barrier.take() {
+            std::fs::remove_file(&barrier.marker).unwrap();
+            drop(barrier);
         }
     }
 
@@ -562,13 +626,22 @@ async fn publication_intent_v1_accepts_bound_manifest_evidence_and_replays_once(
         .await
         .unwrap();
     let replay = client
-        .register_publication_intent(run_id, &worker_id, claim_id, intent)
+        .register_publication_intent(run_id, &worker_id, claim_id, intent.clone())
         .await
         .unwrap();
     assert_eq!(first.publication_id, replay.publication_id);
+    let mut changed_intent = intent;
+    changed_intent.title = Some("A different immutable intent".to_owned());
+    assert!(
+        client
+            .register_publication_intent(run_id, &worker_id, claim_id, changed_intent)
+            .await
+            .is_err(),
+        "an existing eligible intent cannot be changed by replay"
+    );
     let snapshot = simulator.snapshot(run_id).await.unwrap();
     assert_eq!(snapshot.eligible_publication_intent_count(), 1);
-    assert_eq!(snapshot.request_count("publication-intents"), 3);
+    assert_eq!(snapshot.request_count("publication-intents"), 4);
     let intent = snapshot.publication_intent.unwrap();
     assert_eq!(intent.state, "authorized");
     assert_eq!(intent.artifact_digest, artifact_digest);
