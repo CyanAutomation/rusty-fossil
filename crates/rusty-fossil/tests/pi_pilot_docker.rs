@@ -31,7 +31,6 @@ use rusty_fossil::coordinator::AuthorizationCoordinator;
 use secrecy::SecretString;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -129,86 +128,20 @@ struct Harness {
     workspace_root: PathBuf,
     source_repository: PathBuf,
     docker_socket: PathBuf,
-    publication_barrier: Option<PublicationBarrierGuard>,
+    publication_barrier_marker: Option<PathBuf>,
     ipc: Option<IpcService>,
-}
-
-struct PublicationBarrierGuard {
-    marker: PathBuf,
-    previous_barrier: Option<OsString>,
-    previous_marker: Option<OsString>,
-}
-
-impl PublicationBarrierGuard {
-    fn install(marker: PathBuf) -> Self {
-        let guard = Self {
-            marker,
-            previous_barrier: std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER"),
-            previous_marker: std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER"),
-        };
-        unsafe {
-            std::env::set_var(
-                "FOSSIL_SUPERVISOR_TEST_BARRIER",
-                "after_docker_exit_before_terminal_persist",
-            );
-            std::env::set_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER", &guard.marker);
-        }
-        guard
-    }
-
-    fn restore_environment(&mut self) {
-        unsafe {
-            match self.previous_barrier.take() {
-                Some(value) => std::env::set_var("FOSSIL_SUPERVISOR_TEST_BARRIER", value),
-                None => std::env::remove_var("FOSSIL_SUPERVISOR_TEST_BARRIER"),
-            }
-            match self.previous_marker.take() {
-                Some(value) => std::env::set_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER", value),
-                None => std::env::remove_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER"),
-            }
-        }
-    }
-}
-
-impl Drop for PublicationBarrierGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.marker);
-        self.restore_environment();
-    }
-}
-
-#[test]
-fn publication_barrier_guard_restores_environment_during_unwind() {
-    let previous_barrier = std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER");
-    let previous_marker = std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER");
-    let directory = tempfile::tempdir().unwrap();
-    let marker = directory.path().join("publication-barrier");
-    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = PublicationBarrierGuard::install(marker.clone());
-        assert_eq!(
-            std::env::var("FOSSIL_SUPERVISOR_TEST_BARRIER").as_deref(),
-            Ok("after_docker_exit_before_terminal_persist")
-        );
-        assert_eq!(
-            std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER").as_deref(),
-            Some(marker.as_os_str())
-        );
-        panic!("exercise barrier cleanup during unwind");
-    }));
-
-    assert!(unwind.is_err());
-    assert_eq!(
-        std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER"),
-        previous_barrier
-    );
-    assert_eq!(
-        std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER"),
-        previous_marker
-    );
 }
 
 impl Harness {
     async fn new() -> Self {
+        Self::build(false).await
+    }
+
+    async fn new_with_publication_barrier() -> Self {
+        Self::build(true).await
+    }
+
+    async fn build(with_publication_barrier: bool) -> Self {
         let run_id = RunId::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
         let message = queue_message(run_id);
         let request = message.decode_envelope().unwrap().request;
@@ -252,6 +185,11 @@ impl Harness {
         let docker_socket = required_path("DOCKER_SOCKET_PATH");
         let gateway_signing_key = required_secret_file("FOSSIL_PI_PILOT_SIGNING_KEY_FILE");
         let gateway_auth_token = required_secret_file("FOSSIL_PI_PILOT_AUTH_TOKEN_FILE");
+        let publication_barrier_marker = with_publication_barrier.then(|| {
+            directory
+                .path()
+                .join("after-pi-exit-before-terminal-persist")
+        });
         let fixture = PiFixtureRuntime {
             workspace_root: workspace_root.clone(),
             fixture_repository: source_repository.clone(),
@@ -268,13 +206,18 @@ impl Harness {
             test_instance_id: required("FOSSIL_PI_PILOT_INSTANCE_ID"),
         };
         let image_id = required("FOSSIL_PI_PILOT_WORKER_IMAGE_ID");
-        let config = DockerRuntimeConfig::with_pi_fixture_for_test(
+        let mut config = DockerRuntimeConfig::with_pi_fixture_for_test(
             image_id,
             &docker_socket,
             SupervisorLimits::default(),
             fixture,
         )
         .unwrap();
+        if let Some(marker) = &publication_barrier_marker {
+            config = config
+                .with_test_barrier_for_test("after_docker_exit_before_terminal_persist", marker)
+                .unwrap();
+        }
         let socket_path = directory.path().join("runtime/supervisor.sock");
         let client = SupervisorIpcClient::new(&socket_path, IPC_TOKEN).unwrap();
         let coordinator = Arc::new(
@@ -301,20 +244,10 @@ impl Harness {
             workspace_root,
             source_repository,
             docker_socket,
-            publication_barrier: None,
+            publication_barrier_marker,
             ipc: None,
         };
         harness.start_ipc().await;
-        harness
-    }
-
-    async fn new_with_publication_barrier() -> Self {
-        let mut harness = Self::new().await;
-        let marker = harness
-            ._directory
-            .path()
-            .join("after-pi-exit-before-terminal-persist");
-        harness.publication_barrier = Some(PublicationBarrierGuard::install(marker));
         harness
     }
 
@@ -386,10 +319,9 @@ impl Harness {
 
     async fn wait_for_publication_barrier(&self) {
         let marker = self
-            .publication_barrier
+            .publication_barrier_marker
             .as_ref()
             .expect("publication barrier is configured")
-            .marker
             .as_path();
         tokio::time::timeout(Duration::from_secs(180), async {
             while !marker.exists() {
@@ -404,10 +336,9 @@ impl Harness {
         );
     }
 
-    fn release_publication_barrier(&mut self) {
-        if let Some(barrier) = self.publication_barrier.take() {
-            std::fs::remove_file(&barrier.marker).unwrap();
-            drop(barrier);
+    fn release_publication_barrier(&self) {
+        if let Some(marker) = &self.publication_barrier_marker {
+            std::fs::remove_file(marker).unwrap();
         }
     }
 
