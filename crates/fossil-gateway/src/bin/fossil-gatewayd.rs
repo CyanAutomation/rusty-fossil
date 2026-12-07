@@ -147,7 +147,7 @@ fn tls_server_config(
         return Err("TLS certificate file contains no certificates".into());
     }
     let private_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(private_key_pem)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
