@@ -58,7 +58,11 @@ pub struct SoyuzSimulatorSnapshot {
     callbacks: Vec<String>,
     requests: HashMap<String, usize>,
     pub event_payloads: Vec<Value>,
+    // The Pi publication fixture reads these fields from a different
+    // integration-test binary; each binary compiles its own copy of support.
+    #[allow(dead_code)]
     pub publication_intent: Option<PublicationIntentSnapshot>,
+    #[allow(dead_code)]
     pub publication_evidence_count: usize,
 }
 
@@ -74,6 +78,7 @@ impl SoyuzSimulatorSnapshot {
         self.requests.get(operation).copied().unwrap_or_default()
     }
 
+    #[allow(dead_code)] // Used by the Pi publication fixture integration test.
     pub fn eligible_publication_intent_count(&self) -> usize {
         usize::from(self.publication_intent.is_some())
     }
@@ -118,6 +123,7 @@ impl SoyuzSimulator {
             .await;
     }
 
+    #[allow(dead_code)] // Used by the Pi publication fixture integration test.
     pub async fn seed_queued_run_with_request(
         &self,
         run_id: RunId,
@@ -145,6 +151,7 @@ impl SoyuzSimulator {
     /// Installs the same repository/ref/mode/base fence the live Soyuz
     /// publication allowlist would supply. This is simulator configuration,
     /// not a new worker contract field.
+    #[allow(dead_code)] // Used by the Pi publication fixture integration test.
     pub async fn configure_publication_policy_for_test(
         &self,
         run_id: RunId,
