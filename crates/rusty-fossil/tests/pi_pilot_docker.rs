@@ -8,17 +8,25 @@ use bollard::errors::Error as BollardError;
 use bollard::query_parameters::InspectContainerOptions;
 use bollard::{API_DEFAULT_VERSION, Docker};
 use fossil_core::contract::SoyuzRunStatus;
-use fossil_core::ids::{RunId, WorkerId};
-use fossil_core::queue::{CloudflarePullResponse, CloudflareQueueMessage};
+use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
+use fossil_core::lifecycle::LocalLifecycleState;
+use fossil_core::queue::{
+    CloudflarePullResponse, CloudflareQueueMessage, PublishMode, SoyuzRunRequest,
+};
 use fossil_gateway::GatewayTokenSigner;
 use fossil_queue::QueueDisposition;
-use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
+use fossil_soyuz::{
+    OperationalEvent, OperationalEventType, PublicationIntentRequest, PublicationMode, SoyuzApi,
+    SoyuzClient, SoyuzClientConfig, StartedRequest, WorkerClaimRequest,
+};
 use fossil_storage::{ContainerLaunchState, SqliteStore};
 use fossil_supervisor::{
     DockerRuntimeConfig, DockerSupervisor, PiFixtureRuntime, SupervisorIpcClient,
     SupervisorIpcServer, SupervisorLimits, SyntheticScenario,
 };
-use fossil_workspace::{RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, WorkspaceIdentity};
+use fossil_workspace::{
+    RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, WorkspaceChange, WorkspaceIdentity,
+};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
 use secrecy::SecretString;
 use serde_json::Value;
@@ -120,12 +128,15 @@ struct Harness {
     workspace_root: PathBuf,
     source_repository: PathBuf,
     docker_socket: PathBuf,
+    publication_barrier_marker: Option<PathBuf>,
     ipc: Option<IpcService>,
 }
 
 impl Harness {
     async fn new() -> Self {
         let run_id = RunId::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
+        let message = queue_message(run_id);
+        let request = message.decode_envelope().unwrap().request;
         let directory = tempfile::tempdir().unwrap();
         let source_repository = directory.path().join("trusted-fixture-source");
         create_pinned_source_repository(&source_repository);
@@ -141,7 +152,18 @@ impl Harness {
         let simulator = support::soyuz_simulator::SoyuzSimulator::start(SOYUZ_TOKEN)
             .await
             .unwrap();
-        simulator.seed_queued_run(run_id, "pi-fixture-run").await;
+        simulator
+            .seed_queued_run_with_request(run_id, "pi-fixture-run", request)
+            .await;
+        simulator
+            .configure_publication_policy_for_test(
+                run_id,
+                TEST_PI_FIXTURE_REPOSITORY_URL,
+                "main",
+                FIXTURE_COMMIT,
+                &["pr"],
+            )
+            .await;
         let worker_id = WorkerId::parse(WORKER_ID).unwrap();
         let soyuz_client = SoyuzClient::new(
             SoyuzClientConfig::new(
@@ -179,7 +201,6 @@ impl Harness {
         )
         .unwrap();
         let socket_path = directory.path().join("runtime/supervisor.sock");
-        let message = queue_message(run_id);
         let client = SupervisorIpcClient::new(&socket_path, IPC_TOKEN).unwrap();
         let coordinator = Arc::new(
             AuthorizationCoordinator::new(
@@ -205,9 +226,30 @@ impl Harness {
             workspace_root,
             source_repository,
             docker_socket,
+            publication_barrier_marker: None,
             ipc: None,
         };
         harness.start_ipc().await;
+        harness
+    }
+
+    async fn new_with_publication_barrier() -> Self {
+        let mut harness = Self::new().await;
+        let marker = harness
+            ._directory
+            .path()
+            .join("after-pi-exit-before-terminal-persist");
+        // This integration binary runs the real-Pi test in its own Cargo
+        // invocation, so these test-only process settings cannot affect other
+        // cases in the fixture script.
+        unsafe {
+            std::env::set_var(
+                "FOSSIL_SUPERVISOR_TEST_BARRIER",
+                "after_docker_exit_before_terminal_persist",
+            );
+            std::env::set_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER", &marker);
+        }
+        harness.publication_barrier_marker = Some(marker);
         harness
     }
 
@@ -277,6 +319,34 @@ impl Harness {
         .unwrap_or_else(|_| panic!("supervisor did not reach {state:?}"))
     }
 
+    async fn wait_for_publication_barrier(&self) {
+        let marker = self
+            .publication_barrier_marker
+            .as_ref()
+            .expect("publication barrier is configured");
+        tokio::time::timeout(Duration::from_secs(180), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("supervisor paused after Pi exit before terminal persistence");
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap(),
+            "after_docker_exit_before_terminal_persist"
+        );
+    }
+
+    fn release_publication_barrier(&self) {
+        if let Some(marker) = &self.publication_barrier_marker {
+            std::fs::remove_file(marker).unwrap();
+            unsafe {
+                std::env::remove_var("FOSSIL_SUPERVISOR_TEST_BARRIER");
+                std::env::remove_var("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER");
+            }
+        }
+    }
+
     async fn cleanup_workspace(&self, launch: &fossil_storage::ContainerLaunchRecord) {
         let identity =
             WorkspaceIdentity::parse(launch.workspace_identity.as_deref().unwrap()).unwrap();
@@ -341,14 +411,425 @@ async fn denied_authorisation_never_claims_or_launches() {
     assert_eq!(canonical.status, SoyuzRunStatus::Queued);
     assert_eq!(canonical.callback_count("claim"), 0);
     assert_eq!(canonical.callback_count("started"), 0);
+    assert_eq!(canonical.eligible_publication_intent_count(), 0);
     assert!(store.get_run(run_id).is_err());
     assert!(store.container_launch(run_id).unwrap().is_none());
 }
 
 #[tokio::test]
+async fn publication_intent_v1_accepts_bound_manifest_evidence_and_replays_once() {
+    const RUN: &str = "019a6000-0000-7000-8000-000000000002";
+    const ARTIFACT: &str = "019a6000-0000-7000-8000-000000000003";
+    let run_id = RunId::parse(RUN).unwrap();
+    let artifact_id = uuid::Uuid::parse_str(ARTIFACT).unwrap();
+    let worker_id = WorkerId::parse("fixture-publication-worker").unwrap();
+    let claim_id = ClaimCallbackId::parse("d744c5a2-1d8f-4a2e-bc4d-6813d6fc0133").unwrap();
+    let simulator = support::soyuz_simulator::SoyuzSimulator::start(SOYUZ_TOKEN)
+        .await
+        .unwrap();
+    let client = SoyuzClient::new(
+        SoyuzClientConfig::new(
+            Url::parse(&simulator.uri()).unwrap(),
+            SecretString::from(simulator.token().to_owned()),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let publication_request: Value = serde_json::from_slice(include_bytes!(
+        "../../fossil-publication/tests/fixtures/kirisame-pr-publication-request.json"
+    ))
+    .unwrap();
+    let artifact_value = publication_request["value"]["artifact"].clone();
+    let kirisame_artifact: Value = serde_json::from_slice(include_bytes!(
+        "../../fossil-publication/tests/fixtures/kirisame-artifact-add-modify-delete.json"
+    ))
+    .unwrap();
+    assert_eq!(artifact_value, kirisame_artifact["value"]);
+    let artifact_digest = publication_request["value"]["artifactDigest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let manifest = fossil_publication::canonicalize(&artifact_value).unwrap();
+    assert_eq!(
+        artifact_digest, "sha256:0431e0e1ee61b9b2c10cdced895c6c879f168b47a8527c4732ceccae2a94dd10",
+        "Kirisame's v1 request pins its canonical artifact digest"
+    );
+    let repository_url = "https://github.com/cyanautomation/demo-app";
+    let run_request: SoyuzRunRequest = serde_json::from_value(serde_json::json!({
+        "repoUrl": repository_url,
+        "ref": artifact_value["baseRef"],
+        "taskPrompt": "Use the checked in Kirisame contract fixture.",
+        "taskMode": "patch",
+        "publishMode": "pr"
+    }))
+    .unwrap();
+    simulator
+        .seed_queued_run_with_request(run_id, "publication-v1-fixture", run_request)
+        .await;
+    simulator
+        .configure_publication_policy_for_test(
+            run_id,
+            repository_url,
+            artifact_value["baseRef"].as_str().unwrap(),
+            artifact_value["baseSha"].as_str().unwrap(),
+            &["pr"],
+        )
+        .await;
+    client
+        .claim(WorkerClaimRequest {
+            run_id,
+            callback_id: claim_id,
+            worker_id: worker_id.clone(),
+            lease_seconds: Some(120),
+        })
+        .await
+        .unwrap();
+    client
+        .started(StartedRequest {
+            run_id,
+            callback_id: EventId::parse("15870068-6723-4b70-9e9f-53b8271e032d").unwrap(),
+            worker_id: worker_id.clone(),
+            claim_callback_id: Some(claim_id),
+            started_at: None,
+            stage: Some("execute".to_owned()),
+        })
+        .await
+        .unwrap();
+    let manifest_receipt = client
+        .upload_publication_manifest(run_id, &worker_id, claim_id, artifact_id, manifest.clone())
+        .await
+        .unwrap();
+    assert_eq!(manifest_receipt.artifact_digest, artifact_digest);
+    assert_eq!(manifest_receipt.size, manifest.len());
+
+    let evidence_event_id = EventId::parse("a3be4bf3-d14a-4e51-8cb5-c0b33d7e2afd").unwrap();
+    client
+        .event(OperationalEvent {
+            run_id,
+            event_id: evidence_event_id,
+            worker_id: worker_id.clone(),
+            claim_callback_id: Some(claim_id),
+            event_type: OperationalEventType::ValidationCompleted,
+            stage: Some("validation".to_owned()),
+            step: Some("publication_manifest".to_owned()),
+            timestamp: None,
+            payload: Some(serde_json::json!({
+                "publicationEvidence": {
+                    "evidenceVersion": "1",
+                    "outcome": "passed",
+                    "artifactId": ARTIFACT,
+                    "artifactDigest": artifact_digest,
+                    "runId": RUN,
+                    "repository": artifact_value["repository"],
+                    "baseRef": artifact_value["baseRef"],
+                    "baseSha": artifact_value["baseSha"]
+                }
+            })),
+        })
+        .await
+        .unwrap();
+
+    let intent = PublicationIntentRequest {
+        artifact_id,
+        artifact_digest: artifact_digest.clone(),
+        mode: PublicationMode::Pr,
+        title: Some(
+            publication_request["value"]["title"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+        body: Some(
+            publication_request["value"]["body"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+    };
+    simulator
+        .fail_after_commit_once(run_id, "publication-intents")
+        .await;
+    assert!(
+        client
+            .register_publication_intent(run_id, &worker_id, claim_id, intent.clone())
+            .await
+            .is_err()
+    );
+    let first = client
+        .register_publication_intent(run_id, &worker_id, claim_id, intent.clone())
+        .await
+        .unwrap();
+    let replay = client
+        .register_publication_intent(run_id, &worker_id, claim_id, intent)
+        .await
+        .unwrap();
+    assert_eq!(first.publication_id, replay.publication_id);
+    let snapshot = simulator.snapshot(run_id).await.unwrap();
+    assert_eq!(snapshot.eligible_publication_intent_count(), 1);
+    assert_eq!(snapshot.request_count("publication-intents"), 3);
+    let intent = snapshot.publication_intent.unwrap();
+    assert_eq!(intent.state, "authorized");
+    assert_eq!(intent.artifact_digest, artifact_digest);
+    assert_eq!(intent.base_sha, artifact_value["baseSha"]);
+}
+
+#[tokio::test]
+async fn publication_intent_fails_closed_for_claim_manifest_and_evidence_mismatches() {
+    for case in [
+        "wrong_claim",
+        "extra_change_manifest",
+        "changed_digest",
+        "changed_base_manifest",
+        "changed_base_evidence",
+        "incomplete_evidence",
+        "validation_failure",
+        "cancelled",
+    ] {
+        let fixture = PublicationApiFixture::new().await;
+        match case {
+            "wrong_claim" => {
+                fixture.upload_manifest().await.unwrap();
+                fixture
+                    .send_evidence(fixture.valid_evidence())
+                    .await
+                    .unwrap();
+                let wrong_claim =
+                    ClaimCallbackId::parse("b267af18-7536-48f9-9047-1e420f9b50d8").unwrap();
+                assert!(
+                    fixture
+                        .client
+                        .register_publication_intent(
+                            fixture.run_id,
+                            &fixture.worker_id,
+                            wrong_claim,
+                            fixture.intent(),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            "extra_change_manifest" => {
+                let mut changed_artifact = fixture.artifact_value.clone();
+                changed_artifact["files"][0]["path"] = serde_json::json!("extra.txt");
+                let changed_manifest = fossil_publication::canonicalize(&changed_artifact).unwrap();
+                assert!(
+                    fixture
+                        .client
+                        .upload_publication_manifest(
+                            fixture.run_id,
+                            &fixture.worker_id,
+                            fixture.claim_id,
+                            fixture.artifact_id,
+                            changed_manifest,
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    fixture
+                        .client
+                        .register_publication_intent(
+                            fixture.run_id,
+                            &fixture.worker_id,
+                            fixture.claim_id,
+                            fixture.intent(),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            "changed_digest" => {
+                fixture.upload_manifest().await.unwrap();
+                fixture
+                    .send_evidence(fixture.valid_evidence())
+                    .await
+                    .unwrap();
+                let mut intent = fixture.intent();
+                intent.artifact_digest = format!("sha256:{}", "0".repeat(64));
+                assert!(
+                    fixture
+                        .client
+                        .register_publication_intent(
+                            fixture.run_id,
+                            &fixture.worker_id,
+                            fixture.claim_id,
+                            intent,
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            "changed_base_manifest" => {
+                let mut changed_artifact = fixture.artifact_value.clone();
+                changed_artifact["baseSha"] = serde_json::json!("a".repeat(40));
+                let changed_manifest = fossil_publication::canonicalize(&changed_artifact).unwrap();
+                assert!(
+                    fixture
+                        .client
+                        .upload_publication_manifest(
+                            fixture.run_id,
+                            &fixture.worker_id,
+                            fixture.claim_id,
+                            fixture.artifact_id,
+                            changed_manifest,
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            "changed_base_evidence" => {
+                fixture.upload_manifest().await.unwrap();
+                let mut evidence = fixture.valid_evidence();
+                evidence["publicationEvidence"]["baseSha"] = serde_json::json!("a".repeat(40));
+                fixture.send_evidence(evidence).await.unwrap();
+                assert!(
+                    fixture
+                        .client
+                        .register_publication_intent(
+                            fixture.run_id,
+                            &fixture.worker_id,
+                            fixture.claim_id,
+                            fixture.intent(),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            "incomplete_evidence" | "validation_failure" => {
+                fixture.upload_manifest().await.unwrap();
+                let evidence = if case == "incomplete_evidence" {
+                    serde_json::json!({
+                        "publicationEvidence": {
+                            "evidenceVersion": "1",
+                            "outcome": "passed"
+                        }
+                    })
+                } else {
+                    serde_json::json!({
+                        "publicationEvidence": {
+                            "evidenceVersion": "1",
+                            "outcome": "failed",
+                            "artifactId": fixture.artifact_id,
+                            "artifactDigest": fixture.artifact_digest,
+                            "runId": fixture.run_id,
+                            "repository": fixture.artifact_value["repository"],
+                            "baseRef": fixture.artifact_value["baseRef"],
+                            "baseSha": fixture.artifact_value["baseSha"]
+                        }
+                    })
+                };
+                fixture.send_evidence(evidence).await.unwrap();
+                assert!(
+                    fixture
+                        .client
+                        .register_publication_intent(
+                            fixture.run_id,
+                            &fixture.worker_id,
+                            fixture.claim_id,
+                            fixture.intent(),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            "cancelled" => {
+                fixture.upload_manifest().await.unwrap();
+                fixture
+                    .send_evidence(fixture.valid_evidence())
+                    .await
+                    .unwrap();
+                fixture
+                    .simulator
+                    .request_cancel(fixture.run_id)
+                    .await
+                    .unwrap();
+                assert!(
+                    fixture
+                        .client
+                        .register_publication_intent(
+                            fixture.run_id,
+                            &fixture.worker_id,
+                            fixture.claim_id,
+                            fixture.intent(),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            fixture
+                .simulator
+                .snapshot(fixture.run_id)
+                .await
+                .unwrap()
+                .eligible_publication_intent_count(),
+            0,
+            "{case} must not leave an eligible publication intent"
+        );
+    }
+}
+
+#[test]
+fn trusted_pi_diff_and_approved_validation_fail_closed() {
+    let expected = fixture_workspace_change("README.md", 'M', "100644", "100644");
+    assert!(verify_exact_fixture_changes(&[expected.clone()], FIXTURE_CONTENT).is_ok());
+    assert!(
+        verify_exact_fixture_changes(
+            &[
+                expected.clone(),
+                fixture_workspace_change("extra.txt", 'A', "000000", "100644")
+            ],
+            FIXTURE_CONTENT
+        )
+        .is_err()
+    );
+    assert!(
+        verify_exact_fixture_changes(
+            &[fixture_workspace_change(
+                "README.md",
+                'M',
+                "100644",
+                "100755"
+            )],
+            FIXTURE_CONTENT
+        )
+        .is_err()
+    );
+    assert!(verify_exact_fixture_changes(&[expected], b"unexpected content\n").is_err());
+
+    assert!(
+        verify_exact_fixture_changes(
+            &[fixture_workspace_change(
+                "README.md",
+                'D',
+                "100644",
+                "000000"
+            )],
+            FIXTURE_CONTENT
+        )
+        .is_err()
+    );
+
+    let approved = vec!["fixture:readme-exact-v1".to_owned()];
+    let results = run_approved_fixture_validations(Some(&approved), FIXTURE_CONTENT).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0], "fixture:readme-exact-v1:passed");
+    assert!(run_approved_fixture_validations(Some(&approved), b"wrong\n").is_err());
+    assert!(run_approved_fixture_validations(None, FIXTURE_CONTENT).is_err());
+    assert!(
+        run_approved_fixture_validations(Some(&["unknown command".to_owned()]), FIXTURE_CONTENT)
+            .is_err()
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires Docker, pinned Pi image build, and the local test broker Compose stack"]
 async fn real_pi_run_is_authorised_diffed_and_replayed_once() {
-    let mut harness = Harness::new().await;
+    let mut harness = Harness::new_with_publication_barrier().await;
     harness
         .simulator
         .fail_after_commit_once(harness.run_id, "completed")
@@ -379,6 +860,255 @@ async fn real_pi_run_is_authorised_diffed_and_replayed_once() {
     assert_eq!(network_probe["brokerHealth"], 204);
     assert_eq!(network_probe["providerBlocked"], true);
 
+    harness.wait_for_publication_barrier().await;
+    let active_launch = harness
+        .store
+        .container_launch(harness.run_id)
+        .unwrap()
+        .expect("Pi launch remains persisted at the pre-terminal barrier");
+    assert_eq!(active_launch.state, ContainerLaunchState::ContainerRunning);
+    assert_eq!(
+        active_launch.resolved_commit.as_deref(),
+        Some(FIXTURE_COMMIT)
+    );
+    let local_run = harness.store.get_run(harness.run_id).unwrap();
+    assert_eq!(
+        local_run.lifecycle_state,
+        LocalLifecycleState::ExecutionActive
+    );
+    assert!(local_run.start_authorized);
+    let claim_callback_id = local_run.claim_callback_id.unwrap();
+    assert_eq!(claim_callback_id, running.claim_callback_id);
+    let active_canonical = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(active_canonical.status, SoyuzRunStatus::Running);
+    assert_eq!(active_canonical.worker_id.as_deref(), Some(WORKER_ID));
+    assert_eq!(
+        active_canonical.claim_callback_id.as_deref(),
+        Some(claim_callback_id.to_string().as_str())
+    );
+
+    let identity =
+        WorkspaceIdentity::parse(active_launch.workspace_identity.as_deref().unwrap()).unwrap();
+    let policy =
+        RepositoryPolicy::new(&harness.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL]).unwrap();
+    let workspace = policy
+        .restore_prepared_workspace(
+            identity.clone(),
+            TEST_PI_FIXTURE_REPOSITORY_URL,
+            "main",
+            FIXTURE_COMMIT,
+        )
+        .await
+        .unwrap();
+    let changes = policy.inspect_changes(&workspace).await.unwrap();
+    let resulting_readme = std::fs::read(workspace.path().join("README.md")).unwrap();
+    verify_exact_fixture_changes(&changes, &resulting_readme)
+        .expect("trusted controller independently verifies the exact intended diff");
+    assert_eq!(
+        std::fs::read(&harness.source_repository.join("README.md")).unwrap(),
+        BASE_CONTENT,
+        "trusted source fixture remained unchanged"
+    );
+
+    let request = harness.message.decode_envelope().unwrap().request;
+    let validation_results =
+        run_approved_fixture_validations(request.validation_commands.as_deref(), &resulting_readme)
+            .expect("every approved fixture validation passed in trusted code");
+    assert_eq!(validation_results, ["fixture:readme-exact-v1:passed"]);
+
+    let artifact_id = uuid::Uuid::now_v7();
+    let validation_event_id = EventId::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
+    let allowed_paths = request
+        .changed_files_allowlist
+        .clone()
+        .expect("fixture run carries an explicit changed-file allowlist");
+    let built = fossil_publication::build_artifact(
+        &policy,
+        &workspace,
+        artifact_id,
+        uuid::Uuid::parse_str(&harness.run_id.to_string()).unwrap(),
+        Some(&allowed_paths),
+        request.max_diff_bytes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(built.artifact.base_ref, "main");
+    assert_eq!(built.artifact.base_sha, FIXTURE_COMMIT);
+    assert_eq!(built.artifact.file_count, 1);
+    assert_eq!(built.artifact.files[0].path, "README.md");
+    assert_eq!(built.artifact.files[0].operation, "modify");
+    let artifact_content = built.artifact.files[0].content.as_ref().unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&artifact_content.data)
+            .unwrap(),
+        resulting_readme,
+        "canonical v1 content is the exact content that trusted validation checked"
+    );
+    assert_eq!(
+        built.canonical_json,
+        fossil_publication::canonicalize(&serde_json::to_value(&built.artifact).unwrap()).unwrap()
+    );
+
+    let reserved = harness
+        .store
+        .reserve_publication_artifact(
+            harness.run_id,
+            harness.worker_id.clone(),
+            claim_callback_id,
+            artifact_id,
+            validation_event_id,
+            built.canonical_json.clone(),
+        )
+        .unwrap();
+    assert_eq!(reserved.artifact_digest, built.digest);
+    assert_eq!(reserved.worker_id, harness.worker_id);
+    assert_eq!(reserved.claim_callback_id, claim_callback_id);
+    let uploaded = harness
+        .soyuz_client
+        .upload_publication_manifest(
+            harness.run_id,
+            &harness.worker_id,
+            claim_callback_id,
+            artifact_id,
+            reserved.canonical_manifest.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded.artifact_digest, built.digest);
+    assert_eq!(uploaded.size, built.canonical_json.len());
+    harness
+        .store
+        .mark_publication_manifest_uploaded(harness.run_id, artifact_id, &built.digest)
+        .unwrap();
+
+    harness
+        .simulator
+        .fail_after_commit_once(harness.run_id, "events")
+        .await;
+    assert_eq!(
+        harness
+            .store
+            .enqueue_publication_validation_evidence(
+                harness.run_id,
+                harness.worker_id.clone(),
+                claim_callback_id,
+            )
+            .unwrap(),
+        fossil_storage::CallbackEnqueueResult::Enqueued
+    );
+    let first_evidence = harness.coordinator.replay_pending_callbacks(100).await;
+    assert_eq!(
+        first_evidence.retried, 1,
+        "validation evidence acknowledgement was lost"
+    );
+    let mut evidence_delivered = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if harness
+            .coordinator
+            .replay_pending_callbacks(100)
+            .await
+            .delivered
+            == 1
+        {
+            evidence_delivered = true;
+            break;
+        }
+    }
+    assert!(
+        evidence_delivered,
+        "the same evidence callback is safely replayed"
+    );
+    let evidenced = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(evidenced.publication_evidence_count, 1);
+    assert_eq!(evidenced.callback_count("events"), 1);
+    let evidence_payload = evidenced.event_payloads.last().unwrap();
+    assert_eq!(
+        evidence_payload["publicationEvidence"]["artifactDigest"],
+        built.digest
+    );
+    assert_eq!(
+        evidence_payload["publicationEvidence"]["baseSha"],
+        FIXTURE_COMMIT
+    );
+    assert_eq!(evidenced.status, SoyuzRunStatus::Running);
+    assert_eq!(
+        evidenced.claim_callback_id.as_deref(),
+        Some(claim_callback_id.to_string().as_str())
+    );
+
+    let intent = PublicationIntentRequest {
+        artifact_id,
+        artifact_digest: built.digest.clone(),
+        mode: PublicationMode::Pr,
+        title: Some("Verify the isolated Pi fixture manifest".to_owned()),
+        body: Some(
+            "The trusted host verified the exact README change and fixture validation.".to_owned(),
+        ),
+    };
+    harness
+        .simulator
+        .fail_after_commit_once(harness.run_id, "publication-intents")
+        .await;
+    assert!(
+        harness
+            .soyuz_client
+            .register_publication_intent(
+                harness.run_id,
+                &harness.worker_id,
+                claim_callback_id,
+                intent.clone(),
+            )
+            .await
+            .is_err()
+    );
+    let publication = harness
+        .soyuz_client
+        .register_publication_intent(
+            harness.run_id,
+            &harness.worker_id,
+            claim_callback_id,
+            intent.clone(),
+        )
+        .await
+        .unwrap();
+    let duplicate = harness
+        .soyuz_client
+        .register_publication_intent(
+            harness.run_id,
+            &harness.worker_id,
+            claim_callback_id,
+            intent,
+        )
+        .await
+        .unwrap();
+    assert_eq!(publication.publication_id, duplicate.publication_id);
+    let intent_snapshot = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(intent_snapshot.eligible_publication_intent_count(), 1);
+    assert_eq!(intent_snapshot.status, SoyuzRunStatus::Running);
+    assert_eq!(intent_snapshot.worker_id.as_deref(), Some(WORKER_ID));
+    assert_eq!(
+        intent_snapshot.claim_callback_id.as_deref(),
+        Some(claim_callback_id.to_string().as_str())
+    );
+    let intent_snapshot = intent_snapshot.publication_intent.unwrap();
+    assert_eq!(intent_snapshot.state, "authorized");
+    assert_eq!(intent_snapshot.artifact_digest, built.digest);
+    assert_eq!(intent_snapshot.base_sha, FIXTURE_COMMIT);
+    harness
+        .store
+        .mark_publication_intent_registered(harness.run_id, artifact_id, publication.publication_id)
+        .unwrap();
+    let stored = harness
+        .store
+        .publication_artifact(harness.run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.publication_id, Some(publication.publication_id));
+
+    harness.release_publication_barrier();
+
     let launch = harness
         .wait_for_state(ContainerLaunchState::CleanupCompleted)
         .await;
@@ -399,32 +1129,6 @@ async fn real_pi_run_is_authorised_diffed_and_replayed_once() {
         "worker must complete via the expected Pi tool call; launch={launch:?}"
     );
     assert_eq!(harness.store.execution_slot_owner().unwrap(), None);
-
-    let identity = WorkspaceIdentity::parse(launch.workspace_identity.as_deref().unwrap()).unwrap();
-    let policy =
-        RepositoryPolicy::new(&harness.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL]).unwrap();
-    let workspace = policy
-        .restore_prepared_workspace(
-            identity.clone(),
-            TEST_PI_FIXTURE_REPOSITORY_URL,
-            "main",
-            FIXTURE_COMMIT,
-        )
-        .await
-        .unwrap();
-    let changes = policy.inspect_changes(&workspace).await.unwrap();
-    assert_eq!(changes.len(), 1, "no extra files changed");
-    assert_eq!(changes[0].path, "README.md");
-    assert_eq!(changes[0].status, 'M');
-    assert_eq!(
-        std::fs::read(workspace.path().join("README.md")).unwrap(),
-        FIXTURE_CONTENT
-    );
-    assert_eq!(
-        std::fs::read(&harness.source_repository.join("README.md")).unwrap(),
-        BASE_CONTENT,
-        "trusted source fixture remained unchanged"
-    );
 
     let docker = docker(&harness.docker_socket).await;
     assert_container_absent(&docker, &launch.container_name).await;
@@ -459,6 +1163,7 @@ async fn real_pi_run_is_authorised_diffed_and_replayed_once() {
     assert_eq!(canonical.status, SoyuzRunStatus::Completed);
     assert_eq!(canonical.callback_count("completed"), 1);
     assert_eq!(canonical.request_count("completed"), 2);
+    assert_eq!(canonical.eligible_publication_intent_count(), 1);
     assert_eq!(harness.store.pending_callbacks().unwrap().len(), 0);
     let scoped_token_probe = run_node_probe(&token_path, TOKEN_SCOPE_PROBE_SCRIPT);
     assert_eq!(scoped_token_probe["alteredFence"], 401);
@@ -517,6 +1222,15 @@ async fn incomplete_pi_result_fails_closed_and_cleans_up() {
             .status,
         SoyuzRunStatus::Failed
     );
+    assert_eq!(
+        harness
+            .simulator
+            .snapshot(harness.run_id)
+            .await
+            .unwrap()
+            .eligible_publication_intent_count(),
+        0
+    );
     let docker = docker(&harness.docker_socket).await;
     assert_container_absent(&docker, &launch.container_name).await;
     harness.cleanup_workspace(&launch).await;
@@ -551,6 +1265,15 @@ async fn broker_outage_fails_closed_and_cleans_up() {
             .status,
         SoyuzRunStatus::Failed
     );
+    assert_eq!(
+        harness
+            .simulator
+            .snapshot(harness.run_id)
+            .await
+            .unwrap()
+            .eligible_publication_intent_count(),
+        0
+    );
     let docker = docker(&harness.docker_socket).await;
     assert_container_absent(&docker, &launch.container_name).await;
     harness.cleanup_workspace(&launch).await;
@@ -583,6 +1306,15 @@ async fn fixture_budget_exhaustion_fails_closed_and_cleans_up() {
             .unwrap()
             .status,
         SoyuzRunStatus::Failed
+    );
+    assert_eq!(
+        harness
+            .simulator
+            .snapshot(harness.run_id)
+            .await
+            .unwrap()
+            .eligible_publication_intent_count(),
+        0
     );
     let token_path = run_token_path(&harness, &launch);
     let budget_report = run_node_probe(&token_path, BUDGET_PROBE_SCRIPT);
@@ -643,10 +1375,238 @@ async fn cancellation_stops_the_real_pi_worker_and_cleans_up() {
             .status,
         SoyuzRunStatus::Cancelled
     );
+    assert_eq!(
+        harness
+            .simulator
+            .snapshot(harness.run_id)
+            .await
+            .unwrap()
+            .eligible_publication_intent_count(),
+        0
+    );
     let docker = docker(&harness.docker_socket).await;
     assert_container_absent(&docker, &launch.container_name).await;
     harness.cleanup_workspace(&launch).await;
     harness.stop_ipc().await;
+}
+
+struct PublicationApiFixture {
+    simulator: support::soyuz_simulator::SoyuzSimulator,
+    client: SoyuzClient,
+    run_id: RunId,
+    artifact_id: uuid::Uuid,
+    worker_id: WorkerId,
+    claim_id: ClaimCallbackId,
+    artifact_value: Value,
+    artifact_digest: String,
+    manifest: Vec<u8>,
+    title: String,
+    body: String,
+}
+
+impl PublicationApiFixture {
+    async fn new() -> Self {
+        const RUN: &str = "019a6000-0000-7000-8000-000000000002";
+        const ARTIFACT: &str = "019a6000-0000-7000-8000-000000000003";
+        let run_id = RunId::parse(RUN).unwrap();
+        let artifact_id = uuid::Uuid::parse_str(ARTIFACT).unwrap();
+        let worker_id = WorkerId::parse("fixture-publication-worker").unwrap();
+        let claim_id = ClaimCallbackId::parse("d744c5a2-1d8f-4a2e-bc4d-6813d6fc0133").unwrap();
+        let publication_request: Value = serde_json::from_slice(include_bytes!(
+            "../../fossil-publication/tests/fixtures/kirisame-pr-publication-request.json"
+        ))
+        .unwrap();
+        let artifact_value = publication_request["value"]["artifact"].clone();
+        let artifact_digest = publication_request["value"]["artifactDigest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let manifest = fossil_publication::canonicalize(&artifact_value).unwrap();
+        let repository_url = format!(
+            "https://github.com/{}/{}",
+            artifact_value["repository"]["owner"].as_str().unwrap(),
+            artifact_value["repository"]["name"].as_str().unwrap()
+        );
+        let request: SoyuzRunRequest = serde_json::from_value(serde_json::json!({
+            "repoUrl": repository_url,
+            "ref": artifact_value["baseRef"],
+            "taskPrompt": "Use the checked in Kirisame contract fixture.",
+            "taskMode": "patch",
+            "publishMode": "pr",
+            "changedFilesAllowlist": ["README.md", "docs/guide.md", "obsolete.txt"]
+        }))
+        .unwrap();
+        let simulator = support::soyuz_simulator::SoyuzSimulator::start(SOYUZ_TOKEN)
+            .await
+            .unwrap();
+        simulator
+            .seed_queued_run_with_request(run_id, "publication-v1-fixture", request)
+            .await;
+        simulator
+            .configure_publication_policy_for_test(
+                run_id,
+                repository_url,
+                artifact_value["baseRef"].as_str().unwrap(),
+                artifact_value["baseSha"].as_str().unwrap(),
+                &["pr"],
+            )
+            .await;
+        let client = SoyuzClient::new(
+            SoyuzClientConfig::new(
+                Url::parse(&simulator.uri()).unwrap(),
+                SecretString::from(simulator.token().to_owned()),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        client
+            .claim(WorkerClaimRequest {
+                run_id,
+                callback_id: claim_id,
+                worker_id: worker_id.clone(),
+                lease_seconds: Some(120),
+            })
+            .await
+            .unwrap();
+        client
+            .started(StartedRequest {
+                run_id,
+                callback_id: EventId::parse("15870068-6723-4b70-9e9f-53b8271e032d").unwrap(),
+                worker_id: worker_id.clone(),
+                claim_callback_id: Some(claim_id),
+                started_at: None,
+                stage: Some("execute".to_owned()),
+            })
+            .await
+            .unwrap();
+        Self {
+            simulator,
+            client,
+            run_id,
+            artifact_id,
+            worker_id,
+            claim_id,
+            artifact_value,
+            artifact_digest,
+            manifest,
+            title: publication_request["value"]["title"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            body: publication_request["value"]["body"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        }
+    }
+
+    async fn upload_manifest(
+        &self,
+    ) -> Result<fossil_soyuz::PublicationManifestReceipt, fossil_soyuz::SoyuzClientError> {
+        self.client
+            .upload_publication_manifest(
+                self.run_id,
+                &self.worker_id,
+                self.claim_id,
+                self.artifact_id,
+                self.manifest.clone(),
+            )
+            .await
+    }
+
+    fn valid_evidence(&self) -> Value {
+        serde_json::json!({
+            "publicationEvidence": {
+                "evidenceVersion": "1",
+                "outcome": "passed",
+                "artifactId": self.artifact_id,
+                "artifactDigest": self.artifact_digest,
+                "runId": self.run_id,
+                "repository": self.artifact_value["repository"],
+                "baseRef": self.artifact_value["baseRef"],
+                "baseSha": self.artifact_value["baseSha"]
+            }
+        })
+    }
+
+    async fn send_evidence(&self, payload: Value) -> Result<(), fossil_soyuz::SoyuzClientError> {
+        self.client
+            .event(OperationalEvent {
+                run_id: self.run_id,
+                event_id: EventId::parse("a3be4bf3-d14a-4e51-8cb5-c0b33d7e2afd").unwrap(),
+                worker_id: self.worker_id.clone(),
+                claim_callback_id: Some(self.claim_id),
+                event_type: OperationalEventType::ValidationCompleted,
+                stage: Some("validation".to_owned()),
+                step: Some("publication_manifest".to_owned()),
+                timestamp: None,
+                payload: Some(payload),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    fn intent(&self) -> PublicationIntentRequest {
+        PublicationIntentRequest {
+            artifact_id: self.artifact_id,
+            artifact_digest: self.artifact_digest.clone(),
+            mode: PublicationMode::Pr,
+            title: Some(self.title.clone()),
+            body: Some(self.body.clone()),
+        }
+    }
+}
+
+fn fixture_workspace_change(
+    path: &str,
+    status: char,
+    old_mode: &str,
+    new_mode: &str,
+) -> WorkspaceChange {
+    WorkspaceChange {
+        path: path.to_owned(),
+        status,
+        old_mode: old_mode.to_owned(),
+        new_mode: new_mode.to_owned(),
+        old_blob_sha: "1".repeat(40),
+        new_blob_sha: "2".repeat(40),
+        old_size: BASE_CONTENT.len() as u64,
+        new_size: FIXTURE_CONTENT.len() as u64,
+    }
+}
+
+fn verify_exact_fixture_changes(
+    changes: &[WorkspaceChange],
+    resulting_readme: &[u8],
+) -> Result<(), &'static str> {
+    if changes.len() != 1
+        || changes[0].path != "README.md"
+        || changes[0].status != 'M'
+        || changes[0].old_mode != "100644"
+        || changes[0].new_mode != "100644"
+        || resulting_readme != FIXTURE_CONTENT
+    {
+        return Err("trusted fixture diff did not match the approved exact change");
+    }
+    Ok(())
+}
+
+fn run_approved_fixture_validations(
+    commands: Option<&[String]>,
+    resulting_readme: &[u8],
+) -> Result<Vec<String>, &'static str> {
+    let commands = commands
+        .filter(|commands| !commands.is_empty())
+        .ok_or("no approved fixture validations were supplied")?;
+    let mut results = Vec::with_capacity(commands.len());
+    for command in commands {
+        if command != "fixture:readme-exact-v1" || resulting_readme != FIXTURE_CONTENT {
+            return Err("an approved fixture validation failed");
+        }
+        results.push(format!("{command}:passed"));
+    }
+    Ok(results)
 }
 
 fn queue_message(run_id: RunId) -> CloudflareQueueMessage {
@@ -669,8 +1629,11 @@ fn queue_message_with_repository(run_id: RunId, repository: &str) -> CloudflareQ
     envelope.request.repo_url = Url::parse(repository).unwrap();
     envelope.request.git_ref = "main".to_owned();
     envelope.request.task_mode = fossil_core::queue::TaskMode::Patch;
-    envelope.request.publish_mode = fossil_core::queue::PublishMode::None;
+    envelope.request.publish_mode = PublishMode::Pr;
     envelope.request.task_prompt = Some(TASK_PROMPT.to_owned());
+    envelope.request.changed_files_allowlist = Some(vec!["README.md".to_owned()]);
+    envelope.request.max_diff_bytes = Some(4_096);
+    envelope.request.validation_commands = Some(vec!["fixture:readme-exact-v1".to_owned()]);
     message.body =
         base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&envelope).unwrap());
     message

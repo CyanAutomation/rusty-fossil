@@ -10,6 +10,7 @@ test-support = [
     "fossil-supervisor/test-support",
     "fossil-workspace/test-support",
     "fossil-gateway/test-support",
+    "fossil-storage/test-support",
 ]
 
 [dependencies]
@@ -37,6 +38,8 @@ uuid.workspace = true
 [dev-dependencies]
 base64.workspace = true
 bollard.workspace = true
+fossil-publication = { path = "../fossil-publication" }
+ring.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"

@@ -40,7 +40,7 @@ safe_image_id() {
 write_ci_summary() {
   [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 0
   {
-    printf '# Phase 2C.2b isolated Pi fixture\n\n'
+    printf '# Phase 2C.2c isolated Pi fixture\n\n'
     printf '## Local image IDs\n\n'
     printf -- '- Pi worker: `%s`\n' "$(safe_image_id "$worker_image_id")"
     printf -- '- Test broker: `%s`\n' "$(safe_image_id "$gateway_image_id")"
@@ -60,7 +60,7 @@ write_ci_summary() {
   if grep -Eq 'Read README\.md|Changed by the real Pi tool call|Original text\.' "$summary_file"; then
     cleanup_status=1
     cleanup_result=FAIL
-    printf '# Phase 2C.2b isolated Pi fixture\n\n- Redacted summary withheld because a prompt or fixture-content guard matched.\n' > "$summary_file"
+    printf '# Phase 2C.2c isolated Pi fixture\n\n- Redacted summary withheld because a prompt or fixture-content guard matched.\n' > "$summary_file"
   fi
   for secret_file in "$secret_dir"/*; do
     [[ -f "$secret_file" && "$secret_file" != "$summary_file" ]] || continue
@@ -68,7 +68,7 @@ write_ci_summary() {
       if [[ -n "$secret_line" ]] && grep -Fq -- "$secret_line" "$summary_file"; then
         cleanup_status=1
         cleanup_result=FAIL
-        printf '# Phase 2C.2b isolated Pi fixture\n\n- Redacted summary withheld because a credential guard matched.\n' > "$summary_file"
+        printf '# Phase 2C.2c isolated Pi fixture\n\n- Redacted summary withheld because a credential guard matched.\n' > "$summary_file"
         break 2
       fi
     done < "$secret_file"
@@ -152,6 +152,14 @@ export FOSSIL_PI_PILOT_WORKER_IMAGE_ID="$worker_image_id"
 printf 'Pi worker image ID: %s\n' "$worker_image_id"
 printf 'Gateway image ID: %s\n' "$gateway_image_id"
 printf 'Mock provider image ID: %s\n' "$mock_image_id"
+
+if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker --locked -- --nocapture; then
+  outcomes+=("Trusted manifest, validation, claim-fence, failure-gate and intent replay acceptance tests: PASS")
+else
+  code=$?
+  outcomes+=("Trusted manifest, validation, claim-fence, failure-gate and intent replay acceptance tests: FAIL")
+  exit "$code"
+fi
 
 "${compose[@]}" up --detach --wait
 

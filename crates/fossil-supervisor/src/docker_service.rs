@@ -373,7 +373,7 @@ impl DockerSupervisor {
         if request.repo_url.as_str() != TEST_PI_FIXTURE_REPOSITORY_URL
             || request.git_ref != "main"
             || request.task_mode != TaskMode::Patch
-            || request.publish_mode != PublishMode::None
+            || request.publish_mode != PublishMode::Pr
             || request.task_prompt.as_deref() != Some(fixture.task_prompt.as_str())
         {
             return Err(SupervisorError::AuthorizationRejected);
@@ -382,9 +382,14 @@ impl DockerSupervisor {
             RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
                 .map_err(|_| SupervisorError::StateUnavailable)?;
         let identity = WorkspaceIdentity::new();
+        // Repository preparation itself does not publish. Keep its existing
+        // publishMode=none contract while the simulator run retains the PR
+        // mode that the trusted manifest handoff is testing.
+        let mut preparation_request = request.clone();
+        preparation_request.publish_mode = PublishMode::None;
         let workspace = policy
             .prepare_local_fixture_for_test(
-                request,
+                &preparation_request,
                 &fixture.fixture_repository,
                 &fixture.fixture_commit,
                 identity.clone(),
@@ -2155,8 +2160,11 @@ async fn process_test_barrier(checkpoint: &str) {
     let Some(marker) = std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER") else {
         return;
     };
-    if std::fs::write(marker, checkpoint).is_ok() {
-        std::future::pending::<()>().await;
+    let marker = std::path::PathBuf::from(marker);
+    if std::fs::write(&marker, checkpoint).is_ok() {
+        while marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
