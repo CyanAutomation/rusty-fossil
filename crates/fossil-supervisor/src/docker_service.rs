@@ -373,7 +373,7 @@ impl DockerSupervisor {
         if request.repo_url.as_str() != TEST_PI_FIXTURE_REPOSITORY_URL
             || request.git_ref != "main"
             || request.task_mode != TaskMode::Patch
-            || request.publish_mode != PublishMode::None
+            || request.publish_mode != PublishMode::Pr
             || request.task_prompt.as_deref() != Some(fixture.task_prompt.as_str())
         {
             return Err(SupervisorError::AuthorizationRejected);
@@ -382,9 +382,14 @@ impl DockerSupervisor {
             RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
                 .map_err(|_| SupervisorError::StateUnavailable)?;
         let identity = WorkspaceIdentity::new();
+        // Repository preparation itself does not publish. Keep its existing
+        // publishMode=none contract while the simulator run retains the PR
+        // mode that the trusted manifest handoff is testing.
+        let mut preparation_request = request.clone();
+        preparation_request.publish_mode = PublishMode::None;
         let workspace = policy
             .prepare_local_fixture_for_test(
-                request,
+                &preparation_request,
                 &fixture.fixture_repository,
                 &fixture.fixture_commit,
                 identity.clone(),
@@ -645,7 +650,7 @@ impl DockerSupervisor {
                 .ok_or(SupervisorError::StateUnavailable)?;
             if owns_create {
                 #[cfg(feature = "test-support")]
-                process_test_barrier("after_create_requested_commit").await;
+                process_test_barrier(&self.config, "after_create_requested_commit").await;
                 let options = CreateContainerOptionsBuilder::default()
                     .name(&launch.container_name)
                     .build();
@@ -661,13 +666,17 @@ impl DockerSupervisor {
                 {
                     Ok(response) => {
                         #[cfg(feature = "test-support")]
-                        process_test_barrier("after_docker_create_before_identity_commit").await;
+                        process_test_barrier(
+                            &self.config,
+                            "after_docker_create_before_identity_commit",
+                        )
+                        .await;
                         launch = self
                             .store
                             .record_container_created(launch.run_id, &response.id)
                             .map_err(|_| SupervisorError::StateUnavailable)?;
                         #[cfg(feature = "test-support")]
-                        process_test_barrier("after_container_identity_commit").await;
+                        process_test_barrier(&self.config, "after_container_identity_commit").await;
                     }
                     Err(_) => {
                         // An errored response can mean Docker created the
@@ -724,7 +733,7 @@ impl DockerSupervisor {
     ) -> Result<ContainerLaunchRecord, SupervisorError> {
         let Some(inspect) = self.inspect_named(&launch).await? else {
             #[cfg(feature = "test-support")]
-            process_test_barrier("after_create_requested_missing_container").await;
+            process_test_barrier(&self.config, "after_create_requested_missing_container").await;
             if launch.updated_at_ms
                 <= now_ms().saturating_sub(CREATE_RESPONSE_GRACE.as_millis() as i64)
             {
@@ -769,7 +778,7 @@ impl DockerSupervisor {
                 .mark_container_start_requested(launch.run_id)
                 .map_err(|_| SupervisorError::StateUnavailable)?;
             #[cfg(feature = "test-support")]
-            process_test_barrier("after_start_requested_commit").await;
+            process_test_barrier(&self.config, "after_start_requested_commit").await;
         }
         if !matches!(
             launch.state,
@@ -819,7 +828,8 @@ impl DockerSupervisor {
                     .await;
                 #[cfg(feature = "test-support")]
                 if start_result.is_ok() {
-                    process_test_barrier("after_docker_start_before_running_commit").await;
+                    process_test_barrier(&self.config, "after_docker_start_before_running_commit")
+                        .await;
                 }
                 if start_result.is_err() {
                     if let Err(error) = &start_result {
@@ -912,7 +922,7 @@ impl DockerSupervisor {
                 return Err(SupervisorError::AmbiguousContainerState);
             }
             #[cfg(feature = "test-support")]
-            process_test_barrier("while_container_running").await;
+            process_test_barrier(&self.config, "while_container_running").await;
             let started_at_ms = launch
                 .started_at_ms
                 .or_else(|| {
@@ -1205,7 +1215,7 @@ impl DockerSupervisor {
         };
         if launch.state != ContainerLaunchState::ContainerExited {
             #[cfg(feature = "test-support")]
-            process_test_barrier("after_docker_exit_before_terminal_persist").await;
+            process_test_barrier(&self.config, "after_docker_exit_before_terminal_persist").await;
             launch = self
                 .store
                 .record_container_exit_with_times(
@@ -1281,7 +1291,7 @@ impl DockerSupervisor {
                 .map_err(|_| SupervisorError::StateUnavailable)?
                 .ok_or(SupervisorError::StateUnavailable)?;
             #[cfg(feature = "test-support")]
-            process_test_barrier("after_terminal_persist_before_cleanup").await;
+            process_test_barrier(&self.config, "after_terminal_persist_before_cleanup").await;
         }
         let outcome = outcome_from_launch(&persisted)?;
         self.cleanup(&persisted).await?;
@@ -1332,7 +1342,7 @@ impl DockerSupervisor {
                 Err(_) => return Err(SupervisorError::CleanupPending),
             }
             #[cfg(feature = "test-support")]
-            process_test_barrier("after_docker_remove_before_cleanup_commit").await;
+            process_test_barrier(&self.config, "after_docker_remove_before_cleanup_commit").await;
         }
         #[cfg(feature = "test-support")]
         if launch.workload_kind == WorkloadKind::PiCodingV1
@@ -1695,13 +1705,13 @@ impl ExecutionSupervisor for DockerSupervisor {
             }
         };
         #[cfg(feature = "test-support")]
-        process_test_barrier("before_launch_intent_commit").await;
+        process_test_barrier(&self.config, "before_launch_intent_commit").await;
         let launch = self
             .store
             .begin_container_launch(authorization.run_id(), scenario, profile, fresh)
             .map_err(|_| SupervisorError::AuthorizationRejected)?;
         #[cfg(feature = "test-support")]
-        process_test_barrier("after_launch_intent_commit").await;
+        process_test_barrier(&self.config, "after_launch_intent_commit").await;
         Ok(prepared_from_launch(&launch))
     }
 
@@ -2148,15 +2158,25 @@ fn stage_run_token(
 /// Test-only deterministic process barrier for crash-boundary integration
 /// tests. Production builds contain no environment-controlled pause points.
 #[cfg(feature = "test-support")]
-async fn process_test_barrier(checkpoint: &str) {
-    if std::env::var("FOSSIL_SUPERVISOR_TEST_BARRIER").as_deref() != Ok(checkpoint) {
-        return;
-    }
-    let Some(marker) = std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER") else {
-        return;
+async fn process_test_barrier(config: &DockerRuntimeConfig, checkpoint: &str) {
+    let marker = if let Some((configured_checkpoint, marker)) = config.test_barrier() {
+        if configured_checkpoint != checkpoint {
+            return;
+        }
+        marker.to_path_buf()
+    } else {
+        if std::env::var("FOSSIL_SUPERVISOR_TEST_BARRIER").as_deref() != Ok(checkpoint) {
+            return;
+        }
+        let Some(marker) = std::env::var_os("FOSSIL_SUPERVISOR_TEST_BARRIER_MARKER") else {
+            return;
+        };
+        std::path::PathBuf::from(marker)
     };
-    if std::fs::write(marker, checkpoint).is_ok() {
-        std::future::pending::<()>().await;
+    if std::fs::write(&marker, checkpoint).is_ok() {
+        while marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 

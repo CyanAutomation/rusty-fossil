@@ -1760,8 +1760,14 @@ impl SqliteStore {
         if profile.workload_kind == WorkloadKind::PiCodingV1 {
             let request = &descriptor.request;
             let canonical_timeout_ms = i64::from(request.timeout_seconds.unwrap_or(7_200)) * 1_000;
+            let publication_mode_allowed = match request.publish_mode {
+                PublishMode::None => true,
+                #[cfg(feature = "test-support")]
+                PublishMode::Pr => true,
+                _ => false,
+            };
             if request.task_mode != TaskMode::Patch
-                || request.publish_mode != PublishMode::None
+                || !publication_mode_allowed
                 || profile.repository_url.as_deref() != Some(request.repo_url.as_str())
                 || profile.authorized_git_ref.as_deref() != Some(request.git_ref.as_str())
                 || profile.runtime_limit_ms > canonical_timeout_ms

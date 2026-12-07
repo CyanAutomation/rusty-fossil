@@ -161,6 +161,7 @@ Default tests use local HTTP mocks and a stateful Soyuz worker API simulator; th
 - [Agentlab validation record](docs/AGENTLAB-VALIDATION.md)
 - [ARM64 host compatibility](docs/ARM64-HOST-COMPATIBILITY.md)
 - [ARM64 host validation record](docs/ARM64-HOST-VALIDATION.md)
+- [Phase 2C.2c native ARM64 fixture checklist](docs/PHASE-2C.2C-NATIVE-ARM64-CHECKLIST.md)
 - [Architecture decisions](docs/DECISIONS/)
 - [Implementation plan and Phase 2B status](docs/IMPLEMENTATION-PLAN.md)
 - [Phase 2C-A long-running execution policy proposal](docs/DECISIONS/0012-phase-2c-long-running-execution-policy.md)

@@ -5,12 +5,17 @@
 //! `src/db/runs.ts`, and `tests/api/worker-api.test.ts`; it is not a copy of
 //! Soyuz's D1/Queue service and does not claim to replace tests against Soyuz.
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use base64::Engine as _;
 use fossil_core::contract::SoyuzRunStatus;
 use fossil_core::ids::RunId;
+use fossil_core::queue::{PublishMode, SoyuzRunRequest, TaskMode};
+use fossil_publication::{PublicationArtifact, canonicalize};
+use ring::digest::{SHA256, digest};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -53,6 +58,12 @@ pub struct SoyuzSimulatorSnapshot {
     callbacks: Vec<String>,
     requests: HashMap<String, usize>,
     pub event_payloads: Vec<Value>,
+    // The Pi publication fixture reads these fields from a different
+    // integration-test binary; each binary compiles its own copy of support.
+    #[allow(dead_code)]
+    pub publication_intent: Option<PublicationIntentSnapshot>,
+    #[allow(dead_code)]
+    pub publication_evidence_count: usize,
 }
 
 impl SoyuzSimulatorSnapshot {
@@ -66,6 +77,19 @@ impl SoyuzSimulatorSnapshot {
     pub fn request_count(&self, operation: &str) -> usize {
         self.requests.get(operation).copied().unwrap_or_default()
     }
+
+    #[allow(dead_code)] // Used by the Pi publication fixture integration test.
+    pub fn eligible_publication_intent_count(&self) -> usize {
+        usize::from(self.publication_intent.is_some())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationIntentSnapshot {
+    pub publication_id: String,
+    pub state: String,
+    pub artifact_digest: String,
+    pub base_sha: String,
 }
 
 impl SoyuzSimulator {
@@ -95,12 +119,58 @@ impl SoyuzSimulator {
     }
 
     pub async fn seed_queued_run(&self, run_id: RunId, display_id: impl Into<String>) {
+        self.seed_queued_run_inner(run_id, display_id.into(), None)
+            .await;
+    }
+
+    #[allow(dead_code)] // Used by the Pi publication fixture integration test.
+    pub async fn seed_queued_run_with_request(
+        &self,
+        run_id: RunId,
+        display_id: impl Into<String>,
+        request: SoyuzRunRequest,
+    ) {
+        self.seed_queued_run_inner(run_id, display_id.into(), Some(request))
+            .await;
+    }
+
+    async fn seed_queued_run_inner(
+        &self,
+        run_id: RunId,
+        display_id: String,
+        request: Option<SoyuzRunRequest>,
+    ) {
         let mut state = self.inner.lock().await;
         let now = state.now_ms;
         state.runs.insert(
             run_id.to_string(),
-            SimRun::queued(run_id.to_string(), display_id.into(), now),
+            SimRun::queued(run_id.to_string(), display_id, request, now),
         );
+    }
+
+    /// Installs the same repository/ref/mode/base fence the live Soyuz
+    /// publication allowlist would supply. This is simulator configuration,
+    /// not a new worker contract field.
+    #[allow(dead_code)] // Used by the Pi publication fixture integration test.
+    pub async fn configure_publication_policy_for_test(
+        &self,
+        run_id: RunId,
+        repository_url: impl Into<String>,
+        base_ref: impl Into<String>,
+        base_sha: impl Into<String>,
+        allowed_modes: &[&str],
+    ) {
+        if let Some(run) = self.inner.lock().await.runs.get_mut(&run_id.to_string()) {
+            run.publication_policy = Some(SimPublicationPolicy {
+                repository_url: repository_url.into(),
+                base_ref: base_ref.into(),
+                base_sha: base_sha.into(),
+                allowed_modes: allowed_modes
+                    .iter()
+                    .map(|mode| (*mode).to_owned())
+                    .collect(),
+            });
+        }
     }
 
     /// Simulates Soyuz's queued/claimed cancellation and running cancellation
@@ -204,6 +274,15 @@ impl SoyuzSimulator {
                 .filter(|event| event.operation == "events")
                 .map(|event| event.payload.clone())
                 .collect(),
+            publication_intent: run.publication_intent.as_ref().map(|intent| {
+                PublicationIntentSnapshot {
+                    publication_id: intent.publication_id.to_string(),
+                    state: intent.state.to_owned(),
+                    artifact_digest: intent.artifact_digest.clone(),
+                    base_sha: intent.base_sha.clone(),
+                }
+            }),
+            publication_evidence_count: run.validation_evidence.len(),
         })
     }
 }
@@ -247,10 +326,20 @@ struct SimRun {
     operational_health: String,
     callbacks: HashMap<String, RecordedCallback>,
     request_counts: HashMap<String, usize>,
+    request: Option<SoyuzRunRequest>,
+    publication_policy: Option<SimPublicationPolicy>,
+    publication_manifests: HashMap<String, SimPublicationManifest>,
+    validation_evidence: HashMap<String, SimPublicationEvidence>,
+    publication_intent: Option<SimPublicationIntent>,
 }
 
 impl SimRun {
-    fn queued(run_id: String, display_id: String, now_ms: i64) -> Self {
+    fn queued(
+        run_id: String,
+        display_id: String,
+        request: Option<SoyuzRunRequest>,
+        now_ms: i64,
+    ) -> Self {
         Self {
             run_id,
             display_id,
@@ -265,6 +354,11 @@ impl SimRun {
             operational_health: "unknown".to_owned(),
             callbacks: HashMap::new(),
             request_counts: HashMap::new(),
+            request,
+            publication_policy: None,
+            publication_manifests: HashMap::new(),
+            validation_evidence: HashMap::new(),
+            publication_intent: None,
         }
     }
 
@@ -286,6 +380,41 @@ impl SimRun {
             "retryOf": null,
         })
     }
+}
+
+#[derive(Clone)]
+struct SimPublicationPolicy {
+    repository_url: String,
+    base_ref: String,
+    base_sha: String,
+    allowed_modes: HashSet<String>,
+}
+
+#[derive(Clone)]
+struct SimPublicationManifest {
+    artifact: PublicationArtifact,
+    canonical_bytes: Vec<u8>,
+    digest: String,
+}
+
+#[derive(Clone)]
+struct SimPublicationEvidence {
+    event_id: String,
+    worker_id: String,
+    claim_callback_id: String,
+    artifact_id: String,
+    artifact_digest: String,
+    base_ref: String,
+    base_sha: String,
+}
+
+#[derive(Clone)]
+struct SimPublicationIntent {
+    publication_id: Uuid,
+    state: &'static str,
+    request: Value,
+    artifact_digest: String,
+    base_sha: String,
 }
 
 #[derive(Clone)]
@@ -312,10 +441,18 @@ fn router(inner: Arc<Mutex<SimulatorState>>, token: Arc<str>) -> Router {
         .route("/v1/worker/runs/{run_id}/claim", post(claim))
         .route("/v1/worker/runs/{run_id}/started", post(started))
         .route("/v1/worker/runs/{run_id}/events", post(event))
+        .route(
+            "/v1/worker/runs/{run_id}/publication-manifests/{artifact_id}",
+            put(upload_publication_manifest),
+        )
+        .route(
+            "/v1/worker/runs/{run_id}/publication-intents",
+            post(register_publication_intent),
+        )
         .route("/v1/worker/runs/{run_id}/completed", post(completed))
         .route("/v1/worker/runs/{run_id}/failed", post(failed))
         .route("/v1/worker/runs/{run_id}/cancelled", post(cancelled))
-        .layer(DefaultBodyLimit::max(96 * 1024))
+        .layer(DefaultBodyLimit::max(9 * 1024 * 1024))
         .with_state((inner, token))
 }
 
@@ -394,6 +531,540 @@ async fn cancelled(
     Json(body): Json<Value>,
 ) -> SimResponse {
     post_operation(state, token, run_id, "cancelled", headers, body).await
+}
+
+async fn upload_publication_manifest(
+    State((shared, token)): State<ServerState>,
+    Path((run_id, artifact_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> SimResponse {
+    if !authorized(&headers, &token) {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Worker token rejected",
+        );
+    }
+    let mut state = shared.lock().await;
+    let now_ms = state.now_ms;
+    let result = {
+        let Some(run) = state.runs.get_mut(&run_id) else {
+            return error(StatusCode::NOT_FOUND, "RUN_NOT_FOUND", "Run was not found");
+        };
+        *run.request_counts
+            .entry("publication-manifests".to_owned())
+            .or_default() += 1;
+        accept_publication_manifest(run, &artifact_id, &headers, &body, now_ms)
+    };
+    let data = match result {
+        Ok(data) => data,
+        Err(failure) => return failure.response(),
+    };
+    if state
+        .fail_after_commit
+        .remove(&(run_id, "publication-manifests".to_owned()))
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PUBLICATION_MANIFEST_UNAVAILABLE",
+            "Soyuz committed the manifest but its response was lost.",
+        );
+    }
+    success_with_status(StatusCode::CREATED, data)
+}
+
+async fn register_publication_intent(
+    State((shared, token)): State<ServerState>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> SimResponse {
+    if !authorized(&headers, &token) {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Worker token rejected",
+        );
+    }
+    let mut state = shared.lock().await;
+    let now_ms = state.now_ms;
+    let result = {
+        let Some(run) = state.runs.get_mut(&run_id) else {
+            return error(StatusCode::NOT_FOUND, "RUN_NOT_FOUND", "Run was not found");
+        };
+        *run.request_counts
+            .entry("publication-intents".to_owned())
+            .or_default() += 1;
+        accept_publication_intent(run, &headers, &body, now_ms)
+    };
+    let data = match result {
+        Ok(data) => data,
+        Err(failure) => return failure.response(),
+    };
+    if state
+        .fail_after_commit
+        .remove(&(run_id, "publication-intents".to_owned()))
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PUBLICATION_INTENT_UNAVAILABLE",
+            "Soyuz committed the publication intent but its response was lost.",
+        );
+    }
+    success_with_status(StatusCode::CREATED, data)
+}
+
+fn accept_publication_manifest(
+    run: &mut SimRun,
+    path_artifact_id: &str,
+    headers: &HeaderMap,
+    bytes: &[u8],
+    now_ms: i64,
+) -> Result<Value, ApiFailure> {
+    ensure_active_publication_claim(run, headers, now_ms)?;
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return Err(invalid_publication(
+            "Publication manifest exceeds the v1 size limit",
+        ));
+    }
+    let path_id = Uuid::parse_str(path_artifact_id)
+        .map_err(|_| invalid_publication("Artifact ID must be a UUIDv7"))?;
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| invalid_publication("Publication manifest must be JSON"))?;
+    let artifact: PublicationArtifact = serde_json::from_value(value.clone())
+        .map_err(|_| invalid_publication("Publication manifest does not match Kirisame v1"))?;
+    let canonical = canonicalize(&value)
+        .map_err(|_| invalid_publication("Publication manifest is not canonicalizable"))?;
+    if canonical != bytes {
+        return Err(invalid_publication(
+            "Publication manifest must use canonical JSON bytes",
+        ));
+    }
+    validate_publication_artifact(run, &artifact)?;
+    let artifact_id = artifact.artifact_id.to_string();
+    if path_id != artifact.artifact_id {
+        return Err(invalid_publication(
+            "Manifest artifact ID does not match its route",
+        ));
+    }
+    let digest = format!("sha256:{}", digest_hex(digest(&SHA256, bytes).as_ref()));
+    if let Some(existing) = run.publication_manifests.get(&artifact_id) {
+        if existing.digest != digest || existing.canonical_bytes != bytes {
+            return Err(publication_conflict(
+                "Artifact ID was already used for different bytes",
+            ));
+        }
+    } else {
+        run.publication_manifests.insert(
+            artifact_id.clone(),
+            SimPublicationManifest {
+                artifact,
+                canonical_bytes: bytes.to_vec(),
+                digest: digest.clone(),
+            },
+        );
+    }
+    let run_id = RunId::parse(&run.run_id).map_err(|_| invalid_publication("Run ID is invalid"))?;
+    Ok(json!({
+        "artifactId": artifact_id,
+        "runId": run_id,
+        "artifactDigest": digest,
+        "size": bytes.len(),
+        "expiresAt": null
+    }))
+}
+
+fn validate_publication_artifact(
+    run: &SimRun,
+    artifact: &PublicationArtifact,
+) -> Result<(), ApiFailure> {
+    let policy = run
+        .publication_policy
+        .as_ref()
+        .ok_or_else(|| publication_conflict("Repository is not approved for publication"))?;
+    let request = run
+        .request
+        .as_ref()
+        .ok_or_else(|| publication_conflict("Canonical run request is unavailable"))?;
+    if artifact.contract_version != "1"
+        || artifact.artifact_id.get_version_num() != 7
+        || artifact.run_id.to_string() != run.run_id
+        || request.task_mode != TaskMode::Patch
+        || request.repo_url.as_str() != policy.repository_url
+        || request.git_ref != policy.base_ref
+        || artifact.base_ref != policy.base_ref
+        || artifact.base_sha != policy.base_sha
+        || !repository_matches_url(&artifact.repository, &policy.repository_url)
+        || !request_publish_mode(request).is_some_and(|mode| policy.allowed_modes.contains(mode))
+        || artifact.files.is_empty()
+        || artifact.files.len() > 100
+        || artifact.file_count != artifact.files.len()
+    {
+        return Err(publication_conflict(
+            "Manifest does not match the canonical run and publication policy",
+        ));
+    }
+    let mut total_bytes = 0_usize;
+    let mut seen_paths = HashSet::new();
+    for file in &artifact.files {
+        if file.path.is_empty() || !seen_paths.insert(file.path.to_lowercase()) {
+            return Err(invalid_publication(
+                "Manifest contains an invalid or duplicate path",
+            ));
+        }
+        if request
+            .changed_files_allowlist
+            .as_deref()
+            .is_some_and(|patterns| {
+                !patterns
+                    .iter()
+                    .any(|pattern| glob_matches(pattern, &file.path))
+            })
+        {
+            return Err(publication_conflict(
+                "Manifest contains a path outside the canonical run allowlist",
+            ));
+        }
+        let file_shape_valid = match file.operation.as_str() {
+            "add" => file.base_blob_sha.is_none() && file.content.is_some(),
+            "modify" => file.base_blob_sha.is_some() && file.content.is_some(),
+            "delete" => file.base_blob_sha.is_some() && file.content.is_none(),
+            _ => false,
+        };
+        if !file_shape_valid
+            || file
+                .base_blob_sha
+                .as_ref()
+                .is_some_and(|sha| !valid_git_sha(sha))
+        {
+            return Err(invalid_publication(
+                "Manifest file change is not a Kirisame v1 operation",
+            ));
+        }
+        if let Some(content) = &file.content {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&content.data)
+                .map_err(|_| invalid_publication("Manifest content is not valid base64"))?;
+            if content.media_type != "text/plain; charset=utf-8"
+                || content.encoding != "base64"
+                || decoded.len() != content.byte_length
+                || content.byte_length > 1_048_576
+                || digest_hex(digest(&SHA256, &decoded).as_ref()) != content.sha256
+            {
+                return Err(invalid_publication(
+                    "Manifest content metadata is inconsistent",
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(content.byte_length);
+        }
+    }
+    if total_bytes != artifact.total_bytes || total_bytes > 5 * 1_048_576 {
+        return Err(invalid_publication(
+            "Manifest total byte count is inconsistent",
+        ));
+    }
+    Ok(())
+}
+
+fn accept_publication_intent(
+    run: &mut SimRun,
+    headers: &HeaderMap,
+    body: &Value,
+    now_ms: i64,
+) -> Result<Value, ApiFailure> {
+    strict_body(
+        body,
+        &[
+            "contractVersion",
+            "artifactId",
+            "artifactDigest",
+            "mode",
+            "title",
+            "body",
+        ],
+        &["contractVersion", "artifactId", "artifactDigest", "mode"],
+    )?;
+    require_version(body)?;
+    let artifact_id = required_uuid(body, "artifactId")?.to_owned();
+    let digest_value = required_string(body, "artifactDigest")?.to_owned();
+    if !valid_artifact_digest(&digest_value) {
+        return Err(invalid_publication("Artifact digest is invalid"));
+    }
+    let mode = required_string(body, "mode")?;
+    if !matches!(mode, "pr" | "branch") {
+        return Err(invalid_publication("Publication mode is invalid"));
+    }
+    let title = body.get("title").and_then(Value::as_str);
+    let description = body.get("body").and_then(Value::as_str);
+    let fields_valid = match mode {
+        "pr" => {
+            title.is_some_and(|title| {
+                !title.trim().is_empty()
+                    && title.len() <= 200
+                    && !title.chars().any(char::is_control)
+            }) && description.is_some_and(|description| {
+                description.len() <= 10_000 && !description.chars().any(char::is_control)
+            })
+        }
+        "branch" => title.is_none() && description.is_none(),
+        _ => false,
+    };
+    if !fields_valid {
+        return Err(invalid_publication(
+            "Publication metadata is invalid for its mode",
+        ));
+    }
+    let (worker_id, claim_callback_id) = ensure_active_publication_claim(run, headers, now_ms)?;
+    let policy = run
+        .publication_policy
+        .as_ref()
+        .ok_or_else(|| publication_conflict("Repository is not approved for publication"))?;
+    let request = run
+        .request
+        .as_ref()
+        .ok_or_else(|| publication_conflict("Canonical run request is unavailable"))?;
+    if request.task_mode != TaskMode::Patch
+        || request.repo_url.as_str() != policy.repository_url
+        || request.git_ref != policy.base_ref
+        || request_publish_mode(request) != Some(mode)
+        || !policy.allowed_modes.contains(mode)
+    {
+        return Err(publication_conflict(
+            "Publication intent does not match the canonical run and policy",
+        ));
+    }
+    let manifest = run
+        .publication_manifests
+        .get(&artifact_id)
+        .ok_or_else(|| publication_conflict("Publication manifest has not been uploaded"))?;
+    if manifest.digest != digest_value
+        || manifest.artifact.run_id.to_string() != run.run_id
+        || manifest.artifact.base_ref != policy.base_ref
+        || manifest.artifact.base_sha != policy.base_sha
+    {
+        return Err(publication_conflict(
+            "Publication intent does not match its uploaded manifest",
+        ));
+    }
+    let evidence = run.validation_evidence.get(&artifact_id).ok_or_else(|| {
+        publication_conflict("Trusted publication validation evidence is missing")
+    })?;
+    let callback = run.callbacks.get(&evidence.event_id);
+    if evidence.worker_id != worker_id
+        || evidence.claim_callback_id != claim_callback_id
+        || evidence.artifact_id != artifact_id
+        || evidence.artifact_digest != digest_value
+        || evidence.base_ref != manifest.artifact.base_ref
+        || evidence.base_sha != manifest.artifact.base_sha
+        || callback
+            .is_none_or(|event| event.operation != "events" || event.kind != "validation.completed")
+    {
+        return Err(publication_conflict(
+            "Trusted validation evidence does not match the current claim and manifest",
+        ));
+    }
+    let run_id = RunId::parse(&run.run_id).map_err(|_| invalid_publication("Run ID is invalid"))?;
+    if let Some(existing) = &run.publication_intent {
+        if existing.request != *body {
+            return Err(publication_conflict(
+                "A different publication intent already exists",
+            ));
+        }
+        return Ok(publication_intent_receipt(
+            existing.publication_id,
+            run_id,
+            existing.state,
+            mode,
+            &existing.artifact_digest,
+        ));
+    }
+    let publication_id = Uuid::now_v7();
+    let intent = SimPublicationIntent {
+        publication_id,
+        state: "authorized",
+        request: body.clone(),
+        artifact_digest: digest_value.clone(),
+        base_sha: manifest.artifact.base_sha.clone(),
+    };
+    let receipt = publication_intent_receipt(
+        publication_id,
+        run_id,
+        intent.state,
+        mode,
+        &intent.artifact_digest,
+    );
+    run.publication_intent = Some(intent);
+    Ok(receipt)
+}
+
+fn publication_intent_receipt(
+    publication_id: Uuid,
+    run_id: RunId,
+    state: &str,
+    mode: &str,
+    digest: &str,
+) -> Value {
+    json!({
+        "publicationId": publication_id,
+        "runId": run_id,
+        "state": state,
+        "mode": mode,
+        "artifactDigest": digest
+    })
+}
+
+fn ensure_active_publication_claim(
+    run: &SimRun,
+    headers: &HeaderMap,
+    now_ms: i64,
+) -> Result<(String, String), ApiFailure> {
+    if run.status != SoyuzRunStatus::Running || claim_expired(run, now_ms) {
+        return Err(publication_conflict("Run is not active for publication"));
+    }
+    let worker_id = headers
+        .get("x-soyuz-worker-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid_publication("Worker ID claim header is required"))?;
+    let claim_callback_id = headers
+        .get("x-soyuz-claim-callback-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid_publication("Claim callback header is required"))?;
+    Uuid::parse_str(claim_callback_id)
+        .map_err(|_| invalid_publication("Claim callback ID must be a UUID"))?;
+    if run.worker_id.as_deref() != Some(worker_id) {
+        return Err(ApiFailure::new(
+            StatusCode::CONFLICT,
+            "WORKER_MISMATCH",
+            "Worker does not own this run",
+        ));
+    }
+    if run.claim_callback_id.as_deref() != Some(claim_callback_id) {
+        return Err(stale_claim());
+    }
+    Ok((worker_id.to_owned(), claim_callback_id.to_owned()))
+}
+
+fn request_publish_mode(request: &SoyuzRunRequest) -> Option<&'static str> {
+    match request.publish_mode {
+        PublishMode::Pr => Some("pr"),
+        PublishMode::Branch => Some("branch"),
+        PublishMode::Auto | PublishMode::None => None,
+    }
+}
+
+fn repository_matches_url(repository: &fossil_publication::RepositoryName, value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    let segments = segments
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    segments.len() == 2
+        && segments[0].eq_ignore_ascii_case(&repository.owner)
+        && segments[1]
+            .strip_suffix(".git")
+            .unwrap_or(segments[1])
+            .eq_ignore_ascii_case(&repository.name)
+}
+
+// Keep the simulator's test-only acceptance check aligned with the path
+// matching semantics used by fossil-publication's canonical builder.
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    fn match_at(
+        pattern: &[char],
+        path: &[char],
+        pattern_index: usize,
+        path_index: usize,
+        memo: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
+        if let Some(result) = memo.get(&(pattern_index, path_index)) {
+            return *result;
+        }
+        let result = if pattern_index == pattern.len() {
+            path_index == path.len()
+        } else if pattern[pattern_index] == '*' {
+            let double_star = pattern.get(pattern_index + 1) == Some(&'*');
+            let after_stars = pattern_index + if double_star { 2 } else { 1 };
+            if double_star && pattern.get(after_stars) == Some(&'/') {
+                match_at(pattern, path, after_stars + 1, path_index, memo)
+                    || (path_index..path.len()).any(|index| {
+                        path[index] == '/'
+                            && match_at(pattern, path, after_stars + 1, index + 1, memo)
+                    })
+            } else if double_star {
+                (path_index..=path.len())
+                    .any(|index| match_at(pattern, path, after_stars, index, memo))
+            } else {
+                match_at(pattern, path, after_stars, path_index, memo)
+                    || (path_index < path.len()
+                        && path[path_index] != '/'
+                        && match_at(pattern, path, pattern_index, path_index + 1, memo))
+            }
+        } else if pattern[pattern_index] == '?' {
+            path.get(path_index).is_some_and(|character| {
+                *character != '/'
+                    && match_at(pattern, path, pattern_index + 1, path_index + 1, memo)
+            })
+        } else {
+            path.get(path_index).is_some_and(|character| {
+                *character == pattern[pattern_index]
+                    && match_at(pattern, path, pattern_index + 1, path_index + 1, memo)
+            })
+        };
+        memo.insert((pattern_index, path_index), result);
+        result
+    }
+    match_at(
+        &pattern.chars().collect::<Vec<_>>(),
+        &path.chars().collect::<Vec<_>>(),
+        0,
+        0,
+        &mut HashMap::new(),
+    )
+}
+
+fn valid_artifact_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
+}
+
+fn valid_git_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn invalid_publication(message: &'static str) -> ApiFailure {
+    ApiFailure::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_PUBLICATION",
+        message,
+    )
+}
+
+fn publication_conflict(message: &'static str) -> ApiFailure {
+    ApiFailure::new(StatusCode::CONFLICT, "PUBLICATION_NOT_ELIGIBLE", message)
 }
 
 async fn post_operation(
@@ -669,7 +1340,7 @@ fn apply_event(run: &mut SimRun, body: &Value, now_ms: i64) -> Result<Value, Api
         ));
     }
     if event_type == "stage.changed" {
-        run.stage = stage;
+        run.stage = stage.clone();
     }
     if event_type == "worker.heartbeat" {
         let unhealthy = payload.get("executionActive").and_then(Value::as_bool) == Some(false)
@@ -683,7 +1354,85 @@ fn apply_event(run: &mut SimRun, body: &Value, now_ms: i64) -> Result<Value, Api
         run.last_heartbeat_at = Some(format_time(now_ms));
     }
     run.callbacks.insert(event_id.to_owned(), fingerprint);
+    if event_type == "validation.completed"
+        && stage.as_deref() == Some("validation")
+        && optional_string(body, "step") == Some("publication_manifest")
+        && let Some(claim_id) = claim_id
+    {
+        record_publication_evidence(run, event_id, worker_id, claim_id, &payload);
+    }
     Ok(json!({ "eventId": event_id, "type": event_type }))
+}
+
+fn record_publication_evidence(
+    run: &mut SimRun,
+    event_id: &str,
+    worker_id: &str,
+    claim_callback_id: &str,
+    payload: &Value,
+) {
+    let Some(evidence) = payload
+        .get("publicationEvidence")
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    const REQUIRED: [&str; 8] = [
+        "evidenceVersion",
+        "outcome",
+        "artifactId",
+        "artifactDigest",
+        "runId",
+        "repository",
+        "baseRef",
+        "baseSha",
+    ];
+    if evidence.len() != REQUIRED.len()
+        || REQUIRED.iter().any(|field| !evidence.contains_key(*field))
+    {
+        return;
+    }
+    if evidence.get("evidenceVersion").and_then(Value::as_str) != Some("1")
+        || evidence.get("outcome").and_then(Value::as_str) != Some("passed")
+        || evidence.get("runId").and_then(Value::as_str) != Some(run.run_id.as_str())
+    {
+        return;
+    }
+    let Some(artifact_id) = evidence.get("artifactId").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(manifest) = run.publication_manifests.get(artifact_id) else {
+        return;
+    };
+    let Some(policy) = run.publication_policy.as_ref() else {
+        return;
+    };
+    let digest_value = evidence.get("artifactDigest").and_then(Value::as_str);
+    let base_ref = evidence.get("baseRef").and_then(Value::as_str);
+    let base_sha = evidence.get("baseSha").and_then(Value::as_str);
+    let repository = serde_json::to_value(&manifest.artifact.repository).ok();
+    if digest_value != Some(manifest.digest.as_str())
+        || base_ref != Some(manifest.artifact.base_ref.as_str())
+        || base_sha != Some(manifest.artifact.base_sha.as_str())
+        || base_sha != Some(policy.base_sha.as_str())
+        || evidence.get("repository") != repository.as_ref()
+        || manifest.artifact.run_id.to_string() != run.run_id
+        || run.worker_id.as_deref() != Some(worker_id)
+        || run.claim_callback_id.as_deref() != Some(claim_callback_id)
+    {
+        return;
+    }
+    run.validation_evidence
+        .entry(artifact_id.to_owned())
+        .or_insert_with(|| SimPublicationEvidence {
+            event_id: event_id.to_owned(),
+            worker_id: worker_id.to_owned(),
+            claim_callback_id: claim_callback_id.to_owned(),
+            artifact_id: artifact_id.to_owned(),
+            artifact_digest: manifest.digest.clone(),
+            base_ref: manifest.artifact.base_ref.clone(),
+            base_sha: manifest.artifact.base_sha.clone(),
+        });
 }
 
 fn apply_terminal(
@@ -1061,7 +1810,7 @@ mod tests {
 
     #[test]
     fn claim_without_expiry_is_not_expired() {
-        let mut run = SimRun::queued("run-1".to_owned(), "display-1".to_owned(), 0);
+        let mut run = SimRun::queued("run-1".to_owned(), "display-1".to_owned(), None, 0);
 
         assert!(!claim_expired(&run, 0));
 

@@ -559,7 +559,7 @@ impl AuthorizationCoordinator {
                 request.repo_url.as_str() != fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL
                     || request.git_ref != "main"
                     || request.task_mode != TaskMode::Patch
-                    || request.publish_mode != PublishMode::None
+                    || request.publish_mode != PublishMode::Pr
                     || request.task_prompt.as_deref() != Some(prompt)
             })
         {
