@@ -167,7 +167,32 @@ pub struct DockerRuntimeConfig {
     limits: SupervisorLimits,
     #[cfg(feature = "test-support")]
     pi_fixture: Option<PiFixtureRuntime>,
+    #[cfg(feature = "test-support")]
+    test_barrier: Option<TestBarrierConfig>,
 }
+
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone)]
+struct TestBarrierConfig {
+    checkpoint: String,
+    marker: PathBuf,
+}
+
+#[cfg(feature = "test-support")]
+const TEST_BARRIER_CHECKPOINTS: &[&str] = &[
+    "after_create_requested_commit",
+    "after_docker_create_before_identity_commit",
+    "after_container_identity_commit",
+    "after_create_requested_missing_container",
+    "after_start_requested_commit",
+    "after_docker_start_before_running_commit",
+    "while_container_running",
+    "after_docker_exit_before_terminal_persist",
+    "after_terminal_persist_before_cleanup",
+    "after_docker_remove_before_cleanup_commit",
+    "before_launch_intent_commit",
+    "after_launch_intent_commit",
+];
 
 /// Inputs for the exact Docker-only Pi fixture pilot. This type and its
 /// constructor are excluded from production builds.
@@ -315,6 +340,22 @@ impl DockerRuntimeConfig {
         )
     }
 
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_test_barrier_for_test(
+        mut self,
+        checkpoint: impl Into<String>,
+        marker: impl Into<PathBuf>,
+    ) -> Result<Self, DockerConfigError> {
+        let checkpoint = checkpoint.into();
+        let marker = marker.into();
+        if !TEST_BARRIER_CHECKPOINTS.contains(&checkpoint.as_str()) || !marker.is_absolute() {
+            return Err(DockerConfigError::UnsupportedWorkload);
+        }
+        self.test_barrier = Some(TestBarrierConfig { checkpoint, marker });
+        Ok(self)
+    }
+
     fn build(
         execution_mode: SupervisorExecutionMode,
         image: Option<String>,
@@ -334,6 +375,8 @@ impl DockerRuntimeConfig {
             limits,
             #[cfg(feature = "test-support")]
             pi_fixture: None,
+            #[cfg(feature = "test-support")]
+            test_barrier: None,
         })
     }
 
@@ -360,6 +403,13 @@ impl DockerRuntimeConfig {
     #[cfg(feature = "test-support")]
     pub(crate) fn pi_fixture(&self) -> Option<&PiFixtureRuntime> {
         self.pi_fixture.as_ref()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_barrier(&self) -> Option<(&str, &Path)> {
+        self.test_barrier
+            .as_ref()
+            .map(|barrier| (barrier.checkpoint.as_str(), barrier.marker.as_path()))
     }
 
     pub(crate) fn effective_policy_json(&self) -> String {
@@ -846,6 +896,41 @@ mod tests {
                 SupervisorLimits::default()
             )
             .is_err()
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn test_barrier_is_selected_only_by_explicit_test_configuration() {
+        let image_id = format!("sha256:{}", "b".repeat(64));
+        let marker = PathBuf::from("/tmp/rusty-fossil-test-barrier");
+        let config = DockerRuntimeConfig::with_test_image_id(
+            image_id,
+            "/var/run/docker.sock",
+            SupervisorLimits::default(),
+        )
+        .unwrap()
+        .with_test_barrier_for_test("after_docker_exit_before_terminal_persist", &marker)
+        .unwrap();
+
+        assert_eq!(
+            config.test_barrier(),
+            Some((
+                "after_docker_exit_before_terminal_persist",
+                marker.as_path()
+            ))
+        );
+        assert!(
+            config
+                .clone()
+                .with_test_barrier_for_test("unknown_checkpoint", &marker)
+                .is_err()
+        );
+        assert!(
+            config
+                .clone()
+                .with_test_barrier_for_test("after_docker_exit_before_terminal_persist", "relative")
+                .is_err()
         );
     }
 }
