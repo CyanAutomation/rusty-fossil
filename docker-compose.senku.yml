@@ -7,7 +7,7 @@ services:
       - senku_egress
     environment:
       SENKU_API_ORIGIN: ${SENKU_API_ORIGIN:-https://senku.scheimann.workers.dev}
-      SENKU_API_TOKEN_FILE: /run/secrets/senku_api_token
+      SENKU_CLIENT_TOKEN_FILE: /run/secrets/senku_api_token
     secrets:
       - senku_api_token
 
