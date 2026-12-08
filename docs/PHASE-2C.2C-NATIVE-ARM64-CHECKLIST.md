@@ -1,10 +1,8 @@
 # Phase 2C.2c native ARM64 run checklist
 
-This checklist is prepared for a separately approved operator run on any
-additional host. The requested fixture ran on the current local `arm64`
-machine with an `aarch64` Docker Engine; no Agentlab or other host was
-accessed. Any future use of another host still requires separate operator
-approval.
+This checklist describes the isolated Phase 2C.2c native ARM64 fixture on
+Agentlab. Any run on another host requires separate operator approval naming
+that host and its allowed time window.
 
 The isolated fixture uses the local pinned Git repository, the in-process
 Soyuz v1 simulator, and deterministic mock inference. It creates no production
@@ -15,8 +13,13 @@ separate operation with its own approval.
 ## Before the run
 
 - Confirm operator approval names the host and the allowed time window.
-- In the approved checkout, record `git rev-parse HEAD` and confirm it is the
-  reviewed Phase 2C.2c commit.
+- Confirm the reviewed source is present in a local Agentlab checkout. If it
+  must be staged, transfer only a locally verified Git bundle containing the
+  reviewed commit; after checkout, record the full `git rev-parse HEAD` and
+  confirm it matches that commit. Do not clone or resolve a remote task repo.
+- Confirm `cargo` and `rustc` are available locally and all pinned Docker base
+  images needed by the fixture are already present. Stop if a prerequisite is
+  missing; do not install toolchains or pull images as part of this run.
 - Verify native host and Docker Engine architecture, plus Compose v2:
 
   ```sh
