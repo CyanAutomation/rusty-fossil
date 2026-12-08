@@ -8,6 +8,19 @@ import test from "node:test";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
+test("optional Senku overlay matches the consumer name and stays out of default Compose", () => {
+  const consumer = readFileSync(join(repositoryRoot, "crates/rusty-fossil/src/config.rs"), "utf8");
+  const overlay = readFileSync(join(repositoryRoot, "docker-compose.senku.yml"), "utf8");
+  const defaultCompose = readFileSync(join(repositoryRoot, "docker-compose.yml"), "utf8");
+  const hostExample = readFileSync(join(repositoryRoot, ".env.example"), "utf8");
+
+  assert.match(consumer, /SENKU_CLIENT_TOKEN_FILE/);
+  assert.match(overlay, /SENKU_CLIENT_TOKEN_FILE:/);
+  assert.doesNotMatch(overlay, /SENKU_API_TOKEN_FILE:/);
+  assert.match(hostExample, /^SENKU_API_TOKEN_HOST_FILE=/m);
+  assert.doesNotMatch(defaultCompose, /SENKU_CLIENT_TOKEN_FILE|senku_api_token/);
+});
+
 test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "rusty-fossil-compose-"));
   const soyuzToken = join(temporaryDirectory, "soyuz-token");
