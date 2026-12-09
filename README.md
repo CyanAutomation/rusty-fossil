@@ -10,6 +10,8 @@ The Phase 2C.2 workload-selection guard persists a trusted local `workloadKind` 
 
 The Compose stack runs the controller and supervisor with operator-configured numeric service IDs; only `fossil-supervisord` receives Docker Engine access. The controller is on an internal network and publishes diagnostics only on host loopback. This is a proposed process boundary, not proof of host-level account separation or Engine isolation. A generalized Raspberry Pi host profile and read-only preflight are recorded in [ARM64 host compatibility](docs/ARM64-HOST-COMPATIBILITY.md) and [ARM64 host validation](docs/ARM64-HOST-VALIDATION.md); they do not establish a successful coding workload.
 
+The versioned workerless Compose release bundle is in [`deploy/compose/v1`](deploy/compose/v1/README.md). It installs published digest-pinned images without a target-host source checkout, language toolchain, or build. Native ARM64 results, clean-host test steps, exact digest provenance, and current execution blockers are recorded in [Compose release test evidence](docs/COMPOSE-RELEASE-V1-TEST-EVIDENCE.md).
+
 The intended deployment runs one operator-managed `cloudflared` container per host. Approved outbound service and port mappings are configured through Cloudflare, and host traffic must be routed through Cloudflare One egress policies; ordinary Tunnel hostname-to-origin routes do not filter server-initiated API calls. Rusty-Fossil will not implement host operating-system firewall rules. Never map Docker Engine, SSH, supervisor IPC, or administration interfaces. Keep Pi worker egress limited to the local broker. See [ADR 0015](docs/DECISIONS/0015-cloudflared-egress-path.md) for the required routing and verification model.
 
 ## Workspace
