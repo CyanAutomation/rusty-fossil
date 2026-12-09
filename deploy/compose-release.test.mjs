@@ -147,6 +147,7 @@ test("bundle Compose pins the runtime, pauses Queue, disables execution, and con
       ].join("\n") + "\n",
     );
 
+    // Use real Compose to validate the rendered model; the fixture's docker stub only drives helper lifecycle calls.
     const rendered = execFileSync(
       "docker",
       [
@@ -211,6 +212,58 @@ test("install rejects a Soyuz URL with an API path before writing host files", (
   }
 });
 
+test("install and upgrades round-trip quoted host paths", () => {
+  const f = fixture();
+  try {
+    const dataDirectory = join(f.root, "operator's\\data");
+    f.env.RUSTY_FOSSIL_RELEASE_DATA_DIR = dataDirectory;
+    const install = runRelease(
+      f,
+      "install",
+      "--soyuz-endpoint",
+      "https://soyuz.example.test",
+      "--worker-id",
+      "test-worker-1",
+      "--credential-file",
+      f.credential,
+    );
+    assert.equal(install.status, 0, install.stderr || install.stdout);
+    const canonicalDataDirectory = realpathSync(dataDirectory);
+
+    const rendered = execFileSync(
+      "docker",
+      [
+        "compose",
+        "--project-directory",
+        bundleDirectory,
+        "--env-file",
+        join(dataDirectory, ".env"),
+        "-f",
+        join(bundleDirectory, "compose.yaml"),
+        "config",
+        "--format",
+        "json",
+      ],
+      { cwd: bundleDirectory, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const config = JSON.parse(rendered);
+    assert.equal(
+      config.services["rusty-fossil"].volumes.find((volume) => volume.target === "/var/lib/rusty-fossil").source,
+      join(canonicalDataDirectory, "state"),
+      "Docker Compose must decode the same quoted path written by install",
+    );
+
+    const upgrade = runRelease(f, "upgrade", "--bundle", bundleDirectory);
+    assert.equal(upgrade.status, 0, upgrade.stderr || upgrade.stdout);
+    assert.ok(
+      upgrade.stdout.includes(join(canonicalDataDirectory, "state")),
+      "the value written to Compose env must round-trip to its original host path",
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("install, rerun, status, restart, compatible upgrade, and rollback preserve host state", () => {
   const f = fixture();
   try {
@@ -249,6 +302,10 @@ test("install, rerun, status, restart, compatible upgrade, and rollback preserve
     assert.match(status.stdout, /Service health/);
     assert.match(status.stdout, /Execution readiness/);
     assert.match(status.stdout, /executionReady.:false/);
+
+    const misplacedBundleOption = runRelease(f, "status", "--bundle", join(f.root, "not-a-bundle"));
+    assert.notEqual(misplacedBundleOption.status, 0, "status must reject the upgrade-only --bundle option");
+    assert.match(misplacedBundleOption.stderr, /status takes no additional options/);
 
     const restart = runRelease(f, "restart");
     assert.equal(restart.status, 0, restart.stderr || restart.stdout);

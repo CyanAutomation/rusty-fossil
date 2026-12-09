@@ -31,6 +31,21 @@ file reference. The host-only supervisor IPC token is generated locally once.
 USAGE
 }
 
+compose_unquote() {
+  local value="$1" result="" character
+  while ((${#value})); do
+    character="${value:0:1}"
+    value="${value:1}"
+    if [[ "$character" == $'\\' && "${value:0:1}" == "'" ]]; then
+      value="${value:1}"
+      result+="'"
+    else
+      result+="$character"
+    fi
+  done
+  printf '%s' "$result"
+}
+
 env_value() {
   local wanted="$1" line value
   [[ -f "$ENV_FILE" ]] || return 0
@@ -39,6 +54,7 @@ env_value() {
     value="${line#*=}"
     if [[ "$value" == \'*\' && "$value" == *\' ]]; then
       value="${value:1:${#value}-2}"
+      value="$(compose_unquote "$value")"
     elif [[ "$value" == \"*\" && "$value" == *\" ]]; then
       value="${value:1:${#value}-2}"
     fi
@@ -48,10 +64,15 @@ env_value() {
 }
 
 compose_quote() {
-  local value="$1"
-  value="${value//\\/\\\\}"
-  value="${value//\'/\\\'}"
-  printf "'%s'" "$value"
+  local value="$1" result="'" character
+  while ((${#value})); do
+    character="${value:0:1}"
+    value="${value:1}"
+    [[ "$character" == "'" ]] && result+=$'\\'
+    result+="$character"
+  done
+  result+="'"
+  printf '%s' "$result"
 }
 
 file_mode() {
@@ -363,7 +384,12 @@ main() {
   while (($#)); do
     case "$1" in
       --data-dir) (($# >= 2)) || fail "missing value for --data-dir"; DATA_DIR="$2"; shift 2 ;;
-      --bundle) (($# >= 2)) || fail "missing value for --bundle"; target="$2"; shift 2 ;;
+      --bundle)
+        case "$command" in
+          upgrade|rollback) (($# >= 2)) || fail "missing value for --bundle"; target="$2"; shift 2 ;;
+          *) break ;;
+        esac
+        ;;
       *) break ;;
     esac
   done

@@ -8,6 +8,8 @@ This directory is a self-contained, versioned Compose bundle. Copy this director
 - Bash, `curl`, and standard Unix utilities used by `fossil-release.sh`.
 - One approved Soyuz HTTPS origin, the registered worker identity, and a credential file on the host with mode `0400` or `0600`.
 
+SELinux-enforcing hosts are not validated by this release and are outside its supported host profile until the supervisor's Docker socket access is tested under the host policy. The bundle does not relabel the host Docker socket.
+
 Queue intake starts paused, supervisor execution starts disabled, and optional Senku or Queue credentials are not part of bootstrap. The Docker socket is mounted into `fossil-supervisord` only. The host-only IPC token is created once at `~/secrets/fossil_supervisor_ipc_token` with mode `0400`; reruns reuse that file, and a missing token on an existing install must be restored instead of silently regenerated.
 
 The bundle stores durable data under `~/.local/share/rusty-fossil/state` and runtime IPC files under `~/.local/share/rusty-fossil/run`. Set `RUSTY_FOSSIL_RELEASE_DATA_DIR` before running the helper to use another absolute data directory. The API is published on host loopback at port 8080 by default.
