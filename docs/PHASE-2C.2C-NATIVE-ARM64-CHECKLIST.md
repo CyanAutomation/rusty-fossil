@@ -99,8 +99,8 @@ and `debian:bookworm-slim` at
 The locally built fixture image IDs were:
 
 - Pi worker: `sha256:e9350c1983f47bf9a12425d6b036a34ecf9723bc47f48f52e3011ddc681ae0aa`
-- Test broker: `sha256:c56d0029c88a4b0e1481b309eb952a68257eb6dbc8640deae8aaebfc5bdd49b`
-- Mock provider: `sha256:f392bc165cb9152171f39aa88225cd2b98bbbbbcb410ddba85f98afd61674b40b`
+- Test broker: `sha256:c56d0029c88a4b0e1481b309eb952a68257eb6dbc8640edaec8aaebfc5bdd49b`
+- Mock provider: `sha256:f392bc165cb9152171f39aa88225cd2b98bbbbcb410ddba85f98afd61674b40b`
 
 The trusted-manifest, validation, claim-fence, failure-gate, and intent-replay
 acceptance group passed (5 passed, 0 failed). The exact one-file `README.md`
