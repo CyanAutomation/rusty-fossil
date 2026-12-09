@@ -1,0 +1,122 @@
+name: rusty-fossil
+
+x-runtime-image: &runtime-image
+  image: cyanautomation/rusty-fossil@sha256:52f586d868a13a236060aa26f3b73455197a0b21a1fb1b1f5cd8f2c83e270fe4
+
+services:
+  rusty-fossil:
+    <<: *runtime-image
+    user: "${RUSTY_FOSSIL_UID:?Install bundle first}:${RUSTY_FOSSIL_GID:?Install bundle first}"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    ports:
+      - "127.0.0.1:${RUSTY_FOSSIL_HOST_PORT:-8080}:8080"
+    environment:
+      RUSTY_FOSSIL_ENV: production
+      RUSTY_FOSSIL_BIND: 0.0.0.0:8080
+      RUSTY_FOSSIL_STATE_DIR: /var/lib/rusty-fossil
+      RUSTY_FOSSIL_LOG_LEVEL: info
+      RUSTY_FOSSIL_QUEUE_INTAKE: paused
+      RUSTY_FOSSIL_SUPERVISOR_SOCKET: /run/rusty-fossil/supervisor.sock
+      RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE: /run/secrets/fossil_supervisor_ipc_token
+      SOYUZ_API_ORIGIN: ${SOYUZ_API_ORIGIN:?Install bundle first}
+      SOYUZ_WORKER_ID: ${SOYUZ_WORKER_ID:?Install bundle first}
+      SOYUZ_WORKER_API_TOKEN_FILE: /run/secrets/soyuz_worker_api_token
+    secrets:
+      - soyuz_worker_api_token
+      - fossil_supervisor_ipc_token
+    volumes:
+      - type: bind
+        source: ${RUSTY_FOSSIL_HOST_STATE_DIR:?Install bundle first}
+        target: /var/lib/rusty-fossil
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RUSTY_FOSSIL_RUNTIME_DIR:?Install bundle first}
+        target: /run/rusty-fossil
+        bind:
+          create_host_path: false
+    networks: [controller_internal, controller_egress]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cpus: 0.50
+    mem_limit: 128m
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  fossil-supervisord:
+    <<: *runtime-image
+    depends_on:
+      rusty-fossil:
+        condition: service_started
+    entrypoint: [/usr/local/bin/fossil-supervisord]
+    user: "${RUSTY_FOSSIL_UID:?Install bundle first}:${RUSTY_FOSSIL_GID:?Install bundle first}"
+    group_add: ["${DOCKER_GID:?Install bundle first}"]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    environment:
+      FOSSIL_SUPERVISOR_SOCKET: /run/rusty-fossil/supervisor.sock
+      FOSSIL_SUPERVISOR_STATE_DB: /var/lib/rusty-fossil/fossil.sqlite3
+      FOSSIL_SUPERVISOR_EXECUTION_MODE: disabled
+      FOSSIL_SUPERVISOR_IMAGE: ""
+      FOSSIL_SUPERVISOR_IPC_TOKEN_FILE: /run/secrets/fossil_supervisor_ipc_token
+      FOSSIL_SUPERVISOR_SCENARIO: success
+      SOYUZ_API_ORIGIN: ${SOYUZ_API_ORIGIN:?Install bundle first}
+      SOYUZ_WORKER_ID: ${SOYUZ_WORKER_ID:?Install bundle first}
+      SOYUZ_WORKER_API_TOKEN_FILE: /run/secrets/soyuz_worker_api_token
+      RUST_LOG: info
+    secrets:
+      - soyuz_worker_api_token
+      - fossil_supervisor_ipc_token
+    volumes:
+      - type: bind
+        source: ${RUSTY_FOSSIL_HOST_STATE_DIR:?Install bundle first}
+        target: /var/lib/rusty-fossil
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RUSTY_FOSSIL_RUNTIME_DIR:?Install bundle first}
+        target: /run/rusty-fossil
+        bind:
+          create_host_path: false
+      # Docker Engine access is host-level authority; only this service receives it.
+      - type: bind
+        source: ${DOCKER_SOCKET_PATH:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+    networks: [supervisor_egress]
+    restart: unless-stopped
+    stop_grace_period: 90s
+    cpus: 0.50
+    mem_limit: 256m
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+secrets:
+  soyuz_worker_api_token:
+    file: ${SOYUZ_WORKER_API_TOKEN_HOST_FILE:?Install bundle first}
+  fossil_supervisor_ipc_token:
+    file: ${FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE:?Install bundle first}
+
+networks:
+  controller_internal:
+    internal: true
+  # Egress bridges are retained from the current deployment contract. They do
+  # not enforce destination filtering; coding execution remains disabled.
+  controller_egress: {}
+  supervisor_egress: {}

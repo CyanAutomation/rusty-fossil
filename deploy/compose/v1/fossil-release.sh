@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BUNDLE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+DATA_DIR="${RUSTY_FOSSIL_RELEASE_DATA_DIR:-${HOME:?HOME must be set}/.local/share/rusty-fossil}"
+ENV_FILE="${DATA_DIR%/}/.env"
+ACTIVE_RELEASE_FILE="${DATA_DIR%/}/active-release"
+DEFAULT_IPC_SECRET="${HOME:?HOME must be set}/secrets/fossil_supervisor_ipc_token"
+PROJECT_NAME="${RUSTY_FOSSIL_COMPOSE_PROJECT_NAME:-rusty-fossil}"
+
+[[ "$PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || {
+  printf 'ERROR: RUSTY_FOSSIL_COMPOSE_PROJECT_NAME must start with a lowercase letter or digit and contain only lowercase letters, digits, hyphens, or underscores\n' >&2
+  exit 1
+}
+
+fail() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  fossil-release.sh preflight [--data-dir PATH]
+  fossil-release.sh install [--data-dir PATH] [--soyuz-endpoint URL --worker-id ID --credential-file PATH]
+  fossil-release.sh status|restart [--data-dir PATH]
+  fossil-release.sh upgrade|rollback --bundle DIR [--data-dir PATH]
+
+Install accepts only the approved Soyuz endpoint, worker identity, and token
+file reference. The host-only supervisor IPC token is generated locally once.
+USAGE
+}
+
+env_value() {
+  local wanted="$1" line value
+  [[ -f "$ENV_FILE" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == "$wanted="* ]] || continue
+    value="${line#*=}"
+    if [[ "$value" == \'*\' && "$value" == *\' ]]; then
+      value="${value:1:${#value}-2}"
+    elif [[ "$value" == \"*\" && "$value" == *\" ]]; then
+      value="${value:1:${#value}-2}"
+    fi
+    printf '%s' "$value"
+    return 0
+  done < "$ENV_FILE"
+}
+
+compose_quote() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\'/\\\'}"
+  printf "'%s'" "$value"
+}
+
+file_mode() {
+  local path="$1"
+  stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path" 2>/dev/null
+}
+
+private_regular_file() {
+  local path="$1" label="$2" mode
+  if [[ ! -f "$path" || -L "$path" ]]; then
+    printf 'MISSING %s: referenced regular file does not exist or is a symlink\n' "$label"
+    return 1
+  fi
+  mode="$(file_mode "$path" || true)"
+  case "$mode" in
+    400|600) return 0 ;;
+    *)
+      printf 'INVALID %s: file permissions must be 0400 or 0600\n' "$label"
+      return 1
+      ;;
+  esac
+}
+
+valid_endpoint() {
+  [[ "$1" =~ ^https://[^/@?#[:space:]]+/?$ && "$1" != *\'* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
+}
+
+valid_worker_id() {
+  [[ ${#1} -le 64 && "$1" =~ ^[A-Za-z0-9_-]+$ ]]
+}
+
+preflight() {
+  local missing=0 endpoint worker token_file ipc_file docker_bin docker_arch
+  local setting
+  if [[ "$DATA_DIR" != /* ]]; then
+    printf 'INVALID RUSTY_FOSSIL_RELEASE_DATA_DIR: use an absolute path\n'
+    missing=$((missing + 1))
+  fi
+
+  endpoint="$(env_value SOYUZ_API_ORIGIN)"
+  worker="$(env_value SOYUZ_WORKER_ID)"
+  token_file="$(env_value SOYUZ_WORKER_API_TOKEN_HOST_FILE)"
+  ipc_file="$(env_value FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE)"
+
+  for setting in SOYUZ_API_ORIGIN SOYUZ_WORKER_ID SOYUZ_WORKER_API_TOKEN_HOST_FILE; do
+    case "$setting" in
+      SOYUZ_API_ORIGIN) [[ -n "$endpoint" ]] || { printf 'MISSING %s\n' "$setting"; missing=$((missing + 1)); } ;;
+      SOYUZ_WORKER_ID) [[ -n "$worker" ]] || { printf 'MISSING %s\n' "$setting"; missing=$((missing + 1)); } ;;
+      SOYUZ_WORKER_API_TOKEN_HOST_FILE) [[ -n "$token_file" ]] || { printf 'MISSING %s\n' "$setting"; missing=$((missing + 1)); } ;;
+    esac
+  done
+
+  if [[ -n "$endpoint" ]] && ! valid_endpoint "$endpoint"; then
+    printf 'INVALID SOYUZ_API_ORIGIN: expected an HTTPS origin without credentials, path, query, fragment, or whitespace\n'
+    missing=$((missing + 1))
+  fi
+  if [[ -n "$worker" ]] && ! valid_worker_id "$worker"; then
+    printf 'INVALID SOYUZ_WORKER_ID: use 1-64 letters, digits, hyphens, or underscores\n'
+    missing=$((missing + 1))
+  fi
+  if [[ -n "$token_file" ]]; then
+    if [[ "$token_file" != /* ]]; then
+      printf 'INVALID SOYUZ_WORKER_API_TOKEN_HOST_FILE: use an absolute file path\n'
+      missing=$((missing + 1))
+    elif ! private_regular_file "$token_file" SOYUZ_WORKER_API_TOKEN_HOST_FILE; then
+      missing=$((missing + 1))
+    fi
+  fi
+
+  # A fresh install creates this host-only secret after the three operator
+  # inputs have passed validation. Existing installs must retain the same file.
+  if [[ -n "$ipc_file" ]]; then
+    if ! private_regular_file "$ipc_file" FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE; then
+      missing=$((missing + 1))
+    fi
+  fi
+
+  docker_bin="${DOCKER_BIN:-docker}"
+  if ! command -v "$docker_bin" >/dev/null 2>&1; then
+    printf 'MISSING host dependency: Docker CLI\n'
+    missing=$((missing + 1))
+  elif ! "$docker_bin" compose version >/dev/null 2>&1; then
+    printf 'MISSING host dependency: Docker Compose plugin\n'
+    missing=$((missing + 1))
+  elif ! docker_arch="$("$docker_bin" info --format '{{.Architecture}}' 2>/dev/null)"; then
+    printf 'MISSING host dependency: reachable Docker Engine\n'
+    missing=$((missing + 1))
+  else
+    printf 'Docker Engine reachable; daemon architecture: %s\n' "$docker_arch"
+  fi
+
+  if ((missing == 0)); then
+    printf 'Preflight passed. No files or containers changed.\n'
+    return 0
+  fi
+  printf 'Preflight found %s missing or invalid item(s). No files or containers changed.\n' "$missing"
+  return 2
+}
+
+write_env_entry() {
+  printf '%s=%s\n' "$1" "$(compose_quote "$2")"
+}
+
+write_initial_env() {
+  local endpoint="$1" worker="$2" token_file="$3" socket path_tmp docker_gid uid gid
+  uid="$(id -u)"
+  gid="$(id -g)"
+  socket="${DOCKER_SOCKET_PATH:-}"
+  if [[ -z "$socket" && "${DOCKER_HOST:-}" == unix://* ]]; then
+    socket="${DOCKER_HOST#unix://}"
+  fi
+  socket="${socket:-/var/run/docker.sock}"
+  docker_gid="$(stat -c '%g' "$socket" 2>/dev/null || stat -f '%g' "$socket" 2>/dev/null || printf '0')"
+
+  (umask 077; mkdir -p "$DATA_DIR/state" "$DATA_DIR/run")
+  path_tmp="$(mktemp "${DATA_DIR%/}/.env.XXXXXX")"
+  {
+    write_env_entry RUSTY_FOSSIL_UID "$uid"
+    write_env_entry RUSTY_FOSSIL_GID "$gid"
+    write_env_entry DOCKER_GID "$docker_gid"
+    write_env_entry DOCKER_SOCKET_PATH "$socket"
+    write_env_entry RUSTY_FOSSIL_HOST_STATE_DIR "${DATA_DIR%/}/state"
+    write_env_entry RUSTY_FOSSIL_RUNTIME_DIR "${DATA_DIR%/}/run"
+    write_env_entry RUSTY_FOSSIL_HOST_PORT 8080
+    write_env_entry SOYUZ_API_ORIGIN "$endpoint"
+    write_env_entry SOYUZ_WORKER_ID "$worker"
+    write_env_entry SOYUZ_WORKER_API_TOKEN_HOST_FILE "$token_file"
+    write_env_entry FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE "$DEFAULT_IPC_SECRET"
+  } > "$path_tmp"
+  chmod 0600 "$path_tmp"
+  if ! ln "$path_tmp" "$ENV_FILE" 2>/dev/null; then
+    rm -f "$path_tmp"
+    [[ -f "$ENV_FILE" ]] || fail "could not create host configuration at $ENV_FILE"
+  else
+    rm -f "$path_tmp"
+  fi
+}
+
+ensure_ipc_secret() {
+  local path="$1" allow_create="$2" directory temporary
+  directory="$(dirname -- "$path")"
+  [[ "$path" == /* ]] || fail "IPC token reference must be an absolute path"
+  [[ "$path" != *$'\n'* && "$path" != *$'\r'* ]] || fail "IPC token path contains a line break"
+  if [[ -e "$path" || -L "$path" ]]; then
+    private_regular_file "$path" FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE || fail "repair the existing IPC secret; it was not replaced"
+    return 0
+  fi
+  [[ "$allow_create" == 1 ]] || fail "IPC secret is missing from an existing install; restore the original file, refusing to generate a replacement"
+  if [[ ! -d "$directory" ]]; then
+    (umask 077; mkdir -p "$directory")
+  fi
+  [[ -d "$directory" && ! -L "$directory" ]] || fail "IPC secret directory must be a real directory"
+  temporary="$(mktemp "${directory%/}/.fossil-ipc.XXXXXX")"
+  if ! head -c 32 /dev/urandom | base64 | tr -d '\r\n' > "$temporary"; then
+    rm -f "$temporary"
+    fail "could not generate the host-only IPC secret"
+  fi
+  chmod 0400 "$temporary"
+  if ! ln "$temporary" "$path" 2>/dev/null; then
+    rm -f "$temporary"
+    if [[ -e "$path" && ! -L "$path" ]]; then
+      private_regular_file "$path" FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE || fail "invalid IPC secret"
+      return 0
+    fi
+    fail "could not create the host-only IPC secret"
+  fi
+  rm -f "$temporary"
+}
+
+check_existing_values() {
+  local endpoint="$1" worker="$2" token_file="$3" value
+  for pair in "SOYUZ_API_ORIGIN:$endpoint" "SOYUZ_WORKER_ID:$worker" "SOYUZ_WORKER_API_TOKEN_HOST_FILE:$token_file"; do
+    local key="${pair%%:*}" requested="${pair#*:}"
+    [[ -n "$requested" ]] || continue
+    value="$(env_value "$key")"
+    [[ "$value" == "$requested" ]] || fail "$key is already configured; refusing to replace it during install"
+  done
+}
+
+canonical_bundle() {
+  local path="$1"
+  [[ -d "$path" && -f "$path/compose.yaml" && -f "$path/release.version" && -f "$path/state-format" ]] || fail "bundle directory is incomplete: $path"
+  (cd -- "$path" && pwd -P)
+}
+
+compose() {
+  local bundle="$1"
+  shift
+  "${DOCKER_BIN:-docker}" compose \
+    --project-name "$PROJECT_NAME" \
+    --project-directory "$bundle" \
+    --env-file "$ENV_FILE" \
+    -f "$bundle/compose.yaml" \
+    "$@"
+}
+
+set_active_bundle() {
+  local bundle="$1" temporary
+  temporary="$(mktemp "${DATA_DIR%/}/.active-release.XXXXXX")"
+  printf '%s\n' "$bundle" > "$temporary"
+  chmod 0600 "$temporary"
+  mv -f "$temporary" "$ACTIVE_RELEASE_FILE"
+}
+
+active_bundle() {
+  local current
+  current="$(cat "$ACTIVE_RELEASE_FILE" 2>/dev/null || true)"
+  if [[ -n "$current" ]]; then
+    canonical_bundle "$current"
+  else
+    canonical_bundle "$BUNDLE_DIR"
+  fi
+}
+
+install_bundle() {
+  local endpoint="" worker="" token_file="" fresh_install=0
+  while (($#)); do
+    case "$1" in
+      --soyuz-endpoint) (($# >= 2)) || fail "missing value for --soyuz-endpoint"; endpoint="$2"; shift 2 ;;
+      --worker-id) (($# >= 2)) || fail "missing value for --worker-id"; worker="$2"; shift 2 ;;
+      --credential-file) (($# >= 2)) || fail "missing value for --credential-file"; token_file="$2"; shift 2 ;;
+      *) fail "unknown install option: $1" ;;
+    esac
+  done
+
+  if [[ -f "$ENV_FILE" ]]; then
+    [[ ! -L "$ENV_FILE" ]] || fail "host configuration must not be a symlink"
+    check_existing_values "$endpoint" "$worker" "$token_file"
+  else
+    fresh_install=1
+    if [[ -z "$endpoint" || -z "$worker" || -z "$token_file" ]]; then
+      preflight || true
+      return 2
+    fi
+    valid_endpoint "$endpoint" || fail "--soyuz-endpoint must be an HTTPS origin without credentials, path, query, fragment, or whitespace"
+    valid_worker_id "$worker" || fail "--worker-id must be 1-64 letters, digits, hyphens, or underscores"
+    [[ "$token_file" == /* ]] || fail "--credential-file must be an absolute file path"
+    [[ "$token_file" != *\'* && "$token_file" != *$'\n'* && "$token_file" != *$'\r'* ]] || fail "--credential-file contains unsupported quote or line-break characters"
+    private_regular_file "$token_file" SOYUZ_WORKER_API_TOKEN_HOST_FILE || fail "provide a private Soyuz token file with mode 0400 or 0600"
+    (umask 077; mkdir -p "$DATA_DIR")
+    DATA_DIR="$(cd -- "$DATA_DIR" && pwd -P)"
+    ENV_FILE="${DATA_DIR%/}/.env"
+    ACTIVE_RELEASE_FILE="${DATA_DIR%/}/active-release"
+    write_initial_env "$endpoint" "$worker" "$token_file"
+  fi
+
+  endpoint="$(env_value SOYUZ_API_ORIGIN)"
+  token_file="$(env_value SOYUZ_WORKER_API_TOKEN_HOST_FILE)"
+  local ipc_file
+  ipc_file="$(env_value FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE)"
+  [[ -n "$ipc_file" ]] || ipc_file="$DEFAULT_IPC_SECRET"
+  ensure_ipc_secret "$ipc_file" "$fresh_install"
+  [[ -d "$(env_value RUSTY_FOSSIL_HOST_STATE_DIR)" ]] || (umask 077; mkdir -p "$(env_value RUSTY_FOSSIL_HOST_STATE_DIR)")
+  [[ -d "$(env_value RUSTY_FOSSIL_RUNTIME_DIR)" ]] || (umask 077; mkdir -p "$(env_value RUSTY_FOSSIL_RUNTIME_DIR)")
+
+  preflight || return $?
+  local bundle
+  bundle="$(canonical_bundle "$BUNDLE_DIR")"
+  compose "$bundle" pull rusty-fossil fossil-supervisord
+  compose "$bundle" up -d --no-build rusty-fossil fossil-supervisord
+  set_active_bundle "$bundle"
+  printf 'Installed workerless Compose bundle %s. Queue intake is paused; supervisor execution is disabled.\n' "$(cat "$bundle/release.version")"
+}
+
+activate_bundle() {
+  local operation="$1" target="$2" current target_format current_format
+  target="$(canonical_bundle "$target")"
+  current="$(active_bundle)"
+  current_format="$(cat "$current/state-format")"
+  target_format="$(cat "$target/state-format")"
+  [[ -n "$current_format" && "$current_format" == "$target_format" ]] || fail "${operation} requires matching state-format values; preserve or restore a compatible database backup first"
+  preflight || return $?
+  compose "$target" pull rusty-fossil fossil-supervisord
+  compose "$target" up -d --no-build rusty-fossil fossil-supervisord
+  set_active_bundle "$target"
+  printf '%s bundle %s using compatible state at %s.\n' "$operation" "$(cat "$target/release.version")" "$(env_value RUSTY_FOSSIL_HOST_STATE_DIR)"
+}
+
+status() {
+  local bundle port health ready failed=0
+  preflight >/dev/null || return $?
+  bundle="$(active_bundle)"
+  port="$(env_value RUSTY_FOSSIL_HOST_PORT)"
+  port="${port:-8080}"
+  compose "$bundle" ps
+
+  printf 'Service health (/health):\n'
+  if health="$(curl --silent --show-error --fail --max-time 5 "http://127.0.0.1:${port}/health" 2>&1)"; then
+    printf '%s\n' "$health"
+  else
+    printf 'unavailable: %s\n' "$health"
+    failed=1
+  fi
+
+  printf 'Execution readiness (/ready):\n'
+  if ready="$(curl --silent --show-error --fail --max-time 5 "http://127.0.0.1:${port}/ready" 2>&1)"; then
+    printf '%s\n' "$ready"
+  else
+    printf 'unavailable: %s\n' "$ready"
+    failed=1
+  fi
+  return "$failed"
+}
+
+main() {
+  local command="${1:-}" target=""
+  [[ -n "$command" ]] || { usage; return 2; }
+  shift
+  while (($#)); do
+    case "$1" in
+      --data-dir) (($# >= 2)) || fail "missing value for --data-dir"; DATA_DIR="$2"; shift 2 ;;
+      --bundle) (($# >= 2)) || fail "missing value for --bundle"; target="$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  ENV_FILE="${DATA_DIR%/}/.env"
+  ACTIVE_RELEASE_FILE="${DATA_DIR%/}/active-release"
+
+  case "$command" in
+    preflight) (($# == 0)) || fail "preflight takes no additional options"; preflight ;;
+    install) install_bundle "$@" ;;
+    status) (($# == 0)) || fail "status takes no additional options"; status ;;
+    restart)
+      (($# == 0)) || fail "restart takes no additional options"
+      preflight || return $?
+      compose "$(active_bundle)" restart rusty-fossil fossil-supervisord
+      ;;
+    upgrade|rollback)
+      (($# == 0)) || fail "$command takes only --bundle and --data-dir"
+      [[ -n "$target" ]] || fail "$command requires --bundle DIR"
+      activate_bundle "$command" "$target"
+      ;;
+    -h|--help|help) usage ;;
+    *) usage; fail "unknown command: $command" ;;
+  esac
+}
+
+main "$@"
