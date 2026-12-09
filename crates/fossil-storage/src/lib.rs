@@ -21,7 +21,8 @@ const MAXIMUM_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 const MAX_CALLBACK_PAYLOAD_BYTES: usize = 12 * 1024;
 const MAX_PENDING_CALLBACKS: u32 = 1_000;
 const MAX_EXECUTION_DESCRIPTOR_BYTES: usize = 96 * 1024;
-const TRUSTED_PI_WORKER_IMAGE: &str = "ghcr.io/cyanautomation/rusty-fossil-pi-worker";
+// Release-owned policy: a deployment setting or workload cannot approve a new digest.
+const TRUSTED_PI_WORKER_IMAGE: &str = include_str!("pi-worker-release-image.txt");
 const MAX_PUBLICATION_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -3599,20 +3600,8 @@ fn valid_workspace_identity(value: &str) -> bool {
             .is_ok_and(|parsed| parsed.to_string() == uuid)
 }
 
-fn is_sha256_digest(digest: Option<&str>) -> bool {
-    digest.is_some_and(|digest| {
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    })
-}
-
 fn is_pinned_pi_worker_image(image: &str) -> bool {
-    let Some((repository, digest)) = image.split_once("@sha256:") else {
-        return false;
-    };
-    repository == TRUSTED_PI_WORKER_IMAGE && is_sha256_digest(Some(digest))
+    image == TRUSTED_PI_WORKER_IMAGE.trim_end_matches('\n')
 }
 
 fn is_allowed_pi_worker_image(image: &str) -> bool {
@@ -3906,17 +3895,33 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod pi_worker_image_tests {
-    use super::{is_allowed_pi_worker_image, is_pinned_pi_worker_image};
+    use super::{TRUSTED_PI_WORKER_IMAGE, is_allowed_pi_worker_image, is_pinned_pi_worker_image};
 
     #[test]
     fn registry_worker_requires_its_exact_sha256_digest() {
-        assert!(is_pinned_pi_worker_image(&format!(
-            "ghcr.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
-            "a".repeat(64)
-        )));
-        assert!(!is_pinned_pi_worker_image(
-            "ghcr.io/attacker/rusty-fossil-pi-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ));
+        const REPOSITORY: &str = "docker.io/cyanautomation/rusty-fossil-pi-worker";
+        let approved = TRUSTED_PI_WORKER_IMAGE.trim_end_matches('\n');
+        let (repository, digest) = approved.split_once("@sha256:").unwrap();
+        assert_eq!(repository, REPOSITORY);
+        assert!(is_pinned_pi_worker_image(approved));
+        assert!(is_allowed_pi_worker_image(approved));
+
+        let wrong_digest = format!(
+            "{}{}",
+            if digest.starts_with('0') { '1' } else { '0' },
+            &digest[1..]
+        );
+        for rejected in [
+            format!("{REPOSITORY}:latest"),
+            format!("{REPOSITORY}@sha256:{wrong_digest}"),
+            format!("{REPOSITORY}@sha256:{}", digest.to_ascii_uppercase()),
+            format!("{REPOSITORY}:main@sha256:{digest}"),
+            format!("cyanautomation/rusty-fossil-pi-worker@sha256:{digest}"),
+            format!("ghcr.io/cyanautomation/rusty-fossil-pi-worker@sha256:{digest}"),
+            format!("docker.io/other/rusty-fossil-pi-worker@sha256:{digest}"),
+        ] {
+            assert!(!is_allowed_pi_worker_image(&rejected), "{rejected}");
+        }
     }
 
     #[cfg(feature = "test-support")]

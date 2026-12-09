@@ -182,6 +182,7 @@ test("bundle Compose pins the runtime, pauses Queue, disables execution, and con
     assert.equal(controller.environment.CLOUDFLARE_QUEUE_TOKEN_FILE, undefined);
 
     const lock = JSON.parse(readFileSync(join(bundleDirectory, "bundle.lock.json"), "utf8"));
+    assert.equal(controller.image, lock.images.runtime.reference);
     assert.match(lock.images.piWorker.reference, /^cyanautomation\/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}$/);
     assert.deepEqual(lock.images.piWorker.platforms, ["linux/amd64", "linux/arm64"]);
     assert.equal(lock.execution.enabled, false);

@@ -22,6 +22,7 @@ use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const RUN_ID: &str = "f8a0c4c5-d628-7b93-a7cf-4b4629a28853";
+const PI_RELEASE_IMAGE: &str = include_str!("../src/pi-worker-release-image.txt");
 const SYNTHETIC_IMAGE: &str = "ghcr.io/cyanautomation/rusty-fossil-synthetic-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TEST_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/somatic";
 const TEST_GIT_REF: &str = "main";
@@ -46,10 +47,7 @@ fn pi_launch_profile(runtime_limit_ms: i64) -> ContainerLaunchProfile {
     ContainerLaunchProfile {
         workload_kind: fossil_storage::WorkloadKind::PiCodingV1,
         workload_version: 1,
-        image_identity: format!(
-            "ghcr.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
-            "c".repeat(64)
-        ),
+        image_identity: PI_RELEASE_IMAGE.trim_end_matches('\n').to_owned(),
         profile_version: "pi-coding-v1".to_owned(),
         effective_policy_json: r#"{"cpu_millicores":1000,"memory_mib":1024}"#.to_owned(),
         runtime_limit_ms,
@@ -990,9 +988,14 @@ async fn pi_launch_rejects_nonpilot_descriptor_and_mismatched_git_identity() {
     bad_repository.repository_url = Some("https://user:secret@example.com/repo".to_owned());
     let mut bad_image = pi_launch_profile(7_200_000);
     bad_image.image_identity = format!("docker.io/untrusted/pi-worker@sha256:{}", "c".repeat(64));
+    let mut wrong_digest = pi_launch_profile(7_200_000);
+    wrong_digest.image_identity = format!(
+        "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
+        "c".repeat(64)
+    );
     let mut noncanonical_image_digest = pi_launch_profile(7_200_000);
     noncanonical_image_digest.image_identity = format!(
-        "ghcr.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
+        "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
         "C".repeat(64)
     );
     let too_long_for_soyuz = pi_launch_profile(7_200_001);
@@ -1003,6 +1006,7 @@ async fn pi_launch_rejects_nonpilot_descriptor_and_mismatched_git_identity() {
         bad_workspace,
         bad_repository,
         bad_image,
+        wrong_digest,
         noncanonical_image_digest,
         too_long_for_soyuz,
     ] {
