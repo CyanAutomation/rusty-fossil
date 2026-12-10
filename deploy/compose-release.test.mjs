@@ -103,6 +103,15 @@ function readEnv(file, key) {
   return value;
 }
 
+const unusableSoyuzTokenFiles = [
+  ["empty token", Buffer.alloc(0)],
+  ["whitespace-only token", Buffer.from(" \t\r\n")],
+  ["token with internal ASCII whitespace", Buffer.from("never-print-this-soyuz-token value")],
+  ["token with internal Unicode whitespace", Buffer.from("never-print-this-soyuz-token\u00a0value")],
+  ["token exceeding the runtime byte limit", Buffer.from(`never-print-this-soyuz-token${"x".repeat(4097 - "never-print-this-soyuz-token".length)}`)],
+  ["invalid UTF-8 token", Buffer.concat([Buffer.from("never-print-this-soyuz-token"), Buffer.from([0xff])])],
+];
+
 test("read-only preflight reports every missing Soyuz input without writing", () => {
   const f = fixture();
   try {
@@ -115,6 +124,126 @@ test("read-only preflight reports every missing Soyuz input without writing", ()
     assert.equal(existsSync(join(f.home, "secrets")), false, "preflight must not create secrets");
     const calls = existsSync(f.log) ? readFileSync(f.log, "utf8") : "";
     assert.doesNotMatch(calls, /pull| up |restart|down|prune/, "preflight must be read-only");
+  } finally {
+    f.cleanup();
+  }
+});
+
+for (const [description, contents] of unusableSoyuzTokenFiles) {
+  test(`preflight rejects ${description} without exposing it or starting containers`, () => {
+    const f = fixture();
+    try {
+      const install = runRelease(
+        f,
+        "install",
+        "--soyuz-endpoint",
+        "https://soyuz.example.test",
+        "--worker-id",
+        "test-worker-1",
+        "--credential-file",
+        f.credential,
+      );
+      assert.equal(install.status, 0, install.stderr || install.stdout);
+
+      chmodSync(f.credential, 0o600);
+      writeFileSync(f.credential, contents);
+      chmodSync(f.credential, 0o400);
+      const envFile = join(f.dataDirectory, ".env");
+      const envBefore = readFileSync(envFile, "utf8");
+      const ipcFile = join(f.home, "secrets/fossil_supervisor_ipc_token");
+      const ipcBefore = readFileSync(ipcFile);
+      writeFileSync(f.log, "");
+
+      const result = runRelease(f, "preflight");
+      const output = `${result.stdout}${result.stderr}`;
+      assert.equal(result.status, 2, output);
+      assert.match(output, /INVALID SOYUZ_WORKER_API_TOKEN_HOST_FILE/);
+      assert.doesNotMatch(output, /never-print-this-soyuz-token/);
+      assert.equal(readFileSync(envFile, "utf8"), envBefore);
+      assert.deepEqual(readFileSync(ipcFile), ipcBefore);
+      const calls = readFileSync(f.log, "utf8");
+      assert.doesNotMatch(calls, /compose .*\b(pull|up|restart|down)\b/);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  test(`fresh install rejects ${description} before writing host state or starting containers`, () => {
+    const f = fixture();
+    try {
+      chmodSync(f.credential, 0o600);
+      writeFileSync(f.credential, contents);
+      chmodSync(f.credential, 0o400);
+
+      const result = runRelease(
+        f,
+        "install",
+        "--soyuz-endpoint",
+        "https://soyuz.example.test",
+        "--worker-id",
+        "test-worker-1",
+        "--credential-file",
+        f.credential,
+      );
+      const output = `${result.stdout}${result.stderr}`;
+      assert.notEqual(result.status, 0, output);
+      assert.match(output, /SOYUZ_WORKER_API_TOKEN_HOST_FILE/);
+      assert.doesNotMatch(output, /never-print-this-soyuz-token/);
+      assert.equal(existsSync(f.dataDirectory), false);
+      assert.equal(existsSync(join(f.home, "secrets")), false);
+      assert.equal(existsSync(f.log), false, "invalid credentials must be rejected before Docker is called");
+    } finally {
+      f.cleanup();
+    }
+  });
+}
+
+test("install accepts valid UTF-8 tokens with only runtime-trimmable edge whitespace", () => {
+  const f = fixture();
+  try {
+    const token = "\u00a0valid-soyuz-token\u2003";
+    chmodSync(f.credential, 0o600);
+    writeFileSync(f.credential, token);
+    chmodSync(f.credential, 0o400);
+
+    const result = runRelease(
+      f,
+      "install",
+      "--soyuz-endpoint",
+      "https://soyuz.example.test",
+      "--worker-id",
+      "test-worker-1",
+      "--credential-file",
+      f.credential,
+    );
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, /valid-soyuz-token/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("install accepts a token file at the runtime's 4096-byte limit", () => {
+  const f = fixture();
+  try {
+    const token = `${"x".repeat(4095)}\n`;
+    assert.equal(Buffer.byteLength(token), 4096);
+    chmodSync(f.credential, 0o600);
+    writeFileSync(f.credential, token);
+    chmodSync(f.credential, 0o400);
+
+    const result = runRelease(
+      f,
+      "install",
+      "--soyuz-endpoint",
+      "https://soyuz.example.test",
+      "--worker-id",
+      "test-worker-1",
+      "--credential-file",
+      f.credential,
+    );
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, /x{80}/);
   } finally {
     f.cleanup();
   }
@@ -183,6 +312,8 @@ test("bundle Compose pins the runtime, pauses Queue, disables execution, and con
 
     const lock = JSON.parse(readFileSync(join(bundleDirectory, "bundle.lock.json"), "utf8"));
     assert.equal(controller.image, lock.images.runtime.reference);
+    const releaseVersion = readFileSync(join(bundleDirectory, "release.version"), "utf8").trim();
+    assert.equal(lock.bundleVersion, releaseVersion, "the bundle lock must identify the exact release version");
     assert.match(lock.images.piWorker.reference, /^cyanautomation\/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}$/);
     assert.deepEqual(lock.images.piWorker.platforms, ["linux/amd64", "linux/arm64"]);
     assert.equal(lock.execution.enabled, false);
@@ -313,7 +444,7 @@ test("install, rerun, status, restart, compatible upgrade, and rollback preserve
 
     const compatibleBundle = join(f.root, "v1.0.1");
     cpSync(bundleDirectory, compatibleBundle, { recursive: true });
-    writeFileSync(join(compatibleBundle, "release.version"), "1.0.1\n");
+    writeFileSync(join(compatibleBundle, "release.version"), "1.0.2\n");
     const upgrade = runRelease(f, "upgrade", "--bundle", compatibleBundle);
     assert.equal(upgrade.status, 0, upgrade.stderr || upgrade.stdout);
     assert.equal(readFileSync(join(f.dataDirectory, "active-release"), "utf8").trim(), realpathSync(compatibleBundle));

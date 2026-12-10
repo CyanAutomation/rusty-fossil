@@ -1,11 +1,11 @@
-# Workerless Compose release bundle 1.0.0
+# Workerless Compose release bundle 1.0.1
 
 This directory is a self-contained, versioned Compose bundle. Copy this directory to the target host; it does not need the Rusty Fossil source tree, Rust or Node.js, or a local image build. The controller and supervisor use the same published runtime image pinned by OCI index digest in `compose.yaml`. The Pi worker digest and provenance are recorded in `bundle.lock.json`, but the worker is not pulled or started by this bundle.
 
 ## Host requirements
 
 - Linux on AMD64 or ARM64 with a local Docker Engine and Docker Compose plugin. The Engine must expose memory, CPU quota, PID limits, and the default seccomp profile required by the supervisor.
-- Bash, `curl`, and standard Unix utilities used by `fossil-release.sh`.
+- Bash, `curl`, and standard Unix utilities used by `fossil-release.sh`, including `awk` and `od` for bounded credential validation.
 - One approved Soyuz HTTPS origin, the registered worker identity, and a credential file on the host with mode `0400` or `0600`.
 
 SELinux-enforcing hosts are not validated by this release and are outside its supported host profile until the supervisor's Docker socket access is tested under the host policy. The bundle does not relabel the host Docker socket.
@@ -21,6 +21,8 @@ Run the read-only preflight first. It reports all missing Soyuz inputs and host 
 ```sh
 ./fossil-release.sh preflight
 ```
+
+Preflight reads the Soyuz credential without displaying it. The file must be valid UTF-8, no larger than 4096 bytes, contain a non-empty value after trimming edge whitespace, and have no whitespace within the resulting token. These checks match the runtime validator and reject unusable credentials before any image pull or container start.
 
 Install using the three operator-provided values:
 
@@ -50,6 +52,6 @@ Upgrade and rollback require identical `state-format` files. Back up the state d
 
 ## Execution readiness
 
-This release does not enable coding execution. The published Pi worker digest is hosted on Docker Hub while the trusted worker gate currently accepts the GHCR repository. The shipped Pi image also has no Git executable, and the runtime still needs trusted Git metadata and per-run workspace ownership validation before Pi execution can be ready. These blockers are documented without changing the trusted manifest. See [the test evidence](../../../docs/COMPOSE-RELEASE-V1-TEST-EVIDENCE.md).
+This release does not enable coding execution. Its pinned runtime approves the exact Docker Hub Pi worker digest recorded in `bundle.lock.json`; the worker remains out of the workerless install. The published Pi image has no Git executable, and execution still needs trusted Git metadata and per-run workspace ownership validation. See [the test evidence](../../../docs/COMPOSE-RELEASE-V1-TEST-EVIDENCE.md).
 
 The requested target is under ten minutes of hands-on setup, excluding image downloads. That time target has not been measured on a clean host.
