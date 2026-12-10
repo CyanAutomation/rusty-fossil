@@ -86,6 +86,26 @@ test("Pi npm audit fails closed in CI and release preflight", () => {
 
 test("Pi release is main-only, gated, separately tagged and digest-verified", () => checkRelease(release));
 
+test("the compiled Pi approval matches the reviewed Docker Hub worker artifact", () => {
+  const sourcePin = readFileSync(
+    new URL("../../crates/fossil-storage/src/pi-worker-release-image.txt", import.meta.url),
+    "utf8",
+  );
+  const inventory = JSON.parse(
+    readFileSync(new URL("../../deploy/compose/v1/bundle.lock.json", import.meta.url), "utf8"),
+  );
+  const worker = inventory.images.piWorker;
+  const publish = release.jobs["publish-worker"].steps.find(step => step.id === "meta");
+  const repository = `docker.io/${publish.with.images}`;
+  assert.match(sourcePin, /^docker\.io\/cyanautomation\/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}\n$/);
+  assert.equal(sourcePin, `docker.io/${worker.reference}\n`);
+  assert.equal(worker.publishedRepository, repository);
+  assert.equal(worker.sourceCommit, inventory.sourceCommit);
+  assert.deepEqual(worker.platforms, ["linux/amd64", "linux/arm64"]);
+  assert.equal(worker.executionEnabled, false, "v1 is a workerless release, not the post-policy runtime");
+});
+
+
 test("equivalent YAML formatting and reordered jobs preserve the release contract", () => {
   const reordered = structuredClone(release);
   reordered.jobs = { "publish-worker": reordered.jobs["publish-worker"], preflight: reordered.jobs.preflight };
