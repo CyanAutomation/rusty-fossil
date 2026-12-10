@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "bundleVersion": "1.0.1",
   "stateFormat": "rusty-fossil-sqlite-v8",
-  "sourceCommit": "45ecd314b24680211a50ad50fa1cfbd14b862393",
+  "sourceCommit": "bb32a4c9063a4f13e7f40e1a73271a0d417f231b",
   "images": {
     "runtime": {
       "reference": "cyanautomation/rusty-fossil@sha256:d100c9af343fa418aac9235665f432441779a974a9f9be3858e095a7b517a1d3",
