@@ -630,6 +630,60 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
+    #[cfg(unix)]
+    fn prepare_fixture_workspace(root: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn prepare_git_metadata(path: &std::path::Path) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let child = entry.unwrap().path();
+                let metadata = std::fs::symlink_metadata(&child).unwrap();
+                assert!(!metadata.file_type().is_symlink());
+                if metadata.is_dir() {
+                    prepare_git_metadata(&child);
+                    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o550))
+                        .unwrap();
+                } else {
+                    assert!(metadata.is_file());
+                    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o440))
+                        .unwrap();
+                }
+            }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o550)).unwrap();
+        }
+
+        fn prepare_checkout(path: &std::path::Path, root: &std::path::Path) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let child = entry.unwrap().path();
+                let metadata = std::fs::symlink_metadata(&child).unwrap();
+                assert!(!metadata.file_type().is_symlink());
+                if path == root && child.file_name().is_some_and(|name| name == ".git") {
+                    assert!(metadata.is_dir());
+                    prepare_git_metadata(&child);
+                } else if metadata.is_dir() {
+                    prepare_checkout(&child, root);
+                    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o2770))
+                        .unwrap();
+                } else {
+                    assert!(metadata.is_file());
+                    let mode = if metadata.permissions().mode() & 0o111 != 0 {
+                        0o770
+                    } else {
+                        0o660
+                    };
+                    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(mode))
+                        .unwrap();
+                }
+            }
+        }
+
+        prepare_checkout(root, root);
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o2770)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn prepare_fixture_workspace(_root: &std::path::Path) {}
+
     fn v7(value: &str) -> Uuid {
         Uuid::parse_str(value).unwrap()
     }
@@ -710,6 +764,7 @@ mod tests {
         std::fs::write(workspace_path.join("README.md"), "Hello, world!\n").unwrap();
         std::fs::write(workspace_path.join("docs/guide.md"), "Updated guide.\n").unwrap();
         std::fs::remove_file(workspace_path.join("obsolete.txt")).unwrap();
+        prepare_fixture_workspace(&workspace_path);
         let workspace = policy
             .restore_prepared_workspace(identity, REPOSITORY_URL, "main", &base_sha)
             .await
@@ -792,6 +847,7 @@ mod tests {
             &["config", "--local", "remote.origin.url", REPOSITORY_URL],
         );
         std::fs::write(workspace_path.join("README.md"), "Updated text.\n").unwrap();
+        prepare_fixture_workspace(&workspace_path);
         let workspace = policy
             .restore_prepared_workspace(identity, REPOSITORY_URL, "main", &base_sha)
             .await

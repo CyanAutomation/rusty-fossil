@@ -215,8 +215,10 @@ test("pins a multiarch Node image and runs the worker without root", async () =>
   assert.match(dockerfile, /^FROM node:26-bookworm-slim@sha256:[a-f0-9]{64} AS worker$/m);
   assert.match(dockerfile, /^USER 65532:65532$/m);
   assert.match(dockerfile, /npm ci --omit=dev/);
-  assert.doesNotMatch(dockerfile, /apt-get/);
-  assert.doesNotMatch(dockerfile, /\bgit\b/);
+  assert.match(dockerfile, /apt-get install --no-install-recommends -y git/);
+  assert.match(dockerfile, /rm -rf \/var\/lib\/apt\/lists/);
+  assert.match(dockerfile, /git --version/);
+  assert.doesNotMatch(dockerfile, /apt-get (?:upgrade|dist-upgrade)/);
   assert.match(dockerfile, /mkdir -p [^\n]*\/run\/fossil/);
   assert.match(dockerfile, /touch \/run\/fossil\/task-prompt\.txt/);
   assert.match(dockerfile, /\/run\/fossil\/gateway-token/);
