@@ -96,6 +96,78 @@ private_regular_file() {
   esac
 }
 
+valid_runtime_secret_file() {
+  local path="$1" label="$2"
+
+  # Mirror crates/rusty-fossil/src/config.rs without placing secret contents in
+  # shell output: bounded UTF-8, trim Unicode whitespace at the edges, require
+  # a non-empty value, and reject whitespace inside the resulting token.
+  if ! od -An -v -tu1 -N 4097 "$path" 2>/dev/null | awk '
+    function is_whitespace(cp) {
+      return (cp >= 9 && cp <= 13) || cp == 32 || cp == 133 || cp == 160 || cp == 5760 ||
+        (cp >= 8192 && cp <= 8202) || cp == 8232 || cp == 8233 || cp == 8239 ||
+        cp == 8287 || cp == 12288
+    }
+    function accept_codepoint(cp) {
+      if (is_whitespace(cp)) {
+        if (seen_token) trailing_whitespace = 1
+      } else {
+        if (trailing_whitespace) valid = 0
+        seen_token = 1
+      }
+    }
+    BEGIN { valid = 1; byte_count = 0; remaining = 0 }
+    {
+      for (i = 1; i <= NF; i++) {
+        byte = $i + 0
+        byte_count++
+        if (byte_count > 4096) { valid = 0; continue }
+
+        if (remaining == 0) {
+          if (byte <= 127) {
+            accept_codepoint(byte)
+          } else if (byte >= 194 && byte <= 223) {
+            codepoint = byte % 32
+            remaining = 1
+            first_min = 128
+            first_max = 191
+            first_continuation = 1
+          } else if (byte >= 224 && byte <= 239) {
+            codepoint = byte % 16
+            remaining = 2
+            first_min = byte == 224 ? 160 : 128
+            first_max = byte == 237 ? 159 : 191
+            first_continuation = 1
+          } else if (byte >= 240 && byte <= 244) {
+            codepoint = byte % 8
+            remaining = 3
+            first_min = byte == 240 ? 144 : 128
+            first_max = byte == 244 ? 143 : 191
+            first_continuation = 1
+          } else {
+            valid = 0
+          }
+        } else {
+          if (first_continuation) {
+            if (byte < first_min || byte > first_max) valid = 0
+            first_continuation = 0
+          } else if (byte < 128 || byte > 191) {
+            valid = 0
+          }
+          codepoint = codepoint * 64 + (byte % 64)
+          remaining--
+          if (remaining == 0) accept_codepoint(codepoint)
+        }
+      }
+    }
+    END { if (!valid || byte_count == 0 || byte_count > 4096 || remaining != 0 || !seen_token) exit 1 }
+  '; then
+    printf 'INVALID %s: contents must be valid UTF-8, at most 4096 bytes, non-empty after trimming, and contain no internal whitespace\n' "$label"
+    return 1
+  fi
+  return 0
+}
+
 valid_endpoint() {
   [[ "$1" =~ ^https://[^/@?#[:space:]]+/?$ && "$1" != *\'* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]
 }
@@ -138,6 +210,8 @@ preflight() {
       printf 'INVALID SOYUZ_WORKER_API_TOKEN_HOST_FILE: use an absolute file path\n'
       missing=$((missing + 1))
     elif ! private_regular_file "$token_file" SOYUZ_WORKER_API_TOKEN_HOST_FILE; then
+      missing=$((missing + 1))
+    elif ! valid_runtime_secret_file "$token_file" SOYUZ_WORKER_API_TOKEN_HOST_FILE; then
       missing=$((missing + 1))
     fi
   fi
@@ -312,6 +386,7 @@ install_bundle() {
     [[ "$token_file" == /* ]] || fail "--credential-file must be an absolute file path"
     [[ "$token_file" != *\'* && "$token_file" != *$'\n'* && "$token_file" != *$'\r'* ]] || fail "--credential-file contains unsupported quote or line-break characters"
     private_regular_file "$token_file" SOYUZ_WORKER_API_TOKEN_HOST_FILE || fail "provide a private Soyuz token file with mode 0400 or 0600"
+    valid_runtime_secret_file "$token_file" SOYUZ_WORKER_API_TOKEN_HOST_FILE || fail "provide a usable Soyuz token file"
     (umask 077; mkdir -p "$DATA_DIR")
     DATA_DIR="$(cd -- "$DATA_DIR" && pwd -P)"
     ENV_FILE="${DATA_DIR%/}/.env"

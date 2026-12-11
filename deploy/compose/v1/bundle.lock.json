@@ -1,15 +1,15 @@
 {
   "formatVersion": 1,
-  "bundleVersion": "1.0.0",
+  "bundleVersion": "1.0.1",
   "stateFormat": "rusty-fossil-sqlite-v8",
   "sourceCommit": "bb32a4c9063a4f13e7f40e1a73271a0d417f231b",
   "images": {
     "runtime": {
-      "reference": "cyanautomation/rusty-fossil@sha256:52f586d868a13a236060aa26f3b73455197a0b21a1fb1b1f5cd8f2c83e270fe4",
-      "sourceCommit": "bb32a4c9063a4f13e7f40e1a73271a0d417f231b",
-      "publishedAt": "2026-12-09T08:34:09Z",
-      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/48261998047",
-      "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/148157928505",
+      "reference": "cyanautomation/rusty-fossil@sha256:d100c9af343fa418aac9235665f432441779a974a9f9be3858e095a7b517a1d3",
+      "sourceCommit": "45ecd314b24680211a50ad50fa1cfbd14b862393",
+      "publishedAt": "2026-12-10T00:44:29Z",
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/48436358861",
+      "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/148776108608",
       "platforms": ["linux/amd64", "linux/arm64"],
       "digestKind": "multi-platform OCI index"
     },
@@ -21,7 +21,7 @@
       "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/148158091122",
       "platforms": ["linux/amd64", "linux/arm64"],
       "arm64Check": "Published image ran the locked ws 8.23.1 dependency check under linux/arm64 QEMU in the successful release workflow.",
-      "trustedRepository": "ghcr.io/cyanautomation/rusty-fossil-pi-worker",
+      "trustedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
       "publishedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
       "executionEnabled": false
     }
@@ -35,7 +35,7 @@
     "dockerSocketMountedBy": ["fossil-supervisord"]
   },
   "knownExecutionBlockers": [
-    "The current trusted Pi image gate accepts ghcr.io/cyanautomation/rusty-fossil-pi-worker, but the published digest above is under docker.io/cyanautomation/rusty-fossil-pi-worker. The gate is unchanged.",
-    "The Pi worker image contains Node and Pi but no Git executable; the worker workspace also requires trusted Git metadata and ownership validation before execution can be ready."
+    "The runtime published from main 45ecd31 trusts the earlier Docker Hub Pi index sha256:794776dcb1abbb93c05f9182baf187408217337cefbf9e497f4c85c31d5f0ddd. The newer Pi index sha256:57075e0b0cc0994ac2981e875d3bd6a66ea68baa2c4cfbddba13206c9eae9b5d is not accepted by that runtime and must not be substituted until the source pin and runtime are paired in a reviewed release.",
+    "The trusted Pi image has no Git executable; execution also requires trusted Git metadata and per-run workspace ownership validation."
   ]
 }
