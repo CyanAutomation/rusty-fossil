@@ -69,11 +69,14 @@ function checkRelease(release) {
   assert.equal(build.with.push, true);
   assert.equal(build.with.sbom, true);
   assert.equal(build.with.provenance, "mode=max");
-  const verify = publish.steps.find(step => step.name === "Verify the published dependency on both platforms");
+  const verify = publish.steps.find(step => step.name === "Verify the published worker runtime on both platforms");
   assert.equal(verify.env.IMAGE_DIGEST, "${{ steps.build.outputs.digest }}");
   for (const required of ["docker run", "--network none", "--read-only", "--cap-drop ALL", "/opt/pi/node_modules/ws/package.json", "GITHUB_STEP_SUMMARY"]) {
     assert.ok(verify.run.includes(required), `missing digest verification: ${required}`);
   }
+  assert.match(verify.run, /--entrypoint git \"\$image\" --version/);
+  assert.match(verify.run, /linux\/amd64/);
+  assert.match(verify.run, /linux\/arm64/);
 }
 
 const ci = workflow(readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"));
@@ -85,6 +88,21 @@ test("Pi npm audit fails closed in CI and release preflight", () => {
 });
 
 test("Pi release is main-only, gated, separately tagged and digest-verified", () => checkRelease(release));
+
+test("Pi worker image includes Git for repository-aware editing", () => {
+  const dockerfile = readFileSync(
+    new URL("./Dockerfile.pi-worker", import.meta.url),
+    "utf8",
+  );
+  assert.match(dockerfile, /apt-get install --no-install-recommends -y git/);
+  assert.match(dockerfile, /git --version/);
+  assert.match(dockerfile, /GIT_OPTIONAL_LOCKS=0/);
+});
+
+test("Pi worker applies the shared-workspace umask before starting Pi", () => {
+  const worker = readFileSync(new URL("./worker.mjs", import.meta.url), "utf8");
+  assert.match(worker, /async function main\(\) \{\s*process\.umask\(0o007\);/);
+});
 
 test("the compiled Pi approval matches the reviewed Docker Hub worker artifact", () => {
   const sourcePin = readFileSync(

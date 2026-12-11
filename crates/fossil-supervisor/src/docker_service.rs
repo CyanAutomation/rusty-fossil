@@ -373,7 +373,8 @@ impl DockerSupervisor {
         if request.repo_url.as_str() != TEST_PI_FIXTURE_REPOSITORY_URL
             || request.git_ref != "main"
             || request.task_mode != TaskMode::Patch
-            || request.publish_mode != PublishMode::Pr
+            || (request.publish_mode != PublishMode::Pr
+                && request.publish_mode != PublishMode::None)
             || request.task_prompt.as_deref() != Some(fixture.task_prompt.as_str())
         {
             return Err(SupervisorError::AuthorizationRejected);
@@ -552,6 +553,15 @@ impl DockerSupervisor {
         let limits = self.config.limits();
         let memory = (limits.memory_mib * 1024 * 1024) as i64;
         let nano_cpus = (limits.cpu_millicores * 1_000_000) as i64;
+        let group_add_ok = if expected_host
+            .group_add
+            .as_ref()
+            .is_some_and(|groups| !groups.is_empty())
+        {
+            host.group_add == expected_host.group_add
+        } else {
+            host.group_add.as_ref().is_none_or(Vec::is_empty)
+        };
         #[cfg(feature = "test-support")]
         let environment_ok = if launch.workload_kind == WorkloadKind::PiCodingV1 {
             self.config.pi_fixture().is_some_and(|fixture| {
@@ -602,7 +612,7 @@ impl DockerSupervisor {
             && host.volumes_from.as_ref().is_none_or(Vec::is_empty)
             && host.extra_hosts.as_ref().is_none_or(Vec::is_empty)
             && host.links.as_ref().is_none_or(Vec::is_empty)
-            && host.group_add.as_ref().is_none_or(Vec::is_empty)
+            && group_add_ok
             && host.port_bindings.as_ref().is_none_or(HashMap::is_empty)
             && host.publish_all_ports != Some(true)
             && host.log_config.as_ref().is_some_and(|logging| {
@@ -2067,6 +2077,7 @@ fn pi_worker_environment_matches(env: Option<&[String]>, model: &str) -> bool {
         ),
         ("NODE_VERSION", "26.13.0"),
         ("HOME", "/tmp/pi-home"),
+        ("GIT_OPTIONAL_LOCKS", "0"),
         ("PI_CODING_AGENT_DIR", "/tmp/pi-agent"),
         ("PI_SKIP_VERSION_CHECK", "1"),
         ("PI_TELEMETRY", "0"),
@@ -2240,6 +2251,7 @@ mod tests {
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
             "NODE_VERSION=26.13.0".to_owned(),
             "HOME=/tmp/pi-home".to_owned(),
+            "GIT_OPTIONAL_LOCKS=0".to_owned(),
             "PI_CODING_AGENT_DIR=/tmp/pi-agent".to_owned(),
             "PI_SKIP_VERSION_CHECK=1".to_owned(),
             "PI_TELEMETRY=0".to_owned(),

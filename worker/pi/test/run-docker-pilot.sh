@@ -3,7 +3,8 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$root"
-project="rustyfossilpilot"
+fixture_instance_id="$(openssl rand -hex 16)"
+project="rustyfossilpilot-${fixture_instance_id:0:12}"
 secret_dir="$(mktemp -d "${TMPDIR:-/tmp}/rusty-fossil-pi-pilot.XXXXXX")"
 summary_file="$(mktemp "${TMPDIR:-/tmp}/rusty-fossil-pi-summary.XXXXXX")"
 compose=(docker compose --project-name "$project" --project-directory "$root" -f "$root/docker-compose.pi-pilot-test.yml")
@@ -14,7 +15,6 @@ outcomes=()
 worker_image_id=unavailable
 gateway_image_id=unavailable
 mock_image_id=unavailable
-fixture_instance_id="$(openssl rand -hex 16)"
 
 docker_socket_default="${HOME}/.docker/run/docker.sock"
 if [[ -S /var/run/docker.sock ]]; then
@@ -82,6 +82,12 @@ cleanup() {
   set +e
   if [[ $status -ne 0 ]]; then
     "${compose[@]}" logs --no-color >&2 || true
+    if [[ -n "${FOSSIL_PI_PILOT_INSTANCE_ID:-}" ]]; then
+      while IFS= read -r container_id; do
+        [[ -n "$container_id" ]] || continue
+        docker logs --tail 100 "$container_id" >&2 || true
+      done < <(docker ps -aq --filter "label=io.rusty-fossil.test-pilot-instance=$FOSSIL_PI_PILOT_INSTANCE_ID")
+    fi
   fi
 
   if [[ -n "${FOSSIL_PI_PILOT_INSTANCE_ID:-}" ]]; then
@@ -153,12 +159,33 @@ printf 'Pi worker image ID: %s\n' "$worker_image_id"
 printf 'Gateway image ID: %s\n' "$gateway_image_id"
 printf 'Mock provider image ID: %s\n' "$mock_image_id"
 
-if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker --locked -- --nocapture; then
-  outcomes+=("Trusted manifest, validation, claim-fence, failure-gate and intent replay acceptance tests: PASS")
+docker run --rm \
+  --network none \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --user 65532:65532 \
+  --entrypoint git "$worker_image_tag" --version
+
+if [[ "${PI_PILOT_TEST_CASE:-all}" == all ]]; then
+  if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker --locked -- --nocapture; then
+    outcomes+=("Local fixture contract and publication-intent simulator tests: PASS")
+  else
+    code=$?
+    outcomes+=("Local fixture contract and publication-intent simulator tests: FAIL")
+    exit "$code"
+  fi
+elif [[ "${PI_PILOT_TEST_CASE}" == approved_pi_fixture_edit_is_validated_and_cleaned_up_with_publication_off ]]; then
+  if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker --locked --no-run; then
+    outcomes+=("Publication-off fixture test binary compiled: PASS")
+  else
+    code=$?
+    outcomes+=("Publication-off fixture test binary compiled: FAIL")
+    exit "$code"
+  fi
 else
-  code=$?
-  outcomes+=("Trusted manifest, validation, claim-fence, failure-gate and intent replay acceptance tests: FAIL")
-  exit "$code"
+  printf 'Unsupported PI_PILOT_TEST_CASE: %s\n' "$PI_PILOT_TEST_CASE" >&2
+  exit 2
 fi
 
 "${compose[@]}" up --detach --wait
@@ -201,11 +228,15 @@ run_case() {
   fi
 }
 
-run_case real_pi_run_is_authorised_diffed_and_replayed_once write 32
-run_case incomplete_pi_result_fails_closed_and_cleans_up no-tool 32
-run_case cancellation_stops_the_real_pi_worker_and_cleans_up hold 32
-run_case broker_outage_fails_closed_and_cleans_up write 32
-run_case fixture_budget_exhaustion_fails_closed_and_cleans_up write 1
+if [[ "${PI_PILOT_TEST_CASE:-all}" == all ]]; then
+  run_case real_pi_run_is_authorised_diffed_and_replayed_once write 32
+  run_case incomplete_pi_result_fails_closed_and_cleans_up no-tool 32
+  run_case cancellation_stops_the_real_pi_worker_and_cleans_up hold 32
+  run_case broker_outage_fails_closed_and_cleans_up write 32
+  run_case fixture_budget_exhaustion_fails_closed_and_cleans_up write 1
+else
+  run_case "$PI_PILOT_TEST_CASE" write 32
+fi
 
 if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker denied_authorisation_never_claims_or_launches -- --nocapture; then
   outcomes+=("\`denied_authorisation_never_claims_or_launches\`: PASS")

@@ -284,6 +284,7 @@ async function runPi(prompt, model) {
 }
 
 async function main() {
+  process.umask(0o007);
   let prompt;
   try {
     prompt = await readTaskPromptFile();

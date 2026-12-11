@@ -13,12 +13,17 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
 FROM node:26-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68 AS worker
 
 ENV HOME=/tmp/pi-home \
+    GIT_OPTIONAL_LOCKS=0 \
     PI_CODING_AGENT_DIR=/tmp/pi-agent \
     PI_SKIP_VERSION_CHECK=1 \
     PI_TELEMETRY=0 \
     TMPDIR=/tmp
 
-RUN mkdir -p /opt/worker /workspace /tmp/pi-home /tmp/pi-agent /run/fossil \
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y git \
+    && rm -rf /var/lib/apt/lists/* \
+    && git --version \
+    && mkdir -p /opt/worker /workspace /tmp/pi-home /tmp/pi-agent /run/fossil \
     && touch /run/fossil/task-prompt.txt /run/fossil/gateway-token /run/fossil/gateway-ca.pem \
     && chmod 0444 /run/fossil/task-prompt.txt /run/fossil/gateway-token /run/fossil/gateway-ca.pem \
     && chown -R 65532:65532 /workspace /tmp/pi-home /tmp/pi-agent /run/fossil
