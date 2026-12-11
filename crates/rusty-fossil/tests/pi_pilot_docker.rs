@@ -134,16 +134,20 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        Self::build(false).await
+        Self::build(false, PublishMode::Pr).await
     }
 
     async fn new_with_publication_barrier() -> Self {
-        Self::build(true).await
+        Self::build(true, PublishMode::Pr).await
     }
 
-    async fn build(with_publication_barrier: bool) -> Self {
+    async fn new_without_publication() -> Self {
+        Self::build(false, PublishMode::None).await
+    }
+
+    async fn build(with_publication_barrier: bool, publish_mode: PublishMode) -> Self {
         let run_id = RunId::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
-        let message = queue_message(run_id);
+        let message = queue_message_with_publish_mode(run_id, publish_mode.clone());
         let request = message.decode_envelope().unwrap().request;
         let directory = tempfile::tempdir().unwrap();
         let source_repository = directory.path().join("trusted-fixture-source");
@@ -163,15 +167,17 @@ impl Harness {
         simulator
             .seed_queued_run_with_request(run_id, "pi-fixture-run", request)
             .await;
-        simulator
-            .configure_publication_policy_for_test(
-                run_id,
-                TEST_PI_FIXTURE_REPOSITORY_URL,
-                "main",
-                FIXTURE_COMMIT,
-                &["pr"],
-            )
-            .await;
+        if publish_mode == PublishMode::Pr {
+            simulator
+                .configure_publication_policy_for_test(
+                    run_id,
+                    TEST_PI_FIXTURE_REPOSITORY_URL,
+                    "main",
+                    FIXTURE_COMMIT,
+                    &["pr"],
+                )
+                .await;
+        }
         let worker_id = WorkerId::parse(WORKER_ID).unwrap();
         let soyuz_client = SoyuzClient::new(
             SoyuzClientConfig::new(
@@ -220,15 +226,18 @@ impl Harness {
         }
         let socket_path = directory.path().join("runtime/supervisor.sock");
         let client = SupervisorIpcClient::new(&socket_path, IPC_TOKEN).unwrap();
-        let coordinator = Arc::new(
-            AuthorizationCoordinator::new(
-                Arc::new(soyuz_client.clone()),
-                store.clone(),
-                worker_id.clone(),
-            )
-            .with_pi_fixture_pilot_for_test(TASK_PROMPT)
-            .with_supervisor_client(client),
+        let coordinator = AuthorizationCoordinator::new(
+            Arc::new(soyuz_client.clone()),
+            store.clone(),
+            worker_id.clone(),
         );
+        let coordinator = if publish_mode == PublishMode::None {
+            coordinator.with_pi_fixture_pilot_without_publication_for_test(TASK_PROMPT)
+        } else {
+            coordinator.with_pi_fixture_pilot_for_test(TASK_PROMPT)
+        }
+        .with_supervisor_client(client);
+        let coordinator = Arc::new(coordinator);
         let mut harness = Self {
             _directory: directory,
             simulator,
@@ -265,7 +274,7 @@ impl Harness {
             IPC_TOKEN,
             SyntheticScenario::Success,
             self.store.clone(),
-            supervisor,
+            supervisor.clone(),
         )
         .unwrap();
         let (shutdown, receiver) = watch::channel(false);
@@ -308,7 +317,18 @@ impl Harness {
                 } else if let Some(launch) = self.store.container_launch(self.run_id).unwrap()
                     && launch.state == ContainerLaunchState::ManualReviewRequired
                 {
-                    panic!("supervisor failed closed for manual review: {launch:?}");
+                    let logs = Command::new("docker")
+                        .args(["logs", &launch.container_name])
+                        .output()
+                        .map(|output| {
+                            format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&output.stdout),
+                                String::from_utf8_lossy(&output.stderr)
+                            )
+                        })
+                        .unwrap_or_else(|error| format!("docker logs unavailable: {error}"));
+                    panic!("supervisor failed closed for manual review: {launch:?}; logs={logs}");
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -828,6 +848,80 @@ fn trusted_pi_diff_and_approved_validation_fail_closed() {
         run_approved_fixture_validations(Some(&["unknown command".to_owned()]), FIXTURE_CONTENT)
             .is_err()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and the local mock-inference broker stack"]
+async fn approved_pi_fixture_edit_is_validated_and_cleaned_up_with_publication_off() {
+    let mut harness = Harness::new_without_publication().await;
+    let request = harness.message.decode_envelope().unwrap().request;
+    assert_eq!(request.publish_mode, PublishMode::None);
+    let disposition = harness.deliver().await;
+    if disposition != QueueDisposition::Acknowledge {
+        let local = harness.store.get_run(harness.run_id);
+        let launch = harness.store.container_launch(harness.run_id);
+        let workspace_entries = std::fs::read_dir(&harness.workspace_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let canonical = harness.simulator.snapshot(harness.run_id).await.unwrap();
+        panic!(
+            "publication-off fixture delivery was not acknowledged: disposition={disposition:?}, local={local:?}, launch={launch:?}, workspace_entries={workspace_entries:?}, canonical_status={:?}, claims={}, starts={}",
+            canonical.status,
+            canonical.callback_count("claim"),
+            canonical.callback_count("started")
+        );
+    }
+
+    let launch = harness
+        .wait_for_state(ContainerLaunchState::CleanupCompleted)
+        .await;
+    assert_eq!(launch.outcome_class.as_deref(), Some("pi_completed"));
+    assert_eq!(launch.resolved_commit.as_deref(), Some(FIXTURE_COMMIT));
+    assert_eq!(
+        launch.repository_url.as_deref(),
+        Some(TEST_PI_FIXTURE_REPOSITORY_URL)
+    );
+
+    let identity = WorkspaceIdentity::parse(launch.workspace_identity.as_deref().unwrap()).unwrap();
+    let policy =
+        RepositoryPolicy::new(&harness.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL]).unwrap();
+    let workspace = policy
+        .restore_prepared_workspace(
+            identity.clone(),
+            TEST_PI_FIXTURE_REPOSITORY_URL,
+            "main",
+            FIXTURE_COMMIT,
+        )
+        .await
+        .unwrap();
+    let contents = std::fs::read(workspace.path().join("README.md")).unwrap();
+    let changes = policy.inspect_changes(&workspace).await.unwrap();
+    verify_exact_fixture_changes(&changes, &contents)
+        .expect("trusted inspection accepts exactly the approved README edit");
+    assert_eq!(
+        run_approved_fixture_validations(request.validation_commands.as_deref(), &contents)
+            .unwrap(),
+        ["fixture:readme-exact-v1:passed"]
+    );
+
+    let callbacks = harness.coordinator.replay_pending_callbacks(100).await;
+    assert_eq!(
+        callbacks.delivered, 1,
+        "completion is acknowledged by Soyuz"
+    );
+    let snapshot = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(snapshot.status, SoyuzRunStatus::Completed);
+    assert_eq!(snapshot.callback_count("completed"), 1);
+    assert_eq!(snapshot.publication_evidence_count, 0);
+    assert_eq!(snapshot.eligible_publication_intent_count(), 0);
+    assert_eq!(snapshot.request_count("publication-intents"), 0);
+    assert_eq!(snapshot.request_count("publication-manifests"), 0);
+
+    let docker = docker(&harness.docker_socket).await;
+    assert_container_absent(&docker, &launch.container_name).await;
+    harness.cleanup_workspace(&launch).await;
+    harness.stop_ipc().await;
 }
 
 #[tokio::test]
@@ -1618,6 +1712,25 @@ fn queue_message(run_id: RunId) -> CloudflareQueueMessage {
 }
 
 fn queue_message_with_repository(run_id: RunId, repository: &str) -> CloudflareQueueMessage {
+    queue_message_with_publish_mode_for_repository(run_id, repository, PublishMode::Pr)
+}
+
+fn queue_message_with_publish_mode(
+    run_id: RunId,
+    publish_mode: PublishMode,
+) -> CloudflareQueueMessage {
+    queue_message_with_publish_mode_for_repository(
+        run_id,
+        TEST_PI_FIXTURE_REPOSITORY_URL,
+        publish_mode,
+    )
+}
+
+fn queue_message_with_publish_mode_for_repository(
+    run_id: RunId,
+    repository: &str,
+    publish_mode: PublishMode,
+) -> CloudflareQueueMessage {
     let mut message = serde_json::from_slice::<CloudflarePullResponse>(include_bytes!(
         "../../fossil-core/tests/fixtures/cloudflare-pull-v1.json"
     ))
@@ -1633,7 +1746,7 @@ fn queue_message_with_repository(run_id: RunId, repository: &str) -> CloudflareQ
     envelope.request.repo_url = Url::parse(repository).unwrap();
     envelope.request.git_ref = "main".to_owned();
     envelope.request.task_mode = fossil_core::queue::TaskMode::Patch;
-    envelope.request.publish_mode = PublishMode::Pr;
+    envelope.request.publish_mode = publish_mode;
     envelope.request.task_prompt = Some(TASK_PROMPT.to_owned());
     envelope.request.changed_files_allowlist = Some(vec!["README.md".to_owned()]);
     envelope.request.max_diff_bytes = Some(4_096);

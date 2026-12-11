@@ -427,6 +427,7 @@ impl DockerRuntimeConfig {
                 "temporary_storage_mib": self.limits.temporary_storage_mib,
                 "user": "65532:65532",
                 "workload": "pi-coding-v1",
+                "workspace_group_id": unsafe { libc::getegid() },
                 "workspace_mount": "run-scoped-read-write",
                 "prompt_mount": "read-only",
                 "token_mount": "run-scoped-read-only",
@@ -588,19 +589,18 @@ impl DockerRuntimeConfig {
         let policy =
             RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
                 .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
-        let workspace = policy.workspace_path(&identity);
+        let (workspace, git_metadata) = policy
+            .validate_worker_mount_paths(&identity)
+            .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
         let prompt = policy.prompt_path(&identity);
         let token = fixture
             .workspace_root
             .join(format!("{}.gateway-token", identity.as_str()));
         let root = std::fs::canonicalize(&fixture.workspace_root)
             .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
-        let workspace =
-            std::fs::canonicalize(workspace).map_err(|_| DockerConfigError::UnsupportedWorkload)?;
         if workspace.parent() != Some(root.as_path()) {
             return Err(DockerConfigError::UnsupportedWorkload);
         }
-        let git_metadata = validate_readonly_directory(&workspace.join(".git"))?;
         let prompt = validate_readonly_file(&prompt)?;
         let token = validate_readonly_file(&token)?;
         let ca = validate_readonly_file(&fixture.gateway_ca_certificate)?;
@@ -670,6 +670,7 @@ impl DockerRuntimeConfig {
                 config: Some(logging_options),
             }),
             network_mode: Some(fixture.worker_network.clone()),
+            group_add: Some(vec![unsafe { libc::getegid() }.to_string()]),
             ..Default::default()
         };
         Ok(ContainerCreateBody {
@@ -703,16 +704,6 @@ fn validate_readonly_file(path: &Path) -> Result<PathBuf, DockerConfigError> {
         || !metadata.is_file()
         || metadata.permissions().mode() & 0o222 != 0
     {
-        return Err(DockerConfigError::UnsupportedWorkload);
-    }
-    std::fs::canonicalize(path).map_err(|_| DockerConfigError::UnsupportedWorkload)
-}
-
-#[cfg(feature = "test-support")]
-fn validate_readonly_directory(path: &Path) -> Result<PathBuf, DockerConfigError> {
-    let metadata =
-        std::fs::symlink_metadata(path).map_err(|_| DockerConfigError::UnsupportedWorkload)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(DockerConfigError::UnsupportedWorkload);
     }
     std::fs::canonicalize(path).map_err(|_| DockerConfigError::UnsupportedWorkload)

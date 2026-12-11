@@ -144,6 +144,8 @@ pub struct AuthorizationCoordinator {
     workload_kind: WorkloadKind,
     #[cfg(feature = "test-support")]
     pi_fixture_pilot_prompt: Option<String>,
+    #[cfg(feature = "test-support")]
+    pi_fixture_pilot_publish_mode: Option<PublishMode>,
 }
 
 impl AuthorizationCoordinator {
@@ -159,6 +161,8 @@ impl AuthorizationCoordinator {
             workload_kind: WorkloadKind::PiCodingV1,
             #[cfg(feature = "test-support")]
             pi_fixture_pilot_prompt: None,
+            #[cfg(feature = "test-support")]
+            pi_fixture_pilot_publish_mode: None,
         }
     }
 
@@ -177,6 +181,19 @@ impl AuthorizationCoordinator {
     pub fn with_pi_fixture_pilot_for_test(mut self, task_prompt: impl Into<String>) -> Self {
         self.workload_kind = WorkloadKind::PiCodingV1;
         self.pi_fixture_pilot_prompt = Some(task_prompt.into());
+        self.pi_fixture_pilot_publish_mode = Some(PublishMode::Pr);
+        self
+    }
+
+    /// Enables the same isolated Pi fixture with all publication disabled.
+    #[cfg(feature = "test-support")]
+    pub fn with_pi_fixture_pilot_without_publication_for_test(
+        mut self,
+        task_prompt: impl Into<String>,
+    ) -> Self {
+        self.workload_kind = WorkloadKind::PiCodingV1;
+        self.pi_fixture_pilot_prompt = Some(task_prompt.into());
+        self.pi_fixture_pilot_publish_mode = Some(PublishMode::None);
         self
     }
 
@@ -559,7 +576,7 @@ impl AuthorizationCoordinator {
                 request.repo_url.as_str() != fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL
                     || request.git_ref != "main"
                     || request.task_mode != TaskMode::Patch
-                    || request.publish_mode != PublishMode::Pr
+                    || Some(&request.publish_mode) != self.pi_fixture_pilot_publish_mode.as_ref()
                     || request.task_prompt.as_deref() != Some(prompt)
             })
         {

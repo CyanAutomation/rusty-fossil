@@ -78,7 +78,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           sbom: true
           provenance: mode=max
-      - name: Verify the published dependency on both platforms
+      - name: Verify the published worker runtime on both platforms
         shell: bash
         env:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
@@ -92,11 +92,15 @@ jobs:
             actual="$(docker run --rm --pull always --platform "$platform" --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint node "$image" -p "require('/opt/pi/node_modules/ws/package.json').version")"
             [[ "$actual" == "$expected" ]]
             printf '%s: ws %s verified\n' "$platform" "$actual"
+            git_version="$(docker run --rm --pull always --platform "$platform" --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint git "$image" --version)"
+            [[ "$git_version" == git\ version\ * ]]
+            printf '%s: %s verified\n' "$platform" "$git_version"
           done
           {
             printf '### Verified Pi worker image\n\n'
             printf -- '- Image: `%s`\n' "$image"
             printf -- '- Source commit: `%s`\n' "$GITHUB_SHA"
             printf -- '- Installed ws: `%s` (AMD64 and ARM64)\n' "$expected"
+            printf -- '- Git is installed (AMD64 and ARM64).\n'
             printf '\nPublication does not authorize or enable Pi execution.\n'
           } >> "$GITHUB_STEP_SUMMARY"

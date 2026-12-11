@@ -47,6 +47,7 @@ const MAX_WORKSPACE_FILES: usize = 10_000;
 const MAX_WORKSPACE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_WORKSPACE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GIT_TRANSFER_BYTES_PER_DIRECTION: usize = 128 * 1024 * 1024;
+pub const PI_WORKER_UID: u32 = 65_532;
 
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
@@ -54,6 +55,8 @@ pub enum WorkspaceError {
     InvalidWorkspaceRoot,
     #[error("workspace root permissions expose repository contents")]
     UnsafeWorkspaceRootPermissions,
+    #[error("workspace ownership does not match the Rusty Fossil service")]
+    WorkspaceOwnershipConflict,
     #[error("repository is not in the trusted allowlist")]
     RepositoryNotApproved,
     #[error("task mode is not supported by repository preparation")]
@@ -395,8 +398,12 @@ impl RepositoryPolicy {
         fs::create_dir(&staging_path)?;
         set_private_permissions(&staging_path)?;
 
-        let result = self.prepare_staging(&staging_path, resolved).await;
+        let result = self
+            .prepare_staging(&staging_path, resolved)
+            .await
+            .and_then(|()| prepare_worker_access(&staging_path));
         if let Err(error) = result {
+            let _ = make_workspace_directories_removable(&staging_path);
             let _ = remove_direct_child(&self.workspace_root, &staging_path);
             return Err(error);
         }
@@ -489,10 +496,11 @@ impl RepositoryPolicy {
             if head != resolved_commit {
                 return Err(WorkspaceError::WorkspaceIdentityConflict);
             }
-            make_fixture_checkout_writable(&staging_path)?;
+            prepare_worker_access(&staging_path)?;
             Ok(())
         })();
         if let Err(error) = result {
+            let _ = make_workspace_directories_removable(&staging_path);
             let _ = remove_direct_child(&self.workspace_root, &staging_path);
             return Err(error);
         }
@@ -584,16 +592,7 @@ impl RepositoryPolicy {
         let approved = self.authorize_repository(repository_url, authorized_git_ref)?;
         validate_commit(resolved_commit)?;
         let path = self.workspace_path(&identity);
-        let metadata = fs::symlink_metadata(&path)?;
-        let git_metadata = fs::symlink_metadata(path.join(".git"))?;
-        if metadata.file_type().is_symlink()
-            || !metadata.is_dir()
-            || path.parent() != Some(self.workspace_root.as_path())
-            || git_metadata.file_type().is_symlink()
-            || !git_metadata.is_dir()
-        {
-            return Err(WorkspaceError::UnsafeCleanupTarget);
-        }
+        let (path, _) = self.checked_worker_mount_paths(&path)?;
         let remote = self
             .git_text(
                 &path,
@@ -622,6 +621,35 @@ impl RepositoryPolicy {
         self.workspace_root.join(identity.as_str())
     }
 
+    /// Validate and return the exact workspace and read-only Git metadata
+    /// paths that may be mounted into one worker container.
+    pub fn validate_worker_mount_paths(
+        &self,
+        identity: &WorkspaceIdentity,
+    ) -> Result<(PathBuf, PathBuf), WorkspaceError> {
+        self.checked_worker_mount_paths(&self.workspace_path(identity))
+    }
+
+    fn checked_worker_mount_paths(
+        &self,
+        path: &Path,
+    ) -> Result<(PathBuf, PathBuf), WorkspaceError> {
+        if path.parent() != Some(self.workspace_root.as_path()) {
+            return Err(WorkspaceError::UnsafeCleanupTarget);
+        }
+        validate_worker_workspace_directory(path)?;
+        let git_metadata = path.join(".git");
+        validate_readonly_git_metadata(&git_metadata)?;
+        let workspace = fs::canonicalize(path)?;
+        let git_metadata = fs::canonicalize(git_metadata)?;
+        if workspace.parent() != Some(self.workspace_root.as_path())
+            || git_metadata.parent() != Some(workspace.as_path())
+        {
+            return Err(WorkspaceError::UnsafeCleanupTarget);
+        }
+        Ok((workspace, git_metadata))
+    }
+
     /// Inspect the real filesystem against the immutable base tree. This does
     /// not run `git diff` against worker-controlled files, because configured
     /// clean filters can execute arbitrary commands during diff preparation.
@@ -638,10 +666,7 @@ impl RepositoryPolicy {
             return Err(WorkspaceError::UnsafeCleanupTarget);
         }
         validate_commit(&workspace.resolved_commit)?;
-        let metadata = fs::symlink_metadata(&workspace.path)?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(WorkspaceError::UnsafeCleanupTarget);
-        }
+        self.checked_worker_mount_paths(&workspace.path)?;
         let head = self
             .git_text(
                 &workspace.path,
@@ -724,6 +749,8 @@ impl RepositoryPolicy {
     pub fn cleanup(&self, identity: &WorkspaceIdentity) -> Result<(), WorkspaceError> {
         let path = self.workspace_path(identity);
         if path_exists_no_follow(&path)? {
+            self.checked_worker_mount_paths(&path)?;
+            make_workspace_directories_removable(&path)?;
             remove_direct_child(&self.workspace_root, &path)?;
         }
         #[cfg(feature = "test-support")]
@@ -853,6 +880,7 @@ impl RepositoryPolicy {
             .run_git_output(
                 staging_path,
                 &[
+                    "--no-optional-locks".to_owned(),
                     "status".to_owned(),
                     "--porcelain=v1".to_owned(),
                     "--untracked-files=all".to_owned(),
@@ -872,16 +900,7 @@ impl RepositoryPolicy {
         path: &Path,
         resolved: &ResolvedRepository,
     ) -> Result<(), WorkspaceError> {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(WorkspaceError::UnsafeCleanupTarget);
-        }
-        if path.parent() != Some(self.workspace_root.as_path())
-            || fs::canonicalize(path.parent().ok_or(WorkspaceError::UnsafeCleanupTarget)?)?
-                != self.workspace_root
-        {
-            return Err(WorkspaceError::UnsafeCleanupTarget);
-        }
+        self.checked_worker_mount_paths(path)?;
         let remote = self
             .git_text(
                 path,
@@ -897,6 +916,7 @@ impl RepositoryPolicy {
             .run_git_output(
                 path,
                 &[
+                    "--no-optional-locks".to_owned(),
                     "status".to_owned(),
                     "--porcelain=v1".to_owned(),
                     "--untracked-files=all".to_owned(),
@@ -1302,11 +1322,183 @@ fn ensure_private_directory(path: &Path) -> Result<(), WorkspaceError> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.gid() != unsafe { libc::getegid() }
+        {
+            return Err(WorkspaceError::WorkspaceOwnershipConflict);
+        }
         if metadata.permissions().mode() & 0o077 != 0 {
             return Err(WorkspaceError::UnsafeWorkspaceRootPermissions);
         }
     }
+    Ok(())
+}
+
+fn validate_worker_workspace_directory(path: &Path) -> Result<(), WorkspaceError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(WorkspaceError::UnsafeCleanupTarget);
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.gid() != unsafe { libc::getegid() }
+    {
+        return Err(WorkspaceError::WorkspaceOwnershipConflict);
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    #[cfg(target_os = "linux")]
+    let safe_mode = mode == 0o2770;
+    #[cfg(not(target_os = "linux"))]
+    let safe_mode = mode & 0o777 == 0o770 && mode & !0o777 & !0o2000 == 0;
+    if !safe_mode {
+        return Err(WorkspaceError::WorkspaceIdentityConflict);
+    }
+    Ok(())
+}
+
+fn validate_readonly_git_metadata(root: &Path) -> Result<(), WorkspaceError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn visit(path: &Path) -> Result<(), WorkspaceError> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink()
+            || (!metadata.is_dir() && !metadata.is_file())
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.gid() != unsafe { libc::getegid() }
+        {
+            return Err(WorkspaceError::WorkspaceIdentityConflict);
+        }
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode & 0o222 != 0 || mode & 0o007 != 0 {
+            return Err(WorkspaceError::WorkspaceIdentityConflict);
+        }
+        if metadata.is_dir() {
+            if mode & 0o050 != 0o050 {
+                return Err(WorkspaceError::WorkspaceIdentityConflict);
+            }
+            for entry in fs::read_dir(path)? {
+                visit(&entry?.path())?;
+            }
+        } else if mode & 0o040 == 0 {
+            return Err(WorkspaceError::WorkspaceIdentityConflict);
+        }
+        Ok(())
+    }
+
+    let metadata = fs::symlink_metadata(root)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(WorkspaceError::UnsafeRepositoryTree);
+    }
+    visit(root)
+}
+
+fn make_workspace_directories_removable(root: &Path) -> Result<(), WorkspaceError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn visit(path: &Path) -> Result<(), WorkspaceError> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() {
+            fs::remove_file(path)?;
+            return Ok(());
+        }
+        let service_uid = unsafe { libc::geteuid() };
+        let worker_uid = PI_WORKER_UID;
+        if (!metadata.is_dir() && !metadata.is_file())
+            || !matches!(metadata.uid(), uid if uid == service_uid || uid == worker_uid)
+            || metadata.gid() != unsafe { libc::getegid() }
+        {
+            return Err(WorkspaceError::WorkspaceOwnershipConflict);
+        }
+        if metadata.is_dir() {
+            let service_owned = metadata.uid() == service_uid;
+            let mode = metadata.permissions().mode() & 0o7777;
+            if !service_owned && (mode & 0o070 != 0o070 || mode & 0o007 != 0) {
+                return Err(WorkspaceError::WorkspaceOwnershipConflict);
+            }
+            if service_owned {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            for entry in fs::read_dir(path)? {
+                visit(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    visit(root)
+}
+
+fn prepare_worker_access(root: &Path) -> Result<(), WorkspaceError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn verify_service_owned(metadata: &fs::Metadata) -> Result<(), WorkspaceError> {
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.gid() != unsafe { libc::getegid() }
+        {
+            return Err(WorkspaceError::WorkspaceOwnershipConflict);
+        }
+        if metadata.file_type().is_symlink() {
+            return Err(WorkspaceError::UnsafeRepositoryTree);
+        }
+        Ok(())
+    }
+
+    fn freeze_git(path: &Path) -> Result<(), WorkspaceError> {
+        use std::os::unix::fs::PermissionsExt;
+        for entry in fs::read_dir(path)? {
+            let child = entry?.path();
+            let metadata = fs::symlink_metadata(&child)?;
+            verify_service_owned(&metadata)?;
+            if metadata.is_dir() {
+                freeze_git(&child)?;
+                fs::set_permissions(&child, fs::Permissions::from_mode(0o550))?;
+            } else if metadata.is_file() {
+                fs::set_permissions(&child, fs::Permissions::from_mode(0o440))?;
+            } else {
+                return Err(WorkspaceError::UnsafeRepositoryTree);
+            }
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o550))?;
+        Ok(())
+    }
+
+    fn visit_checkout(path: &Path, root: &Path) -> Result<(), WorkspaceError> {
+        use std::os::unix::fs::PermissionsExt;
+        for entry in fs::read_dir(path)? {
+            let child = entry?.path();
+            let metadata = fs::symlink_metadata(&child)?;
+            verify_service_owned(&metadata)?;
+            if path == root && child.file_name().is_some_and(|name| name == ".git") {
+                if !metadata.is_dir() {
+                    return Err(WorkspaceError::UnsafeRepositoryTree);
+                }
+                freeze_git(&child)?;
+            } else if metadata.is_dir() {
+                visit_checkout(&child, root)?;
+                fs::set_permissions(&child, fs::Permissions::from_mode(0o2770))?;
+            } else if metadata.is_file() {
+                let executable = metadata.permissions().mode() & 0o111 != 0;
+                fs::set_permissions(
+                    &child,
+                    fs::Permissions::from_mode(if executable { 0o770 } else { 0o660 }),
+                )?;
+            } else {
+                return Err(WorkspaceError::UnsafeRepositoryTree);
+            }
+        }
+        Ok(())
+    }
+
+    let metadata = fs::symlink_metadata(root)?;
+    verify_service_owned(&metadata)?;
+    if !metadata.is_dir() {
+        return Err(WorkspaceError::UnsafeCleanupTarget);
+    }
+    visit_checkout(root, root)?;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o2770))?;
+    validate_worker_workspace_directory(root)?;
+    validate_readonly_git_metadata(&root.join(".git"))?;
     Ok(())
 }
 
@@ -1447,36 +1639,6 @@ fn local_git_clone(
             destination,
         ],
     )
-}
-
-#[cfg(feature = "test-support")]
-fn make_fixture_checkout_writable(root: &Path) -> Result<(), WorkspaceError> {
-    use std::os::unix::fs::PermissionsExt;
-
-    fn visit(directory: &Path) -> Result<(), WorkspaceError> {
-        for entry in fs::read_dir(directory)? {
-            let path = entry?.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() {
-                return Err(WorkspaceError::UnsafeRepositoryTree);
-            }
-            if metadata.is_dir() {
-                if path.file_name().is_some_and(|name| name == ".git") {
-                    continue;
-                }
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o777))?;
-                visit(&path)?;
-            } else if metadata.is_file() {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
-            } else {
-                return Err(WorkspaceError::UnsafeRepositoryTree);
-            }
-        }
-        Ok(())
-    }
-
-    fs::set_permissions(root, fs::Permissions::from_mode(0o777))?;
-    visit(root)
 }
 
 #[cfg(feature = "test-support")]
@@ -1898,8 +2060,9 @@ mod tests {
     use super::{
         GitConnectProxy, PILOT_REPOSITORY_URL, PreparedWorkspace, RepositoryPolicy, WorkspaceError,
         WorkspaceIdentity, allowed_connect_authority, is_public_destination,
-        parse_ls_remote_result, parse_proxy_connect_request, proxy_error_response,
-        public_git_destinations, read_bounded_output, validate_repository_tree,
+        parse_ls_remote_result, parse_proxy_connect_request, prepare_worker_access,
+        proxy_error_response, public_git_destinations, read_bounded_output,
+        validate_repository_tree,
     };
     use fossil_core::queue::SoyuzRunRequest;
     use serde_json::json;
@@ -1985,6 +2148,7 @@ mod tests {
         std::fs::remove_file(workspace.path.join("deleted.txt")).unwrap();
         std::fs::write(workspace.path.join("added.txt"), "new file\n").unwrap();
         std::fs::write(workspace.path.join("ignored.log"), "ignored but real\n").unwrap();
+        prepare_worker_access(&workspace.path).unwrap();
 
         let changes = policy.inspect_changes(&workspace).await.unwrap();
 
@@ -2040,6 +2204,7 @@ mod tests {
             ],
         );
         std::fs::write(workspace.path.join("tracked.txt"), "worker output\n").unwrap();
+        prepare_worker_access(&workspace.path).unwrap();
 
         let changes = policy.inspect_changes(&workspace).await.unwrap();
 
@@ -2067,6 +2232,7 @@ mod tests {
                 "must not publish a worker commit",
             ],
         );
+        prepare_worker_access(&workspace.path).unwrap();
 
         assert!(matches!(
             policy.inspect_changes(&workspace).await,
@@ -2088,6 +2254,7 @@ mod tests {
             &["remote", "add", "origin", PILOT_REPOSITORY_URL],
         );
         std::fs::write(workspace.path.join("tracked.txt"), "result\n").unwrap();
+        prepare_worker_access(&workspace.path).unwrap();
 
         let restored = policy
             .restore_prepared_workspace(
@@ -2491,7 +2658,7 @@ mod tests {
     #[tokio::test]
     async fn local_fixture_checkout_and_prompt_are_pinned_reusable_and_cleanable() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use std::path::Path;
         use std::process::Command;
 
@@ -2543,6 +2710,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(workspace.resolved_commit(), commit);
+        let workspace_metadata = fs::metadata(&workspace.path).unwrap();
+        let workspace_mode = workspace_metadata.permissions().mode() & 0o7777;
+        assert_eq!(workspace_mode & 0o770, 0o770);
+        assert_eq!(workspace_mode & 0o007, 0);
+        assert!(matches!(workspace_mode & !0o777, 0 | 0o2000));
+        assert_eq!(workspace_metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(workspace_metadata.gid(), unsafe { libc::getegid() });
+        assert_eq!(
+            fs::metadata(&policy.workspace_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let readme_metadata = fs::metadata(workspace.path.join("README.md")).unwrap();
+        assert_eq!(readme_metadata.permissions().mode() & 0o777, 0o660);
+        assert_eq!(readme_metadata.gid(), unsafe { libc::getegid() });
+        assert_readonly_git_metadata(&workspace.path.join(".git"));
         assert_eq!(
             git(
                 &workspace.path,
@@ -2569,9 +2755,57 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].path, "README.md");
         assert_eq!(changes[0].status, 'M');
+        assert_eq!(
+            fs::read_to_string(workspace.path.join("README.md")).unwrap(),
+            "# Pi pilot fixture\n\nUpdated by the real Pi worker.\n"
+        );
 
         policy.cleanup(&identity).unwrap();
         assert!(!policy.workspace_path(&identity).exists());
         assert!(!payload.path.exists());
+    }
+
+    #[cfg(feature = "test-support")]
+    fn assert_readonly_git_metadata(root: &std::path::Path) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        fn visit(path: &std::path::Path) {
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            let mode = metadata.permissions().mode() & 0o7777;
+            assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+            assert_eq!(metadata.gid(), unsafe { libc::getegid() });
+            assert_eq!(mode & 0o222, 0, "writable Git metadata: {}", path.display());
+            assert_eq!(
+                mode & 0o007,
+                0,
+                "world-accessible Git metadata: {}",
+                path.display()
+            );
+            if metadata.is_dir() {
+                assert_eq!(
+                    mode & 0o050,
+                    0o050,
+                    "worker cannot read Git directory: {}",
+                    path.display()
+                );
+                for entry in std::fs::read_dir(path).unwrap() {
+                    visit(&entry.unwrap().path());
+                }
+            } else {
+                assert!(
+                    metadata.is_file(),
+                    "unsupported Git metadata: {}",
+                    path.display()
+                );
+                assert_ne!(
+                    mode & 0o040,
+                    0,
+                    "worker cannot read Git file: {}",
+                    path.display()
+                );
+            }
+        }
+
+        visit(root);
     }
 }
