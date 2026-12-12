@@ -16,15 +16,27 @@ permissions:
 
 jobs:
   validate-image:
-    name: Build Rusty Fossil image
+    name: Build Rusty Fossil image (${{ matrix.platform }})
     if: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            machine: x86_64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
     steps:
       - name: Check out source
         uses: actions/checkout@v7
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+      - name: Verify native runner architecture
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: test "$(uname -m)" = "$EXPECTED_MACHINE"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -40,18 +52,33 @@ jobs:
             type=sha,prefix=sha-,format=short
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build multi-platform image without publishing
+      - name: Build native image without publishing
         uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           push: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=rusty-fossil
           sbom: true
           provenance: mode=max
+
+  validate-images:
+    name: Build Rusty Fossil image
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: validate-image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require successful AMD64 and ARM64 builds
+        env:
+          BUILD_RESULT: ${{ needs.validate-image.result }}
+        run: |
+          if [ "$BUILD_RESULT" != success ]; then
+            echo "Native image build matrix did not succeed: $BUILD_RESULT" >&2
+            exit 1
+          fi
 
   publish-image:
     name: Publish Rusty Fossil image
