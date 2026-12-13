@@ -36,7 +36,7 @@ The runtime built from merged feature commit `cd9f92bc0d5d02d6490aca4e632048769d
 
 ## ARM64 Agentlab qualification · 13 December 2026
 
-The run used native Agentlab ARM64 (`aarch64`), Docker Engine 29.2.9 (`arm64`) and Compose 5.6.1. The source checkout was the merged commit above. SHA-256 for `/usr/local/bin/fossil-supervisord` extracted from the published runtime image was `8406b34f6542d998ced8113201d97662d102e8737ed03251f24d0d5b23851e6`.
+The run used native Agentlab ARM64 (`aarch64`), Docker Engine 29.2.9 (`arm64`) and Compose 5.6.1. The source checkout was the merged commit above. SHA-256 for `/usr/local/bin/fossil-supervisord` extracted from the published runtime image was `8406b34f6542d998ced8113201d97662d102e8737ed03251f24d0d5b238351e6`.
 
 Commands and results:
 
