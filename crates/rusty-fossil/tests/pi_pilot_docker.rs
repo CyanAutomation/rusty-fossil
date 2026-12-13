@@ -27,12 +27,14 @@ use fossil_supervisor::{
 use fossil_workspace::{
     RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, WorkspaceChange, WorkspaceIdentity,
 };
+use ring::digest::{SHA256, digest};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
 use secrecy::SecretString;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -47,6 +49,63 @@ const FIXTURE_COMMIT: &str = "13af0760607eb9a898ea4951515df3c10b93d138";
 const TASK_PROMPT: &str = "Read README.md and use the write tool once to replace its entire contents with exactly: # Pi fixture\n\nChanged by the real Pi tool call.\n . Do not change any other file.";
 const FIXTURE_CONTENT: &[u8] = b"# Pi fixture\n\nChanged by the real Pi tool call.\n";
 const BASE_CONTENT: &[u8] = b"# Pi fixture\n\nOriginal text.\n";
+const TESTACODA_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/testacoda";
+const TESTACODA_BASE_COMMIT: &str = "4b744aa54afb1d5acfc9436b8b9865febcb48127";
+const TESTACODA_README_BASE_BLOB: &str = "98b66347ab5b709095e62e5d827e3ae9b901f7ac";
+const TESTACODA_DIFF_SHA256: &str =
+    "0a1d68de3ae5a97f67bcfe5d45877cd27934fe09daf001358038789295ff2bfc";
+const TESTACODA_README_OLD_LINE: &str =
+    "These source counts are estimates. See docs/metrics.md for the scan limits and methodology.";
+const TESTACODA_README_NEW_LINE: &str = "These source counts are estimates. See [docs/metrics.md](docs/metrics.md) for the scan limits and methodology.";
+const TESTACODA_VALIDATION: &str = "testacoda:metrics-link-v1";
+const TESTACODA_TASK_PROMPT: &str = "Edit README.md only. In the sentence beginning `These source counts are estimates.`, change the `docs/metrics.md` path into the Markdown link `[docs/metrics.md](docs/metrics.md)`. Preserve all other README bytes and do not edit any other file.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PilotScenario {
+    RustyFossilFixture,
+    Testacoda,
+}
+
+impl PilotScenario {
+    fn repository_url(self) -> &'static str {
+        match self {
+            Self::RustyFossilFixture => TEST_PI_FIXTURE_REPOSITORY_URL,
+            Self::Testacoda => TESTACODA_REPOSITORY_URL,
+        }
+    }
+
+    fn git_ref(self) -> &'static str {
+        "main"
+    }
+
+    fn commit(self) -> &'static str {
+        match self {
+            Self::RustyFossilFixture => FIXTURE_COMMIT,
+            Self::Testacoda => TESTACODA_BASE_COMMIT,
+        }
+    }
+
+    fn task_prompt(self) -> &'static str {
+        match self {
+            Self::RustyFossilFixture => TASK_PROMPT,
+            Self::Testacoda => TESTACODA_TASK_PROMPT,
+        }
+    }
+
+    fn validation(self) -> &'static str {
+        match self {
+            Self::RustyFossilFixture => "fixture:readme-exact-v1",
+            Self::Testacoda => TESTACODA_VALIDATION,
+        }
+    }
+
+    fn max_diff_bytes(self) -> u64 {
+        match self {
+            Self::RustyFossilFixture => 4_096,
+            Self::Testacoda => 8_192,
+        }
+    }
+}
 const NETWORK_PROBE_SCRIPT: &str = r#"
 const health = await fetch('https://fossil-gateway:8787/healthz');
 if (health.status !== 204) throw new Error('broker health check failed');
@@ -115,6 +174,7 @@ impl IpcService {
 
 struct Harness {
     _directory: TempDir,
+    scenario: PilotScenario,
     simulator: support::soyuz_simulator::SoyuzSimulator,
     store: SqliteStore,
     coordinator: Arc<AuthorizationCoordinator>,
@@ -134,24 +194,44 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        Self::build(false, PublishMode::Pr).await
+        Self::build(false, PublishMode::Pr, PilotScenario::RustyFossilFixture).await
     }
 
     async fn new_with_publication_barrier() -> Self {
-        Self::build(true, PublishMode::Pr).await
+        Self::build(true, PublishMode::Pr, PilotScenario::RustyFossilFixture).await
     }
 
     async fn new_without_publication() -> Self {
-        Self::build(false, PublishMode::None).await
+        Self::build(false, PublishMode::None, PilotScenario::RustyFossilFixture).await
     }
 
-    async fn build(with_publication_barrier: bool, publish_mode: PublishMode) -> Self {
+    async fn new_testacoda_without_publication() -> Self {
+        Self::build(true, PublishMode::None, PilotScenario::Testacoda).await
+    }
+
+    async fn build(
+        with_publication_barrier: bool,
+        publish_mode: PublishMode,
+        scenario: PilotScenario,
+    ) -> Self {
         let run_id = RunId::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
-        let message = queue_message_with_publish_mode(run_id, publish_mode.clone());
+        let message = queue_message_with_scenario(run_id, publish_mode.clone(), scenario);
         let request = message.decode_envelope().unwrap().request;
         let directory = tempfile::tempdir().unwrap();
         let source_repository = directory.path().join("trusted-fixture-source");
-        create_pinned_source_repository(&source_repository);
+        match scenario {
+            PilotScenario::RustyFossilFixture => {
+                create_pinned_source_repository(&source_repository)
+            }
+            PilotScenario::Testacoda => create_testacoda_source_repository(&source_repository),
+        }
+        let expected_contents = match scenario {
+            PilotScenario::RustyFossilFixture => FIXTURE_CONTENT.to_vec(),
+            PilotScenario::Testacoda => {
+                std::fs::read(required_path("FOSSIL_PI_PILOT_EXPECTED_README_FILE"))
+                    .expect("runner stages the exact pinned Testacoda README result")
+            }
+        };
         let workspace_root = directory.path().join("workspaces");
         std::fs::create_dir(&workspace_root).unwrap();
         #[cfg(unix)]
@@ -167,13 +247,16 @@ impl Harness {
         simulator
             .seed_queued_run_with_request(run_id, "pi-fixture-run", request)
             .await;
-        if publish_mode == PublishMode::Pr {
+        if publish_mode == PublishMode::Pr || scenario == PilotScenario::Testacoda {
+            // Testacoda validates a trusted artifact with publish mode disabled.
+            // A repository policy permits manifest evidence, but the run's `none`
+            // mode still prevents publication intent registration.
             simulator
                 .configure_publication_policy_for_test(
                     run_id,
-                    TEST_PI_FIXTURE_REPOSITORY_URL,
-                    "main",
-                    FIXTURE_COMMIT,
+                    scenario.repository_url(),
+                    scenario.git_ref(),
+                    scenario.commit(),
                     &["pr"],
                 )
                 .await;
@@ -199,15 +282,17 @@ impl Harness {
         let fixture = PiFixtureRuntime {
             workspace_root: workspace_root.clone(),
             fixture_repository: source_repository.clone(),
-            fixture_commit: FIXTURE_COMMIT.to_owned(),
+            repository_url: scenario.repository_url().to_owned(),
+            git_ref: scenario.git_ref().to_owned(),
+            fixture_commit: scenario.commit().to_owned(),
             worker_network: required("FOSSIL_PI_PILOT_NETWORK"),
             gateway_ca_certificate: required_path("FOSSIL_PI_PILOT_GATEWAY_CA"),
             gateway_signing_key: gateway_signing_key.clone(),
             gateway_auth_token,
             model: "gateway/disposable-test-model".to_owned(),
-            task_prompt: TASK_PROMPT.to_owned(),
+            task_prompt: scenario.task_prompt().to_owned(),
             expected_file: "README.md".to_owned(),
-            expected_contents: FIXTURE_CONTENT.to_vec(),
+            expected_contents,
             preserve_workspace_after_terminal: true,
             test_instance_id: required("FOSSIL_PI_PILOT_INSTANCE_ID"),
         };
@@ -232,14 +317,19 @@ impl Harness {
             worker_id.clone(),
         );
         let coordinator = if publish_mode == PublishMode::None {
-            coordinator.with_pi_fixture_pilot_without_publication_for_test(TASK_PROMPT)
+            coordinator.with_pi_fixture_pilot_without_publication_for_test(
+                scenario.repository_url(),
+                scenario.task_prompt(),
+            )
         } else {
-            coordinator.with_pi_fixture_pilot_for_test(TASK_PROMPT)
+            coordinator
+                .with_pi_fixture_pilot_for_test(scenario.repository_url(), scenario.task_prompt())
         }
         .with_supervisor_client(client);
         let coordinator = Arc::new(coordinator);
         let mut harness = Self {
             _directory: directory,
+            scenario,
             simulator,
             store,
             coordinator,
@@ -343,8 +433,18 @@ impl Harness {
             .as_ref()
             .expect("publication barrier is configured")
             .as_path();
-        tokio::time::timeout(Duration::from_secs(180), async {
+        // The fixture worker's default hard runtime limit is 15 minutes. Give
+        // the supervisor 60 seconds to observe exit and write the barrier.
+        tokio::time::timeout(Duration::from_secs(16 * 60), async {
             while !marker.exists() {
+                if let Some(launch) = self.store.container_launch(self.run_id).unwrap()
+                    && launch.state == ContainerLaunchState::ManualReviewRequired
+                {
+                    panic!(
+                        "supervisor entered manual review before the Pi exit barrier (container_id={:?}, outcome={:?})",
+                        launch.container_id, launch.outcome_class
+                    );
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -366,7 +466,7 @@ impl Harness {
         let identity =
             WorkspaceIdentity::parse(launch.workspace_identity.as_deref().unwrap()).unwrap();
         let policy =
-            RepositoryPolicy::new(&self.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL]).unwrap();
+            RepositoryPolicy::new(&self.workspace_root, [self.scenario.repository_url()]).unwrap();
         policy.cleanup(&identity).unwrap();
         let token = self
             .workspace_root
@@ -415,7 +515,7 @@ async fn denied_authorisation_never_claims_or_launches() {
         store.clone(),
         WorkerId::parse(WORKER_ID).unwrap(),
     )
-    .with_pi_fixture_pilot_for_test(TASK_PROMPT);
+    .with_pi_fixture_pilot_for_test(TEST_PI_FIXTURE_REPOSITORY_URL, TASK_PROMPT);
     let message = queue_message_with_repository(run_id, "https://github.com/other/repository");
 
     assert_eq!(
@@ -597,6 +697,24 @@ async fn publication_intent_v1_accepts_bound_manifest_evidence_and_replays_once(
     assert_eq!(intent.state, "authorized");
     assert_eq!(intent.artifact_digest, artifact_digest);
     assert_eq!(intent.base_sha, artifact_value["baseSha"]);
+}
+
+#[tokio::test]
+async fn trusted_manifest_evidence_is_accepted_when_publication_is_disabled() {
+    let fixture = PublicationApiFixture::new_with_publish_mode("none").await;
+
+    let receipt = fixture.upload_manifest().await.unwrap();
+    assert_eq!(receipt.artifact_digest, fixture.artifact_digest);
+    fixture
+        .send_evidence(fixture.valid_evidence())
+        .await
+        .unwrap();
+
+    let snapshot = fixture.simulator.snapshot(fixture.run_id).await.unwrap();
+    assert_eq!(snapshot.publication_evidence_count, 1);
+    assert_eq!(snapshot.request_count("publication-manifests"), 1);
+    assert_eq!(snapshot.request_count("publication-intents"), 0);
+    assert_eq!(snapshot.eligible_publication_intent_count(), 0);
 }
 
 #[tokio::test]
@@ -922,6 +1040,258 @@ async fn approved_pi_fixture_edit_is_validated_and_cleaned_up_with_publication_o
     assert_container_absent(&docker, &launch.container_name).await;
     harness.cleanup_workspace(&launch).await;
     harness.stop_ipc().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, the exact Testacoda source checkout, and the local mock-inference broker stack"]
+async fn approved_testacoda_readme_link_is_validated_with_publication_off() {
+    let mut harness = Harness::new_testacoda_without_publication().await;
+    let request = harness.message.decode_envelope().unwrap().request;
+    assert_eq!(request.publish_mode, PublishMode::None);
+    assert_eq!(request.repo_url.as_str(), TESTACODA_REPOSITORY_URL);
+    assert_eq!(request.git_ref, "main");
+    assert_eq!(
+        request.changed_files_allowlist,
+        Some(vec!["README.md".to_owned()])
+    );
+
+    let disposition = harness.deliver().await;
+    assert_eq!(disposition, QueueDisposition::Acknowledge);
+    let accepted_run = harness.store.get_run(harness.run_id).unwrap();
+    assert!(
+        accepted_run.start_authorized,
+        "an acknowledged Testacoda request must have reached start authorization"
+    );
+    assert!(
+        harness
+            .store
+            .container_launch(harness.run_id)
+            .unwrap()
+            .is_some(),
+        "Testacoda must have a persisted worker launch before waiting for its exit barrier"
+    );
+    harness.wait_for_publication_barrier().await;
+
+    let launch = harness
+        .store
+        .container_launch(harness.run_id)
+        .unwrap()
+        .expect("Testacoda Pi launch remains persisted before terminal completion");
+    assert_eq!(
+        launch.resolved_commit.as_deref(),
+        Some(TESTACODA_BASE_COMMIT)
+    );
+    assert_eq!(
+        launch.repository_url.as_deref(),
+        Some(TESTACODA_REPOSITORY_URL)
+    );
+    assert_eq!(launch.state, ContainerLaunchState::ContainerRunning);
+    assert!(
+        launch.exit_code.is_none(),
+        "Docker exit status is not persisted while the exit barrier is held"
+    );
+    assert!(
+        launch.outcome_class.is_none(),
+        "terminal outcome is not persisted while the exit barrier is held"
+    );
+
+    let identity = WorkspaceIdentity::parse(launch.workspace_identity.as_deref().unwrap()).unwrap();
+    let policy =
+        RepositoryPolicy::new(&harness.workspace_root, [TESTACODA_REPOSITORY_URL]).unwrap();
+    let workspace = policy
+        .restore_prepared_workspace(
+            identity,
+            TESTACODA_REPOSITORY_URL,
+            "main",
+            TESTACODA_BASE_COMMIT,
+        )
+        .await
+        .unwrap();
+    let base_readme = std::fs::read(harness.source_repository.join("README.md")).unwrap();
+    let base_commit = git_output(&harness.source_repository, &["rev-parse", "HEAD"]);
+    let base_readme_blob = git_output(&harness.source_repository, &["hash-object", "README.md"]);
+    assert_eq!(base_commit, TESTACODA_BASE_COMMIT);
+    assert_eq!(base_readme_blob, TESTACODA_README_BASE_BLOB);
+    let resulting_readme = std::fs::read(workspace.path().join("README.md")).unwrap();
+    let changes = policy.inspect_changes(&workspace).await.unwrap();
+    verify_testacoda_changes(
+        &base_commit,
+        &base_readme_blob,
+        &base_readme,
+        &changes,
+        &resulting_readme,
+    )
+    .expect("trusted inspection accepts the exact pinned Testacoda README edit");
+    assert_eq!(
+        trusted_testacoda_diff_sha256(&base_readme, &resulting_readme).unwrap(),
+        format!("sha256:{TESTACODA_DIFF_SHA256}"),
+        "the exact three-context diff matches the Soyuz #175 checklist digest"
+    );
+    assert_eq!(
+        resulting_readme,
+        std::fs::read(required_path("FOSSIL_PI_PILOT_EXPECTED_README_FILE")).unwrap(),
+        "mock inference response matches independently computed trusted output"
+    );
+    assert_eq!(
+        run_testacoda_validation(
+            request.validation_commands.as_deref(),
+            &base_commit,
+            &base_readme_blob,
+            &base_readme,
+            &changes,
+            &resulting_readme,
+        )
+        .unwrap(),
+        [format!("{TESTACODA_VALIDATION}:passed")]
+    );
+
+    let local_run = harness.store.get_run(harness.run_id).unwrap();
+    assert!(local_run.start_authorized);
+    let claim_callback_id = local_run.claim_callback_id.unwrap();
+    let artifact_id = uuid::Uuid::now_v7();
+    let validation_event_id = EventId::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
+    let allowed_paths = request
+        .changed_files_allowlist
+        .clone()
+        .expect("Testacoda request carries an explicit changed-file allowlist");
+    let built = fossil_publication::build_artifact(
+        &policy,
+        &workspace,
+        artifact_id,
+        uuid::Uuid::parse_str(&harness.run_id.to_string()).unwrap(),
+        Some(&allowed_paths),
+        request.max_diff_bytes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(built.artifact.repository.owner, "cyanautomation");
+    assert_eq!(built.artifact.repository.name, "testacoda");
+    assert_eq!(built.artifact.base_ref, "main");
+    assert_eq!(built.artifact.base_sha, TESTACODA_BASE_COMMIT);
+    assert_eq!(built.artifact.file_count, 1);
+    assert_eq!(built.artifact.files[0].path, "README.md");
+    assert_eq!(built.artifact.files[0].operation, "modify");
+    assert_eq!(
+        built.artifact.files[0].base_blob_sha.as_deref(),
+        Some(TESTACODA_README_BASE_BLOB)
+    );
+    let content = built.artifact.files[0].content.as_ref().unwrap();
+    assert_eq!(content.byte_length, resulting_readme.len());
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&content.data)
+            .unwrap(),
+        resulting_readme
+    );
+
+    let reserved = harness
+        .store
+        .reserve_publication_artifact(
+            harness.run_id,
+            harness.worker_id.clone(),
+            claim_callback_id,
+            artifact_id,
+            validation_event_id,
+            built.canonical_json.clone(),
+        )
+        .unwrap();
+    assert_eq!(reserved.artifact_digest, built.digest);
+    let manifest_receipt = harness
+        .soyuz_client
+        .upload_publication_manifest(
+            harness.run_id,
+            &harness.worker_id,
+            claim_callback_id,
+            artifact_id,
+            reserved.canonical_manifest,
+        )
+        .await
+        .unwrap();
+    assert_eq!(manifest_receipt.artifact_digest, built.digest);
+    harness
+        .store
+        .mark_publication_manifest_uploaded(harness.run_id, artifact_id, &built.digest)
+        .unwrap();
+    assert_eq!(
+        harness
+            .store
+            .enqueue_publication_validation_evidence(
+                harness.run_id,
+                harness.worker_id.clone(),
+                claim_callback_id,
+            )
+            .unwrap(),
+        fossil_storage::CallbackEnqueueResult::Enqueued
+    );
+    assert_eq!(
+        harness
+            .coordinator
+            .replay_pending_callbacks(100)
+            .await
+            .delivered,
+        1,
+        "the trusted validation evidence is delivered to the local simulator"
+    );
+    let evidence = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(evidence.publication_evidence_count, 1);
+    assert_eq!(evidence.request_count("publication-manifests"), 1);
+    assert_eq!(evidence.request_count("publication-intents"), 0);
+    let evidence_payload = evidence.event_payloads.last().unwrap();
+    assert_eq!(
+        evidence_payload["publicationEvidence"]["artifactId"],
+        artifact_id.to_string()
+    );
+    assert_eq!(
+        evidence_payload["publicationEvidence"]["artifactDigest"],
+        built.digest
+    );
+    assert_eq!(
+        evidence_payload["publicationEvidence"]["baseSha"],
+        TESTACODA_BASE_COMMIT
+    );
+    assert_eq!(evidence.status, SoyuzRunStatus::Running);
+    assert_eq!(evidence.eligible_publication_intent_count(), 0);
+
+    harness.release_publication_barrier();
+    let completed_launch = harness
+        .wait_for_state(ContainerLaunchState::CleanupCompleted)
+        .await;
+    assert_eq!(
+        completed_launch.outcome_class.as_deref(),
+        Some("pi_completed")
+    );
+    harness.cleanup_workspace(&completed_launch).await;
+    harness.stop_ipc().await;
+    assert_eq!(
+        harness
+            .coordinator
+            .replay_pending_callbacks(100)
+            .await
+            .delivered,
+        1,
+        "one terminal completion callback is delivered"
+    );
+    let terminal = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(terminal.status, SoyuzRunStatus::Completed);
+    assert_eq!(terminal.callback_count("completed"), 1);
+    assert_eq!(terminal.eligible_publication_intent_count(), 0);
+    assert_eq!(terminal.publication_evidence_count, 1);
+    assert_eq!(terminal.request_count("publication-manifests"), 1);
+    assert_eq!(terminal.request_count("publication-intents"), 0);
+    let terminal_callback_id = completed_launch
+        .terminal_callback_id
+        .expect("terminal callback ID is durably recorded");
+    println!(
+        "Testacoda evidence: run={} host=Agentlab-linux-arm64 worker_index=sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86 base={} README_blob={} diff_sha256=sha256:{} artifact_id={} artifact_digest={} validation_event_id={} terminal_callback_id={} artifact_manifest_transfers=1 validation_evidence_events=1 completion_count=1 publication_attempts=0 publication_intents=0 live_queue_deliveries=0 live_provider_inference=0 github_writes=0",
+        harness.run_id,
+        TESTACODA_BASE_COMMIT,
+        TESTACODA_README_BASE_BLOB,
+        TESTACODA_DIFF_SHA256,
+        artifact_id,
+        built.digest,
+        validation_event_id,
+        terminal_callback_id,
+    );
 }
 
 #[tokio::test]
@@ -1504,6 +1874,10 @@ struct PublicationApiFixture {
 
 impl PublicationApiFixture {
     async fn new() -> Self {
+        Self::new_with_publish_mode("pr").await
+    }
+
+    async fn new_with_publish_mode(publish_mode: &str) -> Self {
         const RUN: &str = "019a6000-0000-7000-8000-000000000002";
         const ARTIFACT: &str = "019a6000-0000-7000-8000-000000000003";
         let run_id = RunId::parse(RUN).unwrap();
@@ -1530,7 +1904,7 @@ impl PublicationApiFixture {
             "ref": artifact_value["baseRef"],
             "taskPrompt": "Use the checked in Kirisame contract fixture.",
             "taskMode": "patch",
-            "publishMode": "pr",
+            "publishMode": publish_mode,
             "changedFilesAllowlist": ["README.md", "docs/guide.md", "obsolete.txt"]
         }))
         .unwrap();
@@ -1690,6 +2064,223 @@ fn verify_exact_fixture_changes(
     Ok(())
 }
 
+fn expected_testacoda_readme(base_readme: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let base = std::str::from_utf8(base_readme).map_err(|_| "Testacoda README is not UTF-8")?;
+    if base.matches(TESTACODA_README_OLD_LINE).count() != 1 {
+        return Err("pinned Testacoda README does not contain the exact target line once");
+    }
+    Ok(base
+        .replacen(TESTACODA_README_OLD_LINE, TESTACODA_README_NEW_LINE, 1)
+        .into_bytes())
+}
+
+fn verify_testacoda_changes(
+    base_commit: &str,
+    base_readme_blob: &str,
+    base_readme: &[u8],
+    changes: &[WorkspaceChange],
+    resulting_readme: &[u8],
+) -> Result<(), &'static str> {
+    if base_commit != TESTACODA_BASE_COMMIT || base_readme_blob != TESTACODA_README_BASE_BLOB {
+        return Err("Testacoda base commit or README blob does not match Soyuz #175");
+    }
+    if changes.len() != 1
+        || changes[0].path != "README.md"
+        || changes[0].status != 'M'
+        || changes[0].old_mode != "100644"
+        || changes[0].new_mode != "100644"
+        || changes[0].old_blob_sha != TESTACODA_README_BASE_BLOB
+        || changes[0].new_blob_sha != git_blob_sha(resulting_readme)?
+        || resulting_readme != expected_testacoda_readme(base_readme)?
+    {
+        return Err(
+            "trusted Testacoda inspection rejected the changed path, base blob, or README bytes",
+        );
+    }
+    Ok(())
+}
+
+fn git_blob_sha(contents: &[u8]) -> Result<String, &'static str> {
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "trusted Git could not hash README bytes")?;
+    child
+        .stdin
+        .take()
+        .ok_or("trusted Git stdin is unavailable")?
+        .write_all(contents)
+        .map_err(|_| "trusted Git could not read README bytes")?;
+    let output = child
+        .wait_with_output()
+        .map_err(|_| "trusted Git did not return a README blob hash")?;
+    if !output.status.success() {
+        return Err("trusted Git could not hash README bytes");
+    }
+    String::from_utf8(output.stdout)
+        .map(|value| value.trim().to_owned())
+        .map_err(|_| "trusted Git returned a non-UTF-8 blob hash")
+}
+
+fn trusted_testacoda_diff_sha256(
+    base_readme: &[u8],
+    resulting_readme: &[u8],
+) -> Result<String, &'static str> {
+    let directory =
+        tempfile::tempdir().map_err(|_| "trusted diff workspace could not be created")?;
+    std::fs::write(directory.path().join("README.md"), base_readme)
+        .map_err(|_| "trusted diff base README could not be staged")?;
+    git(
+        directory.path(),
+        &["init", "--quiet", "--initial-branch=main"],
+    );
+    git(
+        directory.path(),
+        &["config", "user.name", "Rusty Fossil Test"],
+    );
+    git(
+        directory.path(),
+        &["config", "user.email", "rusty-fossil-test@example.invalid"],
+    );
+    git(directory.path(), &["add", "README.md"]);
+    git(
+        directory.path(),
+        &[
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "-m",
+            "pinned Testacoda base",
+        ],
+    );
+    std::fs::write(directory.path().join("README.md"), resulting_readme)
+        .map_err(|_| "trusted diff result README could not be staged")?;
+    let output = Command::new("git")
+        .args(["-C", directory.path().to_str().unwrap()])
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "HEAD",
+            "--",
+            "README.md",
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|_| "trusted Git could not produce the pinned diff")?;
+    if !output.status.success() {
+        return Err("trusted Git could not produce the pinned diff");
+    }
+    let checksum = digest(&SHA256, &output.stdout);
+    let checksum_hex = checksum
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(format!("sha256:{checksum_hex}"))
+}
+
+fn run_testacoda_validation(
+    commands: Option<&[String]>,
+    base_commit: &str,
+    base_readme_blob: &str,
+    base_readme: &[u8],
+    changes: &[WorkspaceChange],
+    resulting_readme: &[u8],
+) -> Result<Vec<String>, &'static str> {
+    let commands = commands
+        .filter(|commands| commands.len() == 1)
+        .ok_or("exactly one approved Testacoda validation is required")?;
+    if commands[0] != TESTACODA_VALIDATION {
+        return Err("Testacoda validation command is not allowlisted");
+    }
+    verify_testacoda_changes(
+        base_commit,
+        base_readme_blob,
+        base_readme,
+        changes,
+        resulting_readme,
+    )?;
+    Ok(vec![format!("{TESTACODA_VALIDATION}:passed")])
+}
+
+#[test]
+fn testacoda_validation_accepts_only_the_pinned_single_line_readme_edit() {
+    let base = format!("# Testacoda\n\n{TESTACODA_README_OLD_LINE}\n").into_bytes();
+    let expected = format!("# Testacoda\n\n{TESTACODA_README_NEW_LINE}\n").into_bytes();
+    let change = WorkspaceChange {
+        path: "README.md".to_owned(),
+        status: 'M',
+        old_mode: "100644".to_owned(),
+        new_mode: "100644".to_owned(),
+        old_blob_sha: TESTACODA_README_BASE_BLOB.to_owned(),
+        new_blob_sha: git_blob_sha(&expected).unwrap(),
+        old_size: base.len() as u64,
+        new_size: expected.len() as u64,
+    };
+
+    assert_eq!(expected_testacoda_readme(&base).unwrap(), expected);
+    assert_eq!(
+        trusted_testacoda_diff_sha256(&base, &expected).unwrap(),
+        "sha256:76e282bd2c08d0284f7287b09298713a615e42825e9acdf4cc2271a27219554a"
+    );
+    assert!(
+        verify_testacoda_changes(
+            TESTACODA_BASE_COMMIT,
+            TESTACODA_README_BASE_BLOB,
+            &base,
+            std::slice::from_ref(&change),
+            &expected,
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_testacoda_changes(
+            "0000000000000000000000000000000000000000",
+            TESTACODA_README_BASE_BLOB,
+            &base,
+            std::slice::from_ref(&change),
+            &expected,
+        )
+        .is_err()
+    );
+    assert!(
+        verify_testacoda_changes(
+            TESTACODA_BASE_COMMIT,
+            TESTACODA_README_BASE_BLOB,
+            &base,
+            &[
+                change.clone(),
+                WorkspaceChange {
+                    path: "extra.txt".to_owned(),
+                    ..change.clone()
+                }
+            ],
+            &expected,
+        )
+        .is_err()
+    );
+    assert!(
+        verify_testacoda_changes(
+            TESTACODA_BASE_COMMIT,
+            TESTACODA_README_BASE_BLOB,
+            &base,
+            std::slice::from_ref(&change),
+            b"changed other bytes\n",
+        )
+        .is_err()
+    );
+    assert!(expected_testacoda_readme(b"no target line\n").is_err());
+}
+
 fn run_approved_fixture_validations(
     commands: Option<&[String]>,
     resulting_readme: &[u8],
@@ -1715,21 +2306,41 @@ fn queue_message_with_repository(run_id: RunId, repository: &str) -> CloudflareQ
     queue_message_with_publish_mode_for_repository(run_id, repository, PublishMode::Pr)
 }
 
-fn queue_message_with_publish_mode(
-    run_id: RunId,
-    publish_mode: PublishMode,
-) -> CloudflareQueueMessage {
-    queue_message_with_publish_mode_for_repository(
-        run_id,
-        TEST_PI_FIXTURE_REPOSITORY_URL,
-        publish_mode,
-    )
-}
-
 fn queue_message_with_publish_mode_for_repository(
     run_id: RunId,
     repository: &str,
     publish_mode: PublishMode,
+) -> CloudflareQueueMessage {
+    let mut message =
+        queue_message_with_scenario(run_id, publish_mode, PilotScenario::RustyFossilFixture);
+    let mut envelope = message.decode_envelope().unwrap();
+    envelope.request.repo_url = Url::parse(repository).unwrap();
+    message.body =
+        base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&envelope).unwrap());
+    message
+}
+
+#[test]
+fn scenario_queue_messages_use_the_workload_size_bound() {
+    let run_id = RunId::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
+
+    let fixture =
+        queue_message_with_scenario(run_id, PublishMode::None, PilotScenario::RustyFossilFixture)
+            .decode_envelope()
+            .unwrap();
+    assert_eq!(fixture.request.max_diff_bytes, Some(4_096));
+
+    let testacoda =
+        queue_message_with_scenario(run_id, PublishMode::None, PilotScenario::Testacoda)
+            .decode_envelope()
+            .unwrap();
+    assert_eq!(testacoda.request.max_diff_bytes, Some(8_192));
+}
+
+fn queue_message_with_scenario(
+    run_id: RunId,
+    publish_mode: PublishMode,
+    scenario: PilotScenario,
 ) -> CloudflareQueueMessage {
     let mut message = serde_json::from_slice::<CloudflarePullResponse>(include_bytes!(
         "../../fossil-core/tests/fixtures/cloudflare-pull-v1.json"
@@ -1743,14 +2354,14 @@ fn queue_message_with_publish_mode_for_repository(
     .unwrap();
     let mut envelope = message.decode_envelope().unwrap();
     envelope.run_id = run_id;
-    envelope.request.repo_url = Url::parse(repository).unwrap();
-    envelope.request.git_ref = "main".to_owned();
+    envelope.request.repo_url = Url::parse(scenario.repository_url()).unwrap();
+    envelope.request.git_ref = scenario.git_ref().to_owned();
     envelope.request.task_mode = fossil_core::queue::TaskMode::Patch;
     envelope.request.publish_mode = publish_mode;
-    envelope.request.task_prompt = Some(TASK_PROMPT.to_owned());
+    envelope.request.task_prompt = Some(scenario.task_prompt().to_owned());
     envelope.request.changed_files_allowlist = Some(vec!["README.md".to_owned()]);
-    envelope.request.max_diff_bytes = Some(4_096);
-    envelope.request.validation_commands = Some(vec!["fixture:readme-exact-v1".to_owned()]);
+    envelope.request.max_diff_bytes = Some(scenario.max_diff_bytes());
+    envelope.request.validation_commands = Some(vec![scenario.validation().to_owned()]);
     message.body =
         base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&envelope).unwrap());
     message
@@ -1794,6 +2405,45 @@ fn create_pinned_source_repository(path: &Path) {
     assert_eq!(
         actual, FIXTURE_COMMIT,
         "fixture tree and fixed metadata are pinned"
+    );
+}
+
+fn create_testacoda_source_repository(path: &Path) {
+    let source = required_path("FOSSIL_TESTACODA_SOURCE_REPOSITORY");
+    let status = Command::new("git")
+        .args([
+            "clone",
+            "--quiet",
+            "--no-checkout",
+            source.to_str().unwrap(),
+            path.to_str().unwrap(),
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .expect("trusted preparation Git is installed");
+    assert!(
+        status.success(),
+        "trusted Git clones the staged Testacoda source"
+    );
+    git(
+        path,
+        &["checkout", "--quiet", "--detach", TESTACODA_BASE_COMMIT],
+    );
+    assert_eq!(
+        git_output(path, &["rev-parse", "HEAD"]),
+        TESTACODA_BASE_COMMIT,
+        "Testacoda checkout is pinned to the approved base commit"
+    );
+    assert_eq!(
+        git_output(path, &["hash-object", "README.md"]),
+        TESTACODA_README_BASE_BLOB,
+        "Testacoda README base blob matches Soyuz #175"
+    );
+    assert!(
+        git_output(path, &["status", "--porcelain", "--untracked-files=all"]).is_empty(),
+        "staged Testacoda source checkout is clean"
     );
 }
 

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 export const FIXTURE_CONTENT =
   "# Pi fixture\n\nChanged by the real Pi tool call.\n";
 
-export function completionResponse(body, mode = "write") {
+export function completionResponse(body, mode = "write", expectedReadme = FIXTURE_CONTENT) {
   const hasToolResult = Array.isArray(body.messages)
     && body.messages.some((message) => message.role === "tool");
   if (mode === "no-tool" || hasToolResult) {
@@ -48,7 +48,7 @@ export function completionResponse(body, mode = "write") {
             type: "function",
             function: {
               name: "write",
-              arguments: JSON.stringify({ path: "README.md", content: FIXTURE_CONTENT }),
+              arguments: JSON.stringify({ path: "README.md", content: expectedReadme }),
             },
           }],
         },
@@ -69,6 +69,9 @@ export function startMockProvider({
   host = "0.0.0.0",
   port = 8788,
   mode = process.env.MOCK_MODE ?? "write",
+  expectedReadme = process.env.MOCK_EXPECTED_README_FILE
+    ? readFileSync(process.env.MOCK_EXPECTED_README_FILE, "utf8")
+    : FIXTURE_CONTENT,
   authToken = process.env.MOCK_AUTH_TOKEN_FILE
     ? readFileSync(process.env.MOCK_AUTH_TOKEN_FILE, "utf8").trim()
     : undefined,
@@ -115,7 +118,7 @@ export function startMockProvider({
     console.info(
       `mock-provider: accepted model=${body.model} mode=${mode} tool_result=${body.messages.some((message) => message.role === "tool")}`,
     );
-    const events = completionResponse(body, mode);
+    const events = completionResponse(body, mode, expectedReadme);
     response.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",

@@ -104,13 +104,27 @@ test("Pi worker applies the shared-workspace umask before starting Pi", () => {
   assert.match(worker, /async function main\(\) \{\s*process\.umask\(0o007\);/);
 });
 
+test("native Pi pilot can use a pinned worker digest without replacing shared fixture tags", () => {
+  const runner = readFileSync(new URL("./test/run-docker-pilot.sh", import.meta.url), "utf8");
+  const compose = readFileSync(new URL("../../docker-compose.pi-pilot-test.yml", import.meta.url), "utf8");
+  assert.match(runner, /FOSSIL_PI_PILOT_WORKER_IMAGE/);
+  assert.match(runner, /docker pull --platform linux\/arm64/);
+  assert.match(runner, /FOSSIL_PI_PILOT_GATEWAY_IMAGE/);
+  assert.match(runner, /FOSSIL_PI_PILOT_MOCK_IMAGE/);
+  assert.match(runner, /PI_PILOT_REQUIRE_NATIVE_ARM64/);
+  assert.match(runner, /for temporary_image in \"\$gateway_image_tag\" \"\$mock_image_tag\"/);
+  assert.match(runner, /docker image rm \"\$temporary_image\"/);
+  assert.match(compose, /image: \$\{FOSSIL_PI_PILOT_MOCK_IMAGE:/);
+  assert.match(compose, /image: \$\{FOSSIL_PI_PILOT_GATEWAY_IMAGE:/);
+});
+
 test("the compiled Pi approval matches the reviewed Docker Hub worker artifact", () => {
   const sourcePin = readFileSync(
     new URL("../../crates/fossil-storage/src/pi-worker-release-image.txt", import.meta.url),
     "utf8",
   );
   const inventory = JSON.parse(
-    readFileSync(new URL("../../deploy/compose/v1/bundle.lock.json", import.meta.url), "utf8"),
+    readFileSync(new URL("../../deploy/compose/v1.0.2/bundle.lock.json", import.meta.url), "utf8"),
   );
   const worker = inventory.images.piWorker;
   const publish = release.jobs["publish-worker"].steps.find(step => step.id === "meta");
@@ -118,9 +132,10 @@ test("the compiled Pi approval matches the reviewed Docker Hub worker artifact",
   assert.match(sourcePin, /^docker\.io\/cyanautomation\/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}\n$/);
   assert.equal(sourcePin, `docker.io/${worker.reference}\n`);
   assert.equal(worker.publishedRepository, repository);
-  assert.equal(worker.sourceCommit, inventory.sourceCommit);
+  assert.equal(worker.sourceCommit, "b9814fbf29f47cd1d42127472bab17a8e6f54f48");
+  assert.equal(inventory.images.runtime.sourceCommit, "3c104f7bc7d90c7498149fc98ae4794192286004");
   assert.deepEqual(worker.platforms, ["linux/amd64", "linux/arm64"]);
-  assert.equal(worker.executionEnabled, false, "v1 is a workerless release, not the post-policy runtime");
+  assert.equal(worker.executionEnabled, false, "v1.0.2 remains a workerless, execution-gated candidate");
 });
 
 

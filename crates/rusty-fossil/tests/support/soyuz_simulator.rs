@@ -696,7 +696,7 @@ fn validate_publication_artifact(
         || artifact.base_ref != policy.base_ref
         || artifact.base_sha != policy.base_sha
         || !repository_matches_url(&artifact.repository, &policy.repository_url)
-        || !request_publish_mode(request).is_some_and(|mode| policy.allowed_modes.contains(mode))
+        || request_publish_mode(request).is_some_and(|mode| !policy.allowed_modes.contains(mode))
         || artifact.files.is_empty()
         || artifact.files.len() > 100
         || artifact.file_count != artifact.files.len()

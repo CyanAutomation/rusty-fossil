@@ -1,0 +1,109 @@
+{
+  "formatVersion": 1,
+  "bundleVersion": "1.0.2",
+  "releaseStatus": "candidate_pending_agentlab_approval",
+  "stateFormat": "rusty-fossil-sqlite-v8",
+  "sourceCommit": "3c104f7bc7d90c7498149fc98ae4794192286004",
+  "baselineEvidence": {
+    "sourceCommit": "b9814fbf29f47cd1d42127472bab17a8e6f54f48",
+    "mainRustCi": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/48894198398",
+      "conclusion": "success"
+    },
+    "runtimePublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/48893963755",
+      "job": "https://github.com/CyanAutomation/rusty-fossil/runs/150367554902",
+      "conclusion": "success",
+      "reference": "cyanautomation/rusty-fossil@sha256:9a03f87c60b3b2e42669096c479432d75a31572ac8acf59314dd633076b3573b",
+      "trustedPiWorkerReferenceAtBuild": "cyanautomation/rusty-fossil-pi-worker@sha256:794776dcb1abbb93c05f9182baf187408217337cefbf9e497f4c85c31d5f0ddd",
+      "compatibleWithSelectedWorker": false,
+      "buildRecordArtifact": {
+        "id": "16584802706",
+        "name": "CyanAutomation~rusty-fossil~LZBAK4.dockerbuild",
+        "digest": "sha256:7ba0a3d09e16eb0d3aa9b0d11fd3abde81140e8df26f70af4071143e65bb7a82"
+      }
+    },
+    "piWorkerPublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/48893963753",
+      "job": "https://github.com/CyanAutomation/rusty-fossil/runs/150367728206",
+      "conclusion": "success",
+      "reference": "cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86",
+      "gitVersions": {
+        "linux/amd64": "2.39.5",
+        "linux/arm64": "2.39.5"
+      }
+    }
+  },
+  "images": {
+    "runtime": {
+      "reference": "cyanautomation/rusty-fossil@sha256:85e366cf50b9f130fd6ece0501802d5b085fe960a9ce2c3226fdb4729421f5ae",
+      "sourceCommit": "3c104f7bc7d90c7498149fc98ae4794192286004",
+      "candidateTag": "cyanautomation/rusty-fossil:pi-trust-candidate-3c104f7",
+      "platforms": ["linux/amd64", "linux/arm64"],
+      "digestKind": "multi-platform OCI index",
+      "trustedPiWorkerReference": "cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86",
+      "buildRecord": {
+        "builder": "Docker Buildx v0.39.0 with Docker Desktop BuildKit v0.35.1",
+        "buildRef": "desktop-linux/desktop-linux/ppsz1ir78lp9hsgeugn0ictbo",
+        "provenance": {
+          "type": "BuildKit SLSA provenance",
+          "mode": "max",
+          "sourceRepository": "https://github.com/CyanAutomation/rusty-fossil.git",
+          "sourceCommit": "3c104f7bc7d90c7498149fc98ae4794192286004",
+          "attestationDigests": {
+            "linux/amd64": "sha256:1a0442964298f44d58082496679944eb367c2703280928a86e24a715a921ebe1",
+            "linux/arm64": "sha256:da5cf5a383cbd5941180e31552d40d1036e673ee8ec3579ad0db65b282720078"
+          },
+          "baseImages": {
+            "rust": "docker.io/library/rust:1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8",
+            "debian": "docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+            "distroless": "gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f"
+          }
+        },
+        "sbom": {
+          "enabled": true,
+          "format": "SPDX-2.3"
+        },
+        "verifiedAt": "2026-12-12T23:18:47Z"
+      }
+    },
+    "piWorker": {
+      "reference": "cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86",
+      "sourceCommit": "b9814fbf29f47cd1d42127472bab17a8e6f54f48",
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/48893963753",
+      "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/150367728206",
+      "platforms": ["linux/amd64", "linux/arm64"],
+      "gitVersions": {
+        "linux/amd64": "2.39.5",
+        "linux/arm64": "2.39.5"
+      },
+      "provenance": {
+        "type": "BuildKit",
+        "mode": "max"
+      },
+      "sbom": true,
+      "buildRecordArtifact": {
+        "id": "16579068262",
+        "name": "CyanAutomation~rusty-fossil~00GIOT.dockerbuild",
+        "digest": "sha256:8dd60480c13466a269ba828724833ee7f86c8ef0c3e3b435b8877f260243f6da",
+        "url": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/48893963753/artifacts/16579068262"
+      },
+      "trustedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
+      "publishedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
+      "executionEnabled": false
+    }
+  },
+  "execution": {
+    "enabled": false,
+    "queueIntake": "paused",
+    "supervisorMode": "disabled",
+    "optionalCredentialsIncluded": false,
+    "piWorkerPulledAtInstall": false,
+    "dockerSocketMountedBy": ["fossil-supervisord"]
+  },
+  "knownExecutionBlockers": [
+    "The v1.0.2 runtime and Git-capable Pi worker are a digest-compatible candidate pair, built from runtime source 3c104f7 and worker source b9814fbf. Their Docker Hub publication and local verification do not approve execution.",
+    "A separately approved native Linux ARM64 Agentlab fixture run with bounded local checkout, mock inference, exact README validation, one completion, zero publication, and scoped cleanup is still required. Live Queue intake and provider inference remain off.",
+    "Only after the ARM64 gate passes may a separately approved Testacoda workload be considered using the Soyuz #175 checklist; publication must remain off."
+  ]
+}

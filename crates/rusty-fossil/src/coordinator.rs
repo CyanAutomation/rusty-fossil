@@ -3,7 +3,7 @@ use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
 use fossil_core::queue::{CloudflareQueueMessage, QueueEnvelope};
 #[cfg(feature = "test-support")]
-use fossil_core::queue::{PublishMode, TaskMode};
+use fossil_core::queue::{PublishMode, SoyuzRunRequest, TaskMode};
 use fossil_gateway::GatewayCostReport;
 use fossil_queue::{CloudflareQueueClient, QueueDisposition, retry_delay_seconds};
 use fossil_senku::{
@@ -143,6 +143,8 @@ pub struct AuthorizationCoordinator {
     supervisor_client: Option<SupervisorIpcClient>,
     workload_kind: WorkloadKind,
     #[cfg(feature = "test-support")]
+    pi_fixture_pilot_repository_url: Option<String>,
+    #[cfg(feature = "test-support")]
     pi_fixture_pilot_prompt: Option<String>,
     #[cfg(feature = "test-support")]
     pi_fixture_pilot_publish_mode: Option<PublishMode>,
@@ -159,6 +161,8 @@ impl AuthorizationCoordinator {
             decision_service: None,
             supervisor_client: None,
             workload_kind: WorkloadKind::PiCodingV1,
+            #[cfg(feature = "test-support")]
+            pi_fixture_pilot_repository_url: None,
             #[cfg(feature = "test-support")]
             pi_fixture_pilot_prompt: None,
             #[cfg(feature = "test-support")]
@@ -178,8 +182,13 @@ impl AuthorizationCoordinator {
     /// the existing allowlisted repository. It cannot be selected by Queue
     /// fields and is unavailable in production builds.
     #[cfg(feature = "test-support")]
-    pub fn with_pi_fixture_pilot_for_test(mut self, task_prompt: impl Into<String>) -> Self {
+    pub fn with_pi_fixture_pilot_for_test(
+        mut self,
+        repository_url: impl Into<String>,
+        task_prompt: impl Into<String>,
+    ) -> Self {
         self.workload_kind = WorkloadKind::PiCodingV1;
+        self.pi_fixture_pilot_repository_url = Some(repository_url.into());
         self.pi_fixture_pilot_prompt = Some(task_prompt.into());
         self.pi_fixture_pilot_publish_mode = Some(PublishMode::Pr);
         self
@@ -189,9 +198,11 @@ impl AuthorizationCoordinator {
     #[cfg(feature = "test-support")]
     pub fn with_pi_fixture_pilot_without_publication_for_test(
         mut self,
+        repository_url: impl Into<String>,
         task_prompt: impl Into<String>,
     ) -> Self {
         self.workload_kind = WorkloadKind::PiCodingV1;
+        self.pi_fixture_pilot_repository_url = Some(repository_url.into());
         self.pi_fixture_pilot_prompt = Some(task_prompt.into());
         self.pi_fixture_pilot_publish_mode = Some(PublishMode::None);
         self
@@ -568,19 +579,17 @@ impl AuthorizationCoordinator {
             return QueueDisposition::Acknowledge;
         }
         #[cfg(feature = "test-support")]
-        if self
-            .pi_fixture_pilot_prompt
-            .as_deref()
-            .is_some_and(|prompt| {
-                let request = &envelope.request;
-                request.repo_url.as_str() != fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL
-                    || request.git_ref != "main"
-                    || request.task_mode != TaskMode::Patch
-                    || Some(&request.publish_mode) != self.pi_fixture_pilot_publish_mode.as_ref()
-                    || request.task_prompt.as_deref() != Some(prompt)
-            })
-        {
-            return QueueDisposition::Acknowledge;
+        if let Some(prompt) = self.pi_fixture_pilot_prompt.as_deref() {
+            let Some(repository_url) = self.pi_fixture_pilot_repository_url.as_deref() else {
+                return QueueDisposition::Acknowledge;
+            };
+            let Some(publish_mode) = self.pi_fixture_pilot_publish_mode.as_ref() else {
+                return QueueDisposition::Acknowledge;
+            };
+            if !test_pilot_request_matches(&envelope.request, repository_url, prompt, publish_mode)
+            {
+                return QueueDisposition::Acknowledge;
+            }
         }
         #[cfg(feature = "test-support")]
         let explicit_test_pilot = self.pi_fixture_pilot_prompt.is_some();
@@ -1250,6 +1259,24 @@ impl AuthorizationCoordinator {
     }
 }
 
+#[cfg(feature = "test-support")]
+fn test_pilot_request_matches(
+    request: &SoyuzRunRequest,
+    repository_url: &str,
+    task_prompt: &str,
+    publish_mode: &PublishMode,
+) -> bool {
+    matches!(
+        repository_url,
+        fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL
+            | fossil_workspace::TESTACODA_FIXTURE_REPOSITORY_URL
+    ) && request.repo_url.as_str() == repository_url
+        && request.git_ref == "main"
+        && request.task_mode == TaskMode::Patch
+        && &request.publish_mode == publish_mode
+        && request.task_prompt.as_deref() == Some(task_prompt)
+}
+
 /// Runs durable reconciliation independently from Queue deliveries. It is
 /// supervised alongside the opt-in Queue poller and can also be invoked
 /// directly by deterministic tests and maintenance tools inside the crate.
@@ -1491,6 +1518,54 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     const RUN_ID_TEXT: &str = "f8a0c4c5-d628-7b93-a7cf-4b4629a28853";
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn test_pilot_gate_accepts_the_configured_testacoda_fixture() {
+        let request: SoyuzRunRequest = serde_json::from_value(serde_json::json!({
+            "repoUrl": fossil_workspace::TESTACODA_FIXTURE_REPOSITORY_URL,
+            "ref": "main",
+            "taskMode": "patch",
+            "publishMode": "none",
+            "taskPrompt": "Edit README.md only using the test fixture."
+        }))
+        .unwrap();
+
+        assert!(test_pilot_request_matches(
+            &request,
+            fossil_workspace::TESTACODA_FIXTURE_REPOSITORY_URL,
+            "Edit README.md only using the test fixture.",
+            &PublishMode::None,
+        ));
+
+        let mut unallowlisted_repository = request.clone();
+        unallowlisted_repository.repo_url =
+            url::Url::parse("https://github.com/CyanAutomation/other").unwrap();
+        assert!(!test_pilot_request_matches(
+            &unallowlisted_repository,
+            "https://github.com/CyanAutomation/other",
+            "Edit README.md only using the test fixture.",
+            &PublishMode::None,
+        ));
+
+        let mut wrong_prompt = request.clone();
+        wrong_prompt.task_prompt = Some("a different prompt".to_owned());
+        assert!(!test_pilot_request_matches(
+            &wrong_prompt,
+            fossil_workspace::TESTACODA_FIXTURE_REPOSITORY_URL,
+            "Edit README.md only using the test fixture.",
+            &PublishMode::None,
+        ));
+
+        let mut publication_enabled = request.clone();
+        publication_enabled.publish_mode = PublishMode::Pr;
+        assert!(!test_pilot_request_matches(
+            &publication_enabled,
+            fossil_workspace::TESTACODA_FIXTURE_REPOSITORY_URL,
+            "Edit README.md only using the test fixture.",
+            &PublishMode::None,
+        ));
+    }
 
     #[test]
     fn gateway_cost_report_timestamp_rejects_clock_errors() {

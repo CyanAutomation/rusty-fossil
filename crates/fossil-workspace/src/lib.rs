@@ -33,6 +33,8 @@ use uuid::Uuid;
 pub const PILOT_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/somatic";
 #[cfg(feature = "test-support")]
 pub const TEST_PI_FIXTURE_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/rusty-fossil";
+#[cfg(feature = "test-support")]
+pub const TESTACODA_FIXTURE_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/testacoda";
 pub const MAX_TASK_PROMPT_BYTES: usize = 32 * 1024;
 
 const GIT_OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
