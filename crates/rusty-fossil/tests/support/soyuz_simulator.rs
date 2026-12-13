@@ -123,6 +123,30 @@ impl SoyuzSimulator {
             .await;
     }
 
+    /// Seeds an already claimed canonical run for fail-closed recovery tests.
+    /// A zero-second lease is stale at the simulator's current clock.
+    #[allow(dead_code)] // Used by the normal-runtime Testacoda integration test.
+    pub async fn seed_claimed_run(
+        &self,
+        run_id: RunId,
+        display_id: impl Into<String>,
+        worker_id: impl Into<String>,
+        claim_callback_id: impl Into<String>,
+        lease_seconds: u64,
+    ) {
+        let mut state = self.inner.lock().await;
+        let now_ms = state.now_ms;
+        let mut run = SimRun::queued(run_id.to_string(), display_id.into(), None, now_ms);
+        run.status = SoyuzRunStatus::Claimed;
+        run.worker_id = Some(worker_id.into());
+        run.claim_callback_id = Some(claim_callback_id.into());
+        run.claim_expires_at = Some(format_time(
+            now_ms.saturating_add((lease_seconds.min(300) as i64).saturating_mul(1_000)),
+        ));
+        run.stage = Some("claimed".to_owned());
+        state.runs.insert(run_id.to_string(), run);
+    }
+
     #[allow(dead_code)] // Used by the Pi publication fixture integration test.
     pub async fn seed_queued_run_with_request(
         &self,

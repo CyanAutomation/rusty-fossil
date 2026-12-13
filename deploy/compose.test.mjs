@@ -70,6 +70,7 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
         "DOCKER_GID=64003",
         `RUSTY_FOSSIL_HOST_STATE_DIR=${join(temporaryDirectory, "state")}`,
         `FOSSIL_GATEWAY_HOST_STATE_DIR=${join(temporaryDirectory, "gateway-state")}`,
+        `FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR=${join(temporaryDirectory, "workspaces")}`,
         `RUSTY_FOSSIL_RUNTIME_DIR=${join(temporaryDirectory, "runtime")}`,
         "RUSTY_FOSSIL_HOST_PORT=0",
         "RUSTY_FOSSIL_IMAGE=",

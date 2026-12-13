@@ -69,6 +69,7 @@ export function startMockProvider({
   host = "0.0.0.0",
   port = 8788,
   mode = process.env.MOCK_MODE ?? "write",
+  responseDelayMillis = Number(process.env.MOCK_RESPONSE_DELAY_MILLIS ?? "0"),
   expectedReadme = process.env.MOCK_EXPECTED_README_FILE
     ? readFileSync(process.env.MOCK_EXPECTED_README_FILE, "utf8")
     : FIXTURE_CONTENT,
@@ -76,6 +77,9 @@ export function startMockProvider({
     ? readFileSync(process.env.MOCK_AUTH_TOKEN_FILE, "utf8").trim()
     : undefined,
 } = {}) {
+  if (!Number.isSafeInteger(responseDelayMillis) || responseDelayMillis < 0 || responseDelayMillis > 5000) {
+    throw new Error("mock response delay must be an integer from 0 to 5000 milliseconds");
+  }
   const server = createServer(async (request, response) => {
     if (request.method === "GET" && request.url === "/healthz") {
       response.writeHead(200).end("ok");
@@ -118,6 +122,9 @@ export function startMockProvider({
     console.info(
       `mock-provider: accepted model=${body.model} mode=${mode} tool_result=${body.messages.some((message) => message.role === "tool")}`,
     );
+    if (responseDelayMillis > 0) {
+      await new Promise((resolve) => setTimeout(resolve, responseDelayMillis));
+    }
     const events = completionResponse(body, mode, expectedReadme);
     response.writeHead(200, {
       "content-type": "text/event-stream",

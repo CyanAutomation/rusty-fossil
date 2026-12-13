@@ -10,6 +10,7 @@ services:
       MOCK_AUTH_TOKEN_FILE: /run/pilot/auth-token
       MOCK_EXPECTED_README_FILE: /run/pilot/expected-readme
       MOCK_MODE: ${PI_PILOT_MOCK_MODE:-write}
+      MOCK_RESPONSE_DELAY_MILLIS: ${PI_PILOT_MOCK_DELAY_MILLIS:-0}
     volumes:
       - type: bind
         source: ${PI_PILOT_SECRET_DIR:?Generate fixture-only test credentials}/auth-token

@@ -21,6 +21,7 @@ pub use docker::PiFixtureRuntime;
 pub use docker::{
     DockerConfigError, DockerRuntimeConfig, SupervisorExecutionMode,
     SupervisorExecutionModeParseError, SupervisorLimitSettings, SupervisorLimits,
+    TestacodaPilotRuntime,
 };
 pub use docker_service::{DockerSupervisor, DockerSupervisorMetricsSnapshot};
 pub use fossil_core::execution::SyntheticScenario;

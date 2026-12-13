@@ -179,6 +179,21 @@ jobs:
       - name: Run isolated Pi fixture and publish redacted summary
         run: bash worker/pi/test/run-docker-pilot.sh
 
+  testacoda-normal-runtime:
+    name: Test the default-off normal Testacoda runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify Docker Engine is available
+        run: docker info
+      - name: Run normal-runtime Testacoda integration with fake Soyuz and inference
+        run: bash worker/pi/test/run-normal-testacoda.sh
+
   linux-targets:
     name: Cross build (${{ matrix.target }})
     runs-on: ubuntu-latest

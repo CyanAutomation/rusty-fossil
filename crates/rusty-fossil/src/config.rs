@@ -115,6 +115,7 @@ pub struct AppConfig {
     pub senku_api_token: Option<SecretString>,
     pub supervisor_socket_path: Option<PathBuf>,
     pub supervisor_ipc_token_file: Option<PathBuf>,
+    pub testacoda_pilot_enabled: bool,
     pub queue_intake_mode: QueueIntakeMode,
     pub polling_interval: Duration,
     pub request_timeout: Duration,
@@ -165,6 +166,7 @@ impl fmt::Debug for AppConfig {
                 &self.supervisor_ipc_token_file.is_some(),
             )
             .field("queue_intake_mode", &self.queue_intake_mode)
+            .field("testacoda_pilot_enabled", &self.testacoda_pilot_enabled)
             .field(
                 "controlled_queue_id_configured",
                 &self.controlled_queue_id.is_some(),
@@ -272,6 +274,11 @@ impl AppConfig {
         let supervisor_socket_path = get("RUSTY_FOSSIL_SUPERVISOR_SOCKET").map(PathBuf::from);
         let supervisor_ipc_token_file =
             get("RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE").map(PathBuf::from);
+        let testacoda_pilot_enabled = match get("RUSTY_FOSSIL_TESTACODA_PILOT") {
+            None | Some("false") => false,
+            Some("true") => true,
+            _ => return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_PILOT")),
+        };
         let queue_intake_mode = QueueIntakeMode::parse(get("RUSTY_FOSSIL_QUEUE_INTAKE"))?;
         if supervisor_socket_path.is_some() != supervisor_ipc_token_file.is_some() {
             return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_SUPERVISOR_IPC"));
@@ -325,6 +332,7 @@ impl AppConfig {
             senku_api_token,
             supervisor_socket_path,
             supervisor_ipc_token_file,
+            testacoda_pilot_enabled,
             queue_intake_mode,
             polling_interval,
             request_timeout,
@@ -332,6 +340,19 @@ impl AppConfig {
             log_level,
             bind,
         };
+        if config.testacoda_pilot_enabled {
+            let soyuz_configured = config.soyuz_api_origin.is_some()
+                && config.worker_api_token.is_some()
+                && config.worker_id.is_some();
+            let supervisor_configured = config.supervisor_socket_path.is_some()
+                && config.supervisor_ipc_token_file.is_some();
+            if !(soyuz_configured && supervisor_configured) {
+                return Err(ConfigError::MissingRequiredConfiguration(
+                    "Testacoda pilot requires Soyuz credentials and authenticated supervisor IPC"
+                        .to_owned(),
+                ));
+            }
+        }
         if config.queue_intake_mode == QueueIntakeMode::Controlled {
             let queue_configured = config.cloudflare_account_id.is_some()
                 && config.controlled_queue_id.is_some()
@@ -739,6 +760,7 @@ mod tests {
         let default = AppConfig::from_pairs([]).unwrap();
         assert_eq!(default.cloudflare_queue_visibility_timeout_ms, 60_000);
         assert_eq!(default.queue_intake_mode, QueueIntakeMode::Paused);
+        assert!(!default.testacoda_pilot_enabled);
 
         let configured = AppConfig::from_pairs([(
             "CLOUDFLARE_QUEUE_VISIBILITY_TIMEOUT_MS".to_owned(),
@@ -755,6 +777,45 @@ mod tests {
                 "CLOUDFLARE_QUEUE_VISIBILITY_TIMEOUT_MS"
             ))
         ));
+    }
+
+    #[test]
+    fn testacoda_pilot_is_default_off_and_requires_authorized_runtime_inputs() {
+        assert!(matches!(
+            AppConfig::from_pairs([("RUSTY_FOSSIL_TESTACODA_PILOT".to_owned(), "true".to_owned())]),
+            Err(ConfigError::MissingRequiredConfiguration(_))
+        ));
+        assert!(matches!(
+            AppConfig::from_pairs([("RUSTY_FOSSIL_TESTACODA_PILOT".to_owned(), "yes".to_owned())]),
+            Err(ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_PILOT"))
+        ));
+
+        let configured = AppConfig::from_pairs([
+            ("RUSTY_FOSSIL_TESTACODA_PILOT".to_owned(), "true".to_owned()),
+            (
+                "SOYUZ_API_ORIGIN".to_owned(),
+                "https://soyuz.example".to_owned(),
+            ),
+            (
+                "SOYUZ_WORKER_API_TOKEN".to_owned(),
+                "test-worker-token".to_owned(),
+            ),
+            (
+                "SOYUZ_WORKER_ID".to_owned(),
+                "testacoda-pilot-worker".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_SOCKET".to_owned(),
+                "/tmp/supervisor.sock".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE".to_owned(),
+                "/tmp/supervisor-token".to_owned(),
+            ),
+        ])
+        .unwrap();
+        assert!(configured.testacoda_pilot_enabled);
+        assert_eq!(configured.queue_intake_mode, QueueIntakeMode::Paused);
     }
 
     #[test]

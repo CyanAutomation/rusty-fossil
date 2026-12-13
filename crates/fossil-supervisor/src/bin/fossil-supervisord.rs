@@ -4,7 +4,7 @@ use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
 use fossil_storage::SqliteStore;
 use fossil_supervisor::{
     DockerRuntimeConfig, DockerSupervisor, SupervisorExecutionMode, SupervisorIpcServer,
-    SupervisorLimitSettings, SupervisorLimits, read_ipc_token_file,
+    SupervisorLimitSettings, SupervisorLimits, TestacodaPilotRuntime, read_ipc_token_file,
 };
 use secrecy::SecretString;
 use std::path::PathBuf;
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let origin = Url::parse(&required("SOYUZ_API_ORIGIN")?)?;
     let soyuz_token = read_secret_file("SOYUZ_WORKER_API_TOKEN_FILE")?;
     let ipc_token = read_ipc_token_file(required_path("FOSSIL_SUPERVISOR_IPC_TOKEN_FILE")?)?;
-    let scenario = if execution_mode.execution_enabled() {
+    let scenario = if execution_mode == SupervisorExecutionMode::Synthetic {
         parse_scenario(&required("FOSSIL_SUPERVISOR_SCENARIO")?)?
     } else {
         SyntheticScenario::Success
@@ -98,6 +98,26 @@ fn runtime_config(
     docker_socket: PathBuf,
     limits: SupervisorLimits,
 ) -> Result<DockerRuntimeConfig, Box<dyn std::error::Error>> {
+    if execution_mode == SupervisorExecutionMode::TestacodaPilot {
+        let workspace_root = required_path("FOSSIL_SUPERVISOR_PI_WORKSPACE_ROOT")?;
+        let worker_network = required("FOSSIL_SUPERVISOR_PI_WORKER_NETWORK")?;
+        let gateway_ca_certificate = required_path("FOSSIL_SUPERVISOR_GATEWAY_CA_FILE")?;
+        let gateway_signing_key = read_secret_file("FOSSIL_SUPERVISOR_GATEWAY_SIGNING_KEY_FILE")?;
+        let model = required("FOSSIL_SUPERVISOR_PI_MODEL")?;
+        let image = image.ok_or("FOSSIL_SUPERVISOR_IMAGE must be the trusted Pi worker digest")?;
+        return Ok(DockerRuntimeConfig::with_testacoda_pilot(
+            image,
+            docker_socket,
+            limits,
+            TestacodaPilotRuntime {
+                workspace_root,
+                worker_network,
+                gateway_ca_certificate,
+                gateway_signing_key,
+                model,
+            },
+        )?);
+    }
     #[cfg(feature = "test-support")]
     if execution_mode == SupervisorExecutionMode::Synthetic
         && let Ok(test_image_id) = std::env::var("FOSSIL_SUPERVISOR_TEST_IMAGE_ID")

@@ -10,14 +10,13 @@
 use fossil_core::queue::{PublishMode, SoyuzRunRequest, TaskMode};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-#[cfg(feature = "test-support")]
 use std::fs::OpenOptions;
 use std::io;
-#[cfg(feature = "test-support")]
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 use std::process::Command as StdCommand;
 use std::process::Stdio;
 use std::time::Duration;
@@ -30,11 +29,16 @@ use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
 
-pub const PILOT_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/somatic";
+pub const TESTACODA_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/testacoda";
+pub const PILOT_REPOSITORY_URL: &str = TESTACODA_REPOSITORY_URL;
+pub const TESTACODA_TASK_PROMPT: &str = "Edit README.md only. On the existing line beginning `These source counts are estimates.`, replace the plain `docs/metrics.md` reference with `[scan limits and methodology](docs/metrics.md)`. Preserve every other byte and do not edit any other file.";
+pub const TESTACODA_README_OLD_LINE: &str =
+    "These source counts are estimates. See docs/metrics.md for the scan limits and methodology.";
+pub const TESTACODA_README_NEW_LINE: &str = "These source counts are estimates. See [scan limits and methodology](docs/metrics.md) for the scan limits and methodology.";
 #[cfg(feature = "test-support")]
 pub const TEST_PI_FIXTURE_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/rusty-fossil";
 #[cfg(feature = "test-support")]
-pub const TESTACODA_FIXTURE_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/testacoda";
+pub const TESTACODA_FIXTURE_REPOSITORY_URL: &str = TESTACODA_REPOSITORY_URL;
 pub const MAX_TASK_PROMPT_BYTES: usize = 32 * 1024;
 
 const GIT_OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
@@ -239,9 +243,9 @@ pub struct RepositoryPolicy {
 }
 
 impl RepositoryPolicy {
-    /// Create the initial single-repository pilot policy.
+    /// Create the fixed Testacoda pilot policy.
     pub fn pilot(workspace_root: impl AsRef<Path>) -> Result<Self, WorkspaceError> {
-        Self::new(workspace_root, [PILOT_REPOSITORY_URL])
+        Self::new(workspace_root, [TESTACODA_REPOSITORY_URL])
     }
 
     /// Create a policy from operator-owned exact HTTPS repository URLs.
@@ -420,10 +424,9 @@ impl RepositoryPolicy {
     }
 
     /// Prepare a local test fixture with the same repository policy and
-    /// inspection rules as the remote pilot. This method is compiled only in
-    /// `test-support` builds; it accepts a local Git object store so the test
-    /// never fetches an external repository.
-    #[cfg(feature = "test-support")]
+    /// inspection rules as the remote pilot. This helper is available only to
+    /// unit tests and explicit `test-support` builds; it never fetches a repo.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn prepare_local_fixture_for_test(
         &self,
         request: &SoyuzRunRequest,
@@ -525,8 +528,7 @@ impl RepositoryPolicy {
     /// Atomically stage the existing bounded prompt payload as an immutable
     /// file beside the per-run checkout. Replays reuse it only when its bytes
     /// match the canonical descriptor exactly.
-    #[cfg(feature = "test-support")]
-    pub fn stage_prompt_for_test(
+    pub fn stage_prompt(
         &self,
         identity: &WorkspaceIdentity,
         prompt: &str,
@@ -574,11 +576,71 @@ impl RepositoryPolicy {
         })
     }
 
-    /// The immutable prompt path associated with one safe workspace identity.
     #[cfg(feature = "test-support")]
+    pub fn stage_prompt_for_test(
+        &self,
+        identity: &WorkspaceIdentity,
+        prompt: &str,
+    ) -> Result<PromptPayload, WorkspaceError> {
+        self.stage_prompt(identity, prompt)
+    }
+
+    /// The immutable prompt path associated with one safe workspace identity.
     pub fn prompt_path(&self, identity: &WorkspaceIdentity) -> PathBuf {
         self.workspace_root
             .join(format!("{}.task-prompt", identity.as_str()))
+    }
+
+    /// Confirm the one operator-owned Testacoda edit from the immutable base
+    /// tree. This uses trusted Git metadata and a direct filesystem scan; it
+    /// never executes validation commands supplied by the Queue payload.
+    pub async fn validate_testacoda_readme_change(
+        &self,
+        workspace: &PreparedWorkspace,
+    ) -> Result<Vec<WorkspaceChange>, WorkspaceError> {
+        if workspace.repository_url != TESTACODA_REPOSITORY_URL
+            || workspace.authorized_git_ref != "main"
+        {
+            return Err(WorkspaceError::RepositoryNotApproved);
+        }
+        let changes = self.inspect_changes(workspace).await?;
+        if changes.len() != 1
+            || changes[0].path != "README.md"
+            || changes[0].status != 'M'
+            || changes[0].old_mode != "100644"
+            || changes[0].new_mode != "100644"
+        {
+            return Err(WorkspaceError::UnsupportedWorkspaceChange);
+        }
+        let base = self
+            .run_git_output(
+                &workspace.path,
+                &[
+                    "show".to_owned(),
+                    format!("{}:README.md", workspace.resolved_commit),
+                ],
+                None,
+                MAX_WORKSPACE_FILE_BYTES as usize,
+            )
+            .await?;
+        let base = std::str::from_utf8(&base).map_err(|_| WorkspaceError::InvalidGitOutput)?;
+        if base.matches(TESTACODA_README_OLD_LINE).count() != 1 {
+            return Err(WorkspaceError::UnsupportedWorkspaceChange);
+        }
+        let expected = base.replacen(TESTACODA_README_OLD_LINE, TESTACODA_README_NEW_LINE, 1);
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let mut actual = Vec::new();
+        options
+            .open(workspace.path.join("README.md"))?
+            .take(MAX_WORKSPACE_FILE_BYTES + 1)
+            .read_to_end(&mut actual)?;
+        if actual != expected.as_bytes() {
+            return Err(WorkspaceError::UnsupportedWorkspaceChange);
+        }
+        Ok(changes)
     }
 
     /// Reopen an existing per-run checkout from persisted host metadata after
@@ -755,7 +817,6 @@ impl RepositoryPolicy {
             make_workspace_directories_removable(&path)?;
             remove_direct_child(&self.workspace_root, &path)?;
         }
-        #[cfg(feature = "test-support")]
         {
             let prompt = self.prompt_path(identity);
             if path_exists_no_follow(&prompt)? {
@@ -1539,7 +1600,7 @@ fn remove_direct_child(root: &Path, path: &Path) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 fn local_git_command(cwd: &Path) -> StdCommand {
     let mut command = StdCommand::new("git");
     command
@@ -1576,7 +1637,7 @@ fn local_git_command(cwd: &Path) -> StdCommand {
     command
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 fn local_git_quiet(cwd: &Path, args: &[&str]) -> Result<(), WorkspaceError> {
     let status = local_git_command(cwd)
         .args(args)
@@ -1592,7 +1653,7 @@ fn local_git_quiet(cwd: &Path, args: &[&str]) -> Result<(), WorkspaceError> {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 fn local_git_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, WorkspaceError> {
     let output = local_git_command(cwd)
         .args(args)
@@ -1610,14 +1671,14 @@ fn local_git_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, WorkspaceError
     Ok(output.stdout)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 fn local_git_text(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
     let output = local_git_output(cwd, args)?;
     let text = std::str::from_utf8(&output).map_err(|_| WorkspaceError::InvalidGitOutput)?;
     Ok(text.trim().to_owned())
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 fn local_git_clone(
     cwd: &Path,
     source_repository: &Path,
@@ -1643,7 +1704,6 @@ fn local_git_clone(
     )
 }
 
-#[cfg(feature = "test-support")]
 fn hex_digest(digest: &ring::digest::Digest) -> String {
     digest
         .as_ref()
@@ -2060,10 +2120,11 @@ mod tests {
     #[cfg(feature = "test-support")]
     use super::TEST_PI_FIXTURE_REPOSITORY_URL;
     use super::{
-        GitConnectProxy, PILOT_REPOSITORY_URL, PreparedWorkspace, RepositoryPolicy, WorkspaceError,
-        WorkspaceIdentity, allowed_connect_authority, is_public_destination,
-        parse_ls_remote_result, parse_proxy_connect_request, prepare_worker_access,
-        proxy_error_response, public_git_destinations, read_bounded_output,
+        GitConnectProxy, PILOT_REPOSITORY_URL, PreparedWorkspace, RepositoryPolicy,
+        TESTACODA_README_NEW_LINE, TESTACODA_README_OLD_LINE, TESTACODA_REPOSITORY_URL,
+        TESTACODA_TASK_PROMPT, WorkspaceError, WorkspaceIdentity, allowed_connect_authority,
+        is_public_destination, parse_ls_remote_result, parse_proxy_connect_request,
+        prepare_worker_access, proxy_error_response, public_git_destinations, read_bounded_output,
         validate_repository_tree,
     };
     use fossil_core::queue::SoyuzRunRequest;
@@ -2083,6 +2144,73 @@ mod tests {
             "publishMode": publish_mode
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn trusted_testacoda_validation_accepts_only_the_exact_readme_replacement() {
+        let directory = tempdir().unwrap();
+        let workspace_root = directory.path().join("workspaces");
+        std::fs::create_dir(&workspace_root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&workspace_root, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let source = directory.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+
+        fn git(cwd: &std::path::Path, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+
+        git(&source, &["init", "--quiet", "-b", "main"]);
+        git(&source, &["config", "user.name", "Rusty Fossil Test"]);
+        git(&source, &["config", "user.email", "test@example.invalid"]);
+        let base = format!("# Testacoda\n\n{TESTACODA_README_OLD_LINE}\n");
+        std::fs::write(source.join("README.md"), base).unwrap();
+        git(&source, &["add", "README.md"]);
+        git(&source, &["commit", "--quiet", "-m", "seed README"]);
+        let commit = git(&source, &["rev-parse", "HEAD"]);
+
+        let policy = RepositoryPolicy::new(&workspace_root, [TESTACODA_REPOSITORY_URL]).unwrap();
+        let mut task = request(TESTACODA_REPOSITORY_URL, "main", "none");
+        task.task_prompt = Some(TESTACODA_TASK_PROMPT.to_owned());
+        let identity = WorkspaceIdentity::new();
+        let workspace = policy
+            .prepare_local_fixture_for_test(&task, &source, &commit, identity.clone())
+            .await
+            .unwrap();
+        let expected = format!("# Testacoda\n\n{}\n", TESTACODA_README_NEW_LINE);
+        std::fs::write(workspace.path.join("README.md"), &expected).unwrap();
+        let changes = policy
+            .validate_testacoda_readme_change(&workspace)
+            .await
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "README.md");
+
+        std::fs::write(
+            workspace.path.join("README.md"),
+            format!("{expected}Unexpected extra edit.\n"),
+        )
+        .unwrap();
+        assert!(matches!(
+            policy.validate_testacoda_readme_change(&workspace).await,
+            Err(WorkspaceError::UnsupportedWorkspaceChange)
+        ));
+        policy.cleanup(&identity).unwrap();
     }
 
     fn policy(root: &std::path::Path) -> RepositoryPolicy {

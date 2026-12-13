@@ -257,23 +257,36 @@ impl SupervisorIpcServer {
         let pending_launches = self
             .store
             .container_launches_requiring_reconciliation()
-            .map_err(|_| SupervisorIpcError::Service)?;
+            .map_err(|error| {
+                error!(error = ?error, "could not load supervisor recovery state");
+                SupervisorIpcError::Service
+            })?;
         validate_startup_recovery_state(
             self.supervisor.execution_enabled(),
             pending_launches.len(),
         )?;
-        prepare_socket_directory(&self.socket_path).map_err(|_| SupervisorIpcError::Service)?;
+        prepare_socket_directory(&self.socket_path).map_err(|error| {
+            error!(error = %error, "could not prepare supervisor IPC socket directory");
+            SupervisorIpcError::Service
+        })?;
         remove_stale_socket(&self.socket_path).await?;
-        let listener =
-            UnixListener::bind(&self.socket_path).map_err(|_| SupervisorIpcError::Service)?;
+        let listener = UnixListener::bind(&self.socket_path).map_err(|error| {
+            error!(error = %error, "could not bind supervisor IPC socket");
+            SupervisorIpcError::Service
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|_| SupervisorIpcError::Service)?;
+                .map_err(|error| {
+                    error!(error = %error, "could not secure supervisor IPC socket");
+                    SupervisorIpcError::Service
+                })?;
         }
-        let _socket_guard =
-            SocketPathGuard::new(&self.socket_path).map_err(|_| SupervisorIpcError::Service)?;
+        let _socket_guard = SocketPathGuard::new(&self.socket_path).map_err(|error| {
+            error!(error = %error, "could not guard supervisor IPC socket");
+            SupervisorIpcError::Service
+        })?;
         let active = Arc::new(Mutex::new(HashSet::new()));
         let recovery_supervisor = self.supervisor.clone();
         let recovery_store = self.store.clone();
@@ -685,18 +698,26 @@ async fn remove_stale_socket(path: &Path) -> Result<(), SupervisorIpcError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(SupervisorIpcError::Service),
+        Err(error) => {
+            error!(error = %error, "could not inspect existing supervisor IPC socket");
+            return Err(SupervisorIpcError::Service);
+        }
     };
     if !metadata.file_type().is_socket() {
+        error!("refusing to replace a non-socket supervisor IPC path");
         return Err(SupervisorIpcError::Service);
     }
     if matches!(
         timeout(Duration::from_millis(250), UnixStream::connect(path)).await,
         Ok(Ok(_))
     ) {
+        error!("refusing to replace an active supervisor IPC socket");
         return Err(SupervisorIpcError::Service);
     }
-    std::fs::remove_file(path).map_err(|_| SupervisorIpcError::Service)
+    std::fs::remove_file(path).map_err(|error| {
+        error!(error = %error, "could not remove stale supervisor IPC socket");
+        SupervisorIpcError::Service
+    })
 }
 
 struct SocketPathGuard {
