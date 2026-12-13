@@ -1,12 +1,11 @@
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use fossil_core::execution::SyntheticScenario;
-#[cfg(feature = "test-support")]
 use fossil_gateway::GatewayTokenSigner;
 use fossil_storage::{ContainerLaunchRecord, WorkloadKind};
+use fossil_workspace::{RepositoryPolicy, TESTACODA_REPOSITORY_URL, WorkspaceIdentity};
 #[cfg(feature = "test-support")]
 use fossil_workspace::{TEST_PI_FIXTURE_REPOSITORY_URL, TESTACODA_FIXTURE_REPOSITORY_URL};
-#[cfg(feature = "test-support")]
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use std::collections::HashMap;
 #[cfg(feature = "test-support")]
 use std::fs;
@@ -52,6 +51,8 @@ pub enum DockerConfigError {
     InvalidLimits,
     #[error("Docker runtime only accepts the configured synthetic workload")]
     UnsupportedWorkload,
+    #[error("Testacoda pilot configuration is invalid")]
+    InvalidTestacodaPilot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,10 +60,11 @@ pub enum SupervisorExecutionMode {
     #[default]
     Disabled,
     Synthetic,
+    TestacodaPilot,
 }
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-#[error("supervisor execution mode must be 'disabled' or 'synthetic'")]
+#[error("supervisor execution mode must be 'disabled', 'synthetic', or 'testacoda_pilot'")]
 pub struct SupervisorExecutionModeParseError;
 
 impl FromStr for SupervisorExecutionMode {
@@ -72,6 +74,7 @@ impl FromStr for SupervisorExecutionMode {
         match value {
             "disabled" => Ok(Self::Disabled),
             "synthetic" => Ok(Self::Synthetic),
+            "testacoda_pilot" => Ok(Self::TestacodaPilot),
             _ => Err(SupervisorExecutionModeParseError),
         }
     }
@@ -79,7 +82,7 @@ impl FromStr for SupervisorExecutionMode {
 
 impl SupervisorExecutionMode {
     pub const fn execution_enabled(self) -> bool {
-        matches!(self, Self::Synthetic)
+        matches!(self, Self::Synthetic | Self::TestacodaPilot)
     }
 }
 
@@ -180,10 +183,23 @@ pub struct DockerRuntimeConfig {
     image: Option<String>,
     socket_path: PathBuf,
     limits: SupervisorLimits,
+    testacoda_pilot: Option<TestacodaPilotRuntime>,
     #[cfg(feature = "test-support")]
     pi_fixture: Option<PiFixtureRuntime>,
     #[cfg(feature = "test-support")]
     test_barrier: Option<TestBarrierConfig>,
+}
+
+/// Operator-owned inputs for the fixed Testacoda README pilot. Repository,
+/// prompt, validation, publication mode, and worker image are release policy;
+/// none of those values are selected by Queue data.
+#[derive(Debug, Clone)]
+pub struct TestacodaPilotRuntime {
+    pub workspace_root: PathBuf,
+    pub worker_network: String,
+    pub gateway_ca_certificate: PathBuf,
+    pub gateway_signing_key: SecretString,
+    pub model: String,
 }
 
 #[cfg(feature = "test-support")]
@@ -277,8 +293,50 @@ impl DockerRuntimeConfig {
                 }
                 Some(image)
             }
+            SupervisorExecutionMode::TestacodaPilot => {
+                return Err(DockerConfigError::InvalidTestacodaPilot);
+            }
         };
         Self::build(execution_mode, image, socket_path.into(), limits)
+    }
+
+    pub fn with_testacoda_pilot(
+        image: impl Into<String>,
+        socket_path: impl Into<PathBuf>,
+        limits: SupervisorLimits,
+        pilot: TestacodaPilotRuntime,
+    ) -> Result<Self, DockerConfigError> {
+        let image = image.into();
+        if image != fossil_storage::trusted_pi_worker_image()
+            || pilot.worker_network.is_empty()
+            || pilot.worker_network.len() > 64
+            || !pilot
+                .worker_network
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+            || pilot.model.is_empty()
+            || pilot.model.len() > 200
+            || !pilot
+                .model
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._:@/-".contains(&byte))
+            || GatewayTokenSigner::new(pilot.gateway_signing_key.clone()).is_err()
+        {
+            return Err(DockerConfigError::InvalidTestacodaPilot);
+        }
+        RepositoryPolicy::new(&pilot.workspace_root, [TESTACODA_REPOSITORY_URL])
+            .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
+        validate_readonly_file(&pilot.gateway_ca_certificate)?;
+        let config = Self::build(
+            SupervisorExecutionMode::TestacodaPilot,
+            Some(image),
+            socket_path.into(),
+            limits,
+        )?;
+        Ok(Self {
+            testacoda_pilot: Some(pilot),
+            ..config
+        })
     }
 
     #[cfg(feature = "test-support")]
@@ -322,7 +380,7 @@ impl DockerRuntimeConfig {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             || GatewayTokenSigner::new(fixture.gateway_signing_key.clone()).is_err()
-            || !valid_fixture_secret(fixture.gateway_auth_token.expose_secret())
+            || !valid_pilot_secret(fixture.gateway_auth_token.expose_secret())
         {
             return Err(DockerConfigError::UnsupportedWorkload);
         }
@@ -395,6 +453,7 @@ impl DockerRuntimeConfig {
             image,
             socket_path,
             limits,
+            testacoda_pilot: None,
             #[cfg(feature = "test-support")]
             pi_fixture: None,
             #[cfg(feature = "test-support")]
@@ -422,6 +481,10 @@ impl DockerRuntimeConfig {
         self.limits
     }
 
+    pub(crate) fn testacoda_pilot(&self) -> Option<&TestacodaPilotRuntime> {
+        self.testacoda_pilot.as_ref()
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn pi_fixture(&self) -> Option<&PiFixtureRuntime> {
         self.pi_fixture.as_ref()
@@ -435,6 +498,27 @@ impl DockerRuntimeConfig {
     }
 
     pub(crate) fn effective_policy_json(&self) -> String {
+        if let Some(pilot) = &self.testacoda_pilot {
+            return serde_json::json!({
+                "capabilities": "drop_all",
+                "cpu_millicores": self.limits.cpu_millicores,
+                "memory_mib": self.limits.memory_mib,
+                "network_mode": pilot.worker_network,
+                "no_new_privileges": true,
+                "pid_limit": self.limits.pid_limit,
+                "read_only_rootfs": true,
+                "runtime_limit_ms": self.limits.max_runtime.as_millis(),
+                "temporary_storage_mib": self.limits.temporary_storage_mib,
+                "user": "65532:65532",
+                "workload": "testacoda-readme-pilot-v1",
+                "workspace_group_id": unsafe { libc::getegid() },
+                "workspace_mount": "run-scoped-read-write",
+                "prompt_mount": "read-only",
+                "token_mount": "run-scoped-read-only",
+                "gateway_ca_mount": "read-only"
+            })
+            .to_string();
+        }
         #[cfg(feature = "test-support")]
         if let Some(fixture) = &self.pi_fixture {
             return serde_json::json!({
@@ -480,6 +564,9 @@ impl DockerRuntimeConfig {
     ) -> Result<ContainerCreateBody, DockerConfigError> {
         let image = self.image().ok_or(DockerConfigError::ExecutionDisabled)?;
         if launch.workload_kind == WorkloadKind::PiCodingV1 {
+            if self.testacoda_pilot.is_some() {
+                return self.testacoda_pilot_container_config(launch, image);
+            }
             #[cfg(feature = "test-support")]
             {
                 return self.pi_fixture_container_config(launch, image);
@@ -576,6 +663,67 @@ impl DockerRuntimeConfig {
             host_config: Some(host_config),
             ..Default::default()
         })
+    }
+
+    fn testacoda_pilot_container_config(
+        &self,
+        launch: &ContainerLaunchRecord,
+        image: &str,
+    ) -> Result<ContainerCreateBody, DockerConfigError> {
+        let pilot = self
+            .testacoda_pilot
+            .as_ref()
+            .ok_or(DockerConfigError::InvalidTestacodaPilot)?;
+        let identity = WorkspaceIdentity::parse(
+            launch
+                .workspace_identity
+                .as_deref()
+                .ok_or(DockerConfigError::UnsupportedWorkload)?,
+        )
+        .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        if launch.workload_version != 1
+            || launch.profile_version != "pi-coding-v1"
+            || image != fossil_storage::trusted_pi_worker_image()
+            || launch.image_identity.as_deref() != Some(image)
+            || launch.repository_url.as_deref() != Some(TESTACODA_REPOSITORY_URL)
+            || launch.authorized_git_ref.as_deref() != Some("main")
+            || !launch.resolved_commit.as_deref().is_some_and(is_git_commit)
+        {
+            return Err(DockerConfigError::UnsupportedWorkload);
+        }
+        let policy = RepositoryPolicy::new(&pilot.workspace_root, [TESTACODA_REPOSITORY_URL])
+            .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        let (workspace, git_metadata) = policy
+            .validate_worker_mount_paths(&identity)
+            .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        let root = std::fs::canonicalize(&pilot.workspace_root)
+            .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        if workspace.parent() != Some(root.as_path()) {
+            return Err(DockerConfigError::UnsupportedWorkload);
+        }
+        let prompt = validate_readonly_file(&policy.prompt_path(&identity))?;
+        let token = validate_readonly_file(
+            &pilot
+                .workspace_root
+                .join(format!("{}.gateway-token", identity.as_str())),
+        )?;
+        let ca = validate_readonly_file(&pilot.gateway_ca_certificate)?;
+        let mounts = vec![
+            format!("{}:/workspace:rw", workspace.display()),
+            format!("{}:/workspace/.git:ro", git_metadata.display()),
+            format!("{}:/run/fossil/task-prompt.txt:ro", prompt.display()),
+            format!("{}:/run/fossil/gateway-token:ro", token.display()),
+            format!("{}:/run/fossil/gateway-ca.pem:ro", ca.display()),
+        ];
+        pi_worker_container_config(
+            launch,
+            image,
+            &pilot.worker_network,
+            &pilot.model,
+            self.limits,
+            mounts,
+            None,
+        )
     }
 
     #[cfg(feature = "test-support")]
@@ -711,11 +859,10 @@ impl DockerRuntimeConfig {
 }
 
 #[cfg(feature = "test-support")]
-fn valid_fixture_secret(value: &str) -> bool {
+fn valid_pilot_secret(value: &str) -> bool {
     (32..=4096).contains(&value.len()) && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
 }
 
-#[cfg(feature = "test-support")]
 fn validate_readonly_file(path: &Path) -> Result<PathBuf, DockerConfigError> {
     use std::os::unix::fs::PermissionsExt;
     let metadata =
@@ -727,6 +874,99 @@ fn validate_readonly_file(path: &Path) -> Result<PathBuf, DockerConfigError> {
         return Err(DockerConfigError::UnsupportedWorkload);
     }
     std::fs::canonicalize(path).map_err(|_| DockerConfigError::UnsupportedWorkload)
+}
+
+fn is_git_commit(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn pi_worker_container_config(
+    launch: &ContainerLaunchRecord,
+    image: &str,
+    network: &str,
+    model: &str,
+    limits: SupervisorLimits,
+    mounts: Vec<String>,
+    test_instance_id: Option<&str>,
+) -> Result<ContainerCreateBody, DockerConfigError> {
+    let mut labels = HashMap::from([
+        ("io.rusty-fossil.managed".to_owned(), "true".to_owned()),
+        (
+            "io.rusty-fossil.run-id".to_owned(),
+            launch.run_id.to_string(),
+        ),
+        (
+            "io.rusty-fossil.worker-id".to_owned(),
+            launch.worker_id.to_string(),
+        ),
+        (
+            "io.rusty-fossil.claim-callback-id".to_owned(),
+            launch.claim_callback_id.to_string(),
+        ),
+        (
+            "io.rusty-fossil.start-callback-id".to_owned(),
+            launch.start_callback_id.to_string(),
+        ),
+        (
+            "io.rusty-fossil.workload-version".to_owned(),
+            "pi-coding-v1".to_owned(),
+        ),
+    ]);
+    if let Some(instance_id) = test_instance_id {
+        labels.insert(
+            "io.rusty-fossil.test-pilot-instance".to_owned(),
+            instance_id.to_owned(),
+        );
+    }
+    let mut temporary_filesystems = HashMap::new();
+    temporary_filesystems.insert(
+        "/tmp".to_owned(),
+        format!(
+            "rw,noexec,nosuid,nodev,size={}",
+            limits.temporary_storage_mib * 1024 * 1024
+        ),
+    );
+    let mut logging_options = HashMap::new();
+    logging_options.insert("max-size".to_owned(), "1m".to_owned());
+    logging_options.insert("max-file".to_owned(), "1".to_owned());
+    let memory_bytes = (limits.memory_mib * 1024 * 1024) as i64;
+    let nano_cpus = (limits.cpu_millicores * 1_000_000) as i64;
+    let host_config = HostConfig {
+        auto_remove: Some(false),
+        cap_drop: Some(vec!["ALL".to_owned()]),
+        devices: None,
+        binds: Some(mounts),
+        memory: Some(memory_bytes),
+        memory_swap: Some(memory_bytes),
+        nano_cpus: Some(nano_cpus),
+        oom_kill_disable: Some(false),
+        pids_limit: Some(limits.pid_limit as i64),
+        privileged: Some(false),
+        readonly_rootfs: Some(true),
+        security_opt: Some(vec!["no-new-privileges:true".to_owned()]),
+        tmpfs: Some(temporary_filesystems),
+        log_config: Some(HostConfigLogConfig {
+            typ: Some("json-file".to_owned()),
+            config: Some(logging_options),
+        }),
+        network_mode: Some(network.to_owned()),
+        group_add: Some(vec![unsafe { libc::getegid() }.to_string()]),
+        ..Default::default()
+    };
+    Ok(ContainerCreateBody {
+        image: Some(image.to_owned()),
+        user: Some("65532:65532".to_owned()),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        attach_stdin: Some(false),
+        open_stdin: Some(false),
+        tty: Some(false),
+        env: Some(vec![format!("FOSSIL_PI_MODEL={model}")]),
+        labels: Some(labels),
+        stop_timeout: Some(limits.cancellation_grace.as_secs() as i64),
+        host_config: Some(host_config),
+        ..Default::default()
+    })
 }
 
 fn is_digest_pinned_image(image: &str) -> bool {
@@ -866,7 +1106,48 @@ mod tests {
             "synthetic".parse::<SupervisorExecutionMode>().unwrap(),
             SupervisorExecutionMode::Synthetic
         );
+        assert_eq!(
+            "testacoda_pilot"
+                .parse::<SupervisorExecutionMode>()
+                .unwrap(),
+            SupervisorExecutionMode::TestacodaPilot
+        );
         assert!("pi".parse::<SupervisorExecutionMode>().is_err());
+    }
+
+    #[test]
+    fn normal_pilot_rejects_any_worker_digest_other_than_the_release_pin() {
+        let wrong_image = format!(
+            "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
+            "0".repeat(64)
+        );
+        let pilot = TestacodaPilotRuntime {
+            workspace_root: PathBuf::from("/unused/workspaces"),
+            worker_network: "rusty-fossil-pi-worker-internal".to_owned(),
+            gateway_ca_certificate: PathBuf::from("/unused/ca.pem"),
+            gateway_signing_key: SecretString::from("pilot-signing-key-material".to_owned()),
+            model: "gateway/disposable-test-model".to_owned(),
+        };
+        assert_eq!(
+            DockerRuntimeConfig::with_testacoda_pilot(
+                wrong_image,
+                "/var/run/docker.sock",
+                SupervisorLimits::default(),
+                pilot,
+            )
+            .unwrap_err(),
+            DockerConfigError::InvalidTestacodaPilot
+        );
+        assert_eq!(
+            DockerRuntimeConfig::with_mode(
+                SupervisorExecutionMode::TestacodaPilot,
+                Some(fossil_storage::trusted_pi_worker_image().to_owned()),
+                "/var/run/docker.sock",
+                SupervisorLimits::default(),
+            )
+            .unwrap_err(),
+            DockerConfigError::InvalidTestacodaPilot
+        );
     }
 
     #[test]

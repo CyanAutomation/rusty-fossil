@@ -1,6 +1,6 @@
 # Phase 2B supervisor operations
 
-Phase 2B is a synthetic-only execution capability. The current production binary runs recovery/callback replay when Soyuz is configured, keeps Queue polling paused by default, and can attach `SupervisorIpcClient` from configuration. Controlled Queue intake remains a separate opt-in; no local command can create a Soyuz run or launch a worker without the durable handoff and canonical Soyuz checks. The supervisor still rejects Pi coding workloads.
+Phase 2B provides the synthetic execution capability. The normal runtime also contains a separate default-off Testacoda-only Pi pilot, enabled only through explicit operator configuration in both controller and supervisor. Queue polling remains paused by default, and Queue fields cannot choose the repo, image, prompt, model or publication mode. The pilot's bounded task, exact test commands, local mock evidence and outstanding host/ARM64 gates are in the [Testacoda pilot record](TESTACODA-NORMAL-RUNTIME-PILOT.md); the existing synthetic setup below is unchanged. No local command creates a Soyuz run or bypasses canonical claim/start checks.
 
 ## Host and Docker requirements
 
@@ -49,7 +49,7 @@ The Compose stack points `FOSSIL_SUPERVISOR_STATE_DB` to the exact `fossil.sqlit
 
 When stopping or upgrading the supervisor, use `docker compose stop -t 90 fossil-supervisord`. It stops accepting IPC, persists an `execution_uncertain` stop intent for any in-flight launch, waits for the exact container to stop and clean up, and exits after the active work drains. If Docker or the state store is unavailable and it cannot finish within 60 seconds, it exits with an error while retaining the durable stop intent; restore the dependency and run `docker compose up -d fossil-supervisord`. A container restart may resume only a persisted, identifiable launch; ambiguous create/start state remains fenced for review. Do not delete the SQLite file or Docker state as a shutdown shortcut.
 
-The Compose supervisor network permits outbound connectivity required for the Soyuz API client. It is not an egress allowlist for future coding workers. Per-run workers created by the current synthetic-only supervisor use their own restricted Docker profile and no network; the Pi worker has not been admitted. `docker compose down` removes this project's containers and network but preserves the bind-mounted SQLite state and secret files. Keep secrets out of source control and back up the state directory before upgrades.
+The Compose supervisor network permits outbound connectivity required for the Soyuz API client. It is not an egress allowlist. Synthetic workers use a restricted Docker profile and no network. The Testacoda profile uses a broker-only worker network in the isolated integration, but the current Compose bridges do not enforce production Cloudflare One egress and permit direct outbound access; do not enable it on an operational host pending that separate review and native ARM64 Agentlab exercise. `docker compose down` removes this project's containers and network but preserves the bind-mounted SQLite state and secret files. Keep secrets out of source control and back up the state directory before upgrades.
 
 ## Run the Docker integration suite
 

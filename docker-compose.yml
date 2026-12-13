@@ -23,6 +23,7 @@ services:
       RUSTY_FOSSIL_STATE_DIR: /var/lib/rusty-fossil
       RUSTY_FOSSIL_LOG_LEVEL: ${RUSTY_FOSSIL_LOG_LEVEL:-info}
       RUSTY_FOSSIL_QUEUE_INTAKE: ${RUSTY_FOSSIL_QUEUE_INTAKE:-paused}
+      RUSTY_FOSSIL_TESTACODA_PILOT: ${RUSTY_FOSSIL_TESTACODA_PILOT:-false}
       RUSTY_FOSSIL_SUPERVISOR_SOCKET: /run/rusty-fossil/supervisor.sock
       RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE: /run/secrets/fossil_supervisor_ipc_token
       SOYUZ_API_ORIGIN: ${SOYUZ_API_ORIGIN:?Set the Soyuz worker API origin}

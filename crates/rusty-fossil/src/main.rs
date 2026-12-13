@@ -52,6 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let (Some(soyuz), Some(worker_id)) = (soyuz, worker_id) {
         let mut coordinator =
             AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id);
+        if config.testacoda_pilot_enabled {
+            coordinator = coordinator.with_testacoda_pilot();
+        }
         if let Some(supervisor) = config.supervisor_client()? {
             coordinator = coordinator.with_supervisor_client(supervisor);
         }
@@ -75,7 +78,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         if config.queue_intake_mode == QueueIntakeMode::Controlled {
-            if fossil_supervisor::supports_workload(WorkloadKind::PiCodingV1) {
+            if fossil_supervisor::supports_workload(WorkloadKind::PiCodingV1)
+                || config.testacoda_pilot_enabled
+            {
                 let queue_config = config
                     .cloudflare_queue_config()?
                     .expect("controlled mode validates complete Queue configuration");

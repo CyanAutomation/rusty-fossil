@@ -1,9 +1,9 @@
 use fossil_core::contract::{OperationalEventType, SoyuzRunStatus};
 use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
-use fossil_core::queue::{CloudflareQueueMessage, QueueEnvelope};
-#[cfg(feature = "test-support")]
-use fossil_core::queue::{PublishMode, SoyuzRunRequest, TaskMode};
+use fossil_core::queue::{
+    CloudflareQueueMessage, PublishMode, QueueEnvelope, SoyuzRunRequest, TaskMode,
+};
 use fossil_gateway::GatewayCostReport;
 use fossil_queue::{CloudflareQueueClient, QueueDisposition, retry_delay_seconds};
 use fossil_senku::{
@@ -20,6 +20,7 @@ use fossil_storage::{
     RecoveryAction, SqliteStore, StoreError, WorkloadKind, callback_retry_deadline_ms,
 };
 use fossil_supervisor::SupervisorIpcClient;
+use fossil_workspace::{TESTACODA_REPOSITORY_URL, TESTACODA_TASK_PROMPT};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -142,6 +143,7 @@ pub struct AuthorizationCoordinator {
     decision_service: Option<Arc<dyn DecisionService>>,
     supervisor_client: Option<SupervisorIpcClient>,
     workload_kind: WorkloadKind,
+    testacoda_pilot_enabled: bool,
     #[cfg(feature = "test-support")]
     pi_fixture_pilot_repository_url: Option<String>,
     #[cfg(feature = "test-support")]
@@ -161,6 +163,7 @@ impl AuthorizationCoordinator {
             decision_service: None,
             supervisor_client: None,
             workload_kind: WorkloadKind::PiCodingV1,
+            testacoda_pilot_enabled: false,
             #[cfg(feature = "test-support")]
             pi_fixture_pilot_repository_url: None,
             #[cfg(feature = "test-support")]
@@ -220,6 +223,14 @@ impl AuthorizationCoordinator {
     /// deliberately supplies this authenticated local client.
     pub fn with_supervisor_client(mut self, client: SupervisorIpcClient) -> Self {
         self.supervisor_client = Some(client);
+        self
+    }
+
+    /// Enables only the fixed Testacoda README pilot. Queue values are
+    /// checked against release-owned repository, task, and publication rules.
+    pub fn with_testacoda_pilot(mut self) -> Self {
+        self.workload_kind = WorkloadKind::PiCodingV1;
+        self.testacoda_pilot_enabled = true;
         self
     }
 
@@ -578,6 +589,9 @@ impl AuthorizationCoordinator {
             let _ = self.store.purge_expired_records(current_time);
             return QueueDisposition::Acknowledge;
         }
+        if self.testacoda_pilot_enabled && !testacoda_pilot_request_matches(&envelope.request) {
+            return QueueDisposition::Acknowledge;
+        }
         #[cfg(feature = "test-support")]
         if let Some(prompt) = self.pi_fixture_pilot_prompt.as_deref() {
             let Some(repository_url) = self.pi_fixture_pilot_repository_url.as_deref() else {
@@ -592,9 +606,10 @@ impl AuthorizationCoordinator {
             }
         }
         #[cfg(feature = "test-support")]
-        let explicit_test_pilot = self.pi_fixture_pilot_prompt.is_some();
+        let explicit_test_pilot =
+            self.testacoda_pilot_enabled || self.pi_fixture_pilot_prompt.is_some();
         #[cfg(not(feature = "test-support"))]
-        let explicit_test_pilot = false;
+        let explicit_test_pilot = self.testacoda_pilot_enabled;
         if self.supervisor_client.is_some()
             && !fossil_supervisor::supports_workload(self.workload_kind)
             && !explicit_test_pilot
@@ -1259,6 +1274,14 @@ impl AuthorizationCoordinator {
     }
 }
 
+fn testacoda_pilot_request_matches(request: &SoyuzRunRequest) -> bool {
+    request.repo_url.as_str() == TESTACODA_REPOSITORY_URL
+        && request.git_ref == "main"
+        && request.task_mode == TaskMode::Patch
+        && request.publish_mode == PublishMode::None
+        && request.task_prompt.as_deref() == Some(TESTACODA_TASK_PROMPT)
+}
+
 #[cfg(feature = "test-support")]
 fn test_pilot_request_matches(
     request: &SoyuzRunRequest,
@@ -1515,6 +1538,38 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tempfile::tempdir;
     use wiremock::matchers::{method, path};
+
+    #[test]
+    fn testacoda_pilot_request_is_fixed_to_the_operator_owned_task() {
+        let mut request: SoyuzRunRequest = serde_json::from_value(serde_json::json!({
+            "repoUrl": TESTACODA_REPOSITORY_URL,
+            "ref": "main",
+            "taskPrompt": TESTACODA_TASK_PROMPT,
+            "taskMode": "patch",
+            "publishMode": "none"
+        }))
+        .unwrap();
+        assert!(testacoda_pilot_request_matches(&request));
+
+        request.repo_url = url::Url::parse("https://github.com/CyanAutomation/other").unwrap();
+        assert!(!testacoda_pilot_request_matches(&request));
+        request.repo_url = url::Url::parse(TESTACODA_REPOSITORY_URL).unwrap();
+
+        request.git_ref = "release".to_owned();
+        assert!(!testacoda_pilot_request_matches(&request));
+        request.git_ref = "main".to_owned();
+
+        request.task_prompt = Some("Choose any repository and publish it".to_owned());
+        assert!(!testacoda_pilot_request_matches(&request));
+        request.task_prompt = Some(TESTACODA_TASK_PROMPT.to_owned());
+
+        request.publish_mode = PublishMode::Pr;
+        assert!(!testacoda_pilot_request_matches(&request));
+        request.publish_mode = PublishMode::None;
+
+        request.task_mode = TaskMode::Inspect;
+        assert!(!testacoda_pilot_request_matches(&request));
+    }
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     const RUN_ID_TEXT: &str = "f8a0c4c5-d628-7b93-a7cf-4b4629a28853";

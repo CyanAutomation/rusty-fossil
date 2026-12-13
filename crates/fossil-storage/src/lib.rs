@@ -1647,7 +1647,8 @@ impl SqliteStore {
             WorkloadKind::PiCodingV1 => {
                 // The v3 launch table requires a synthetic scenario value.
                 // Success is only a neutral compatibility sentinel here; the
-                // Docker supervisor rejects Pi records before interpreting it.
+                // The normal supervisor accepts this identity only when its
+                // default-off Testacoda pilot policy is explicitly configured.
                 profile.profile_version == "pi-coding-v1"
                     && scenario == fossil_core::execution::SyntheticScenario::Success
                     && is_allowed_pi_worker_image(&profile.image_identity)
@@ -3602,6 +3603,11 @@ fn valid_workspace_identity(value: &str) -> bool {
 
 fn is_pinned_pi_worker_image(image: &str) -> bool {
     image == TRUSTED_PI_WORKER_IMAGE.trim_end_matches('\n')
+}
+
+/// The release-owned Pi worker image identity accepted by normal builds.
+pub fn trusted_pi_worker_image() -> &'static str {
+    TRUSTED_PI_WORKER_IMAGE.trim_end_matches('\n')
 }
 
 fn is_allowed_pi_worker_image(image: &str) -> bool {
