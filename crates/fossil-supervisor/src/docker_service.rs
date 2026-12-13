@@ -25,7 +25,7 @@ use fossil_storage::{
     ContainerLaunchRecord, ContainerLaunchState, SqliteStore, WorkloadKind,
 };
 #[cfg(feature = "test-support")]
-use fossil_workspace::{RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, WorkspaceIdentity};
+use fossil_workspace::{RepositoryPolicy, WorkspaceIdentity};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 #[cfg(feature = "test-support")]
@@ -370,8 +370,8 @@ impl DockerSupervisor {
             .config
             .pi_fixture()
             .ok_or(SupervisorError::UnsupportedWorkload)?;
-        if request.repo_url.as_str() != TEST_PI_FIXTURE_REPOSITORY_URL
-            || request.git_ref != "main"
+        if request.repo_url.as_str() != fixture.repository_url
+            || request.git_ref != fixture.git_ref
             || request.task_mode != TaskMode::Patch
             || (request.publish_mode != PublishMode::Pr
                 && request.publish_mode != PublishMode::None)
@@ -380,7 +380,7 @@ impl DockerSupervisor {
             return Err(SupervisorError::AuthorizationRejected);
         }
         let policy =
-            RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
+            RepositoryPolicy::new(&fixture.workspace_root, [fixture.repository_url.as_str()])
                 .map_err(|_| SupervisorError::StateUnavailable)?;
         let identity = WorkspaceIdentity::new();
         // Repository preparation itself does not publish. Keep its existing
@@ -462,8 +462,9 @@ impl DockerSupervisor {
                     self.config.pi_fixture().is_some_and(|fixture| {
                         launch.profile_version == "pi-coding-v1"
                             && launch.repository_url.as_deref()
-                                == Some(TEST_PI_FIXTURE_REPOSITORY_URL)
-                            && launch.authorized_git_ref.as_deref() == Some("main")
+                                == Some(fixture.repository_url.as_str())
+                            && launch.authorized_git_ref.as_deref()
+                                == Some(fixture.git_ref.as_str())
                             && launch.resolved_commit.as_deref()
                                 == Some(fixture.fixture_commit.as_str())
                             && launch
@@ -1384,7 +1385,7 @@ impl DockerSupervisor {
         )
         .map_err(|_| SupervisorError::StateUnavailable)?;
         let policy =
-            RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
+            RepositoryPolicy::new(&fixture.workspace_root, [fixture.repository_url.as_str()])
                 .map_err(|_| SupervisorError::StateUnavailable)?;
         policy
             .cleanup(&identity)
@@ -1516,22 +1517,22 @@ impl DockerSupervisor {
         else {
             return false;
         };
-        if launch.repository_url.as_deref() != Some(TEST_PI_FIXTURE_REPOSITORY_URL)
-            || launch.authorized_git_ref.as_deref() != Some("main")
+        if launch.repository_url.as_deref() != Some(fixture.repository_url.as_str())
+            || launch.authorized_git_ref.as_deref() != Some(fixture.git_ref.as_str())
             || launch.resolved_commit.as_deref() != Some(fixture.fixture_commit.as_str())
         {
             return false;
         }
         let Ok(policy) =
-            RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
+            RepositoryPolicy::new(&fixture.workspace_root, [fixture.repository_url.as_str()])
         else {
             return false;
         };
         let Ok(workspace) = policy
             .restore_prepared_workspace(
                 identity,
-                TEST_PI_FIXTURE_REPOSITORY_URL,
-                "main",
+                &fixture.repository_url,
+                &fixture.git_ref,
                 &fixture.fixture_commit,
             )
             .await

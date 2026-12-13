@@ -21,7 +21,8 @@ outside this procedure and must remain disabled.
   pinned Rust/npm build dependencies. The task repository itself is never
   fetched by Git; the fixture creates its one-file repository locally.
 - No other run of this fixture is active on the same Docker Engine. The
-  harness uses fixed local image tags and a fixed Compose project name.
+  harness uses shared local image tags and a fresh random Compose project name
+  with a per-run instance label.
 
 Before running, record the checkout SHA and verify both host and Engine
 architectures. `uname -m` must report `aarch64`/`arm64`, and Docker must report
@@ -39,19 +40,28 @@ image build do not count as a native run.
 
 ## Run
 
-From the repository root, with the approved Docker socket available:
+From the repository root, with the approved Docker socket available, select
+only the publication-off README fixture. Set the exact Docker Hub Pi worker
+index digest; the runner pulls its ARM64 child and gives each temporary local
+image a per-run tag:
 
 ```sh
+FOSSIL_PI_PILOT_WORKER_IMAGE=docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86 \
+PI_PILOT_REQUIRE_NATIVE_ARM64=1 \
+PI_PILOT_TEST_CASE=approved_pi_fixture_edit_is_validated_and_cleaned_up_with_publication_off \
 bash worker/pi/test/run-docker-pilot.sh
 ```
 
-The script builds and runs the local gateway, mock provider, and pinned Pi
-worker images, reports their Docker image IDs and the fixture instance ID,
-then runs the same success and failure cases used by CI. It creates short-lived
-fixture credentials under a fresh temporary directory and removes them in its
-exit trap. It also removes the per-run worker containers, Compose containers,
-and internal networks. The Rust integration cases assert removal of each
-workspace, staged prompt, and run token.
+The selected run executes one Docker-backed success case and its
+denied-authorization guard. It uses the bounded local Git fixture and fixed mock
+inference service. The README edit is checked by trusted inspection and the
+exact `fixture:readme-exact-v1` validation; the simulator must observe one
+completion and zero publication evidence, intents, and manifests. The runner
+creates short-lived credentials under a fresh temporary directory. The test
+removes its workspace, staged prompt, run token, and worker container; the exit
+trap removes only its labeled containers, unique Compose project, generated
+credentials, and the exact per-run local image tags. It leaves existing cached
+images and unrelated containers alone. The digest-pinned worker remains cached.
 
 Record only:
 
@@ -75,16 +85,23 @@ printed by the script. First confirm that no other fixture run is active on
 the Engine, then remove only that run's resources:
 
 ```sh
+FIXTURE_INSTANCE_ID=REPLACE_WITH_PRINTED_INSTANCE_ID
 docker ps -aq \
-  --filter 'label=io.rusty-fossil.test-pilot-instance=FIXTURE_INSTANCE_ID' \
+  --filter "label=io.rusty-fossil.test-pilot-instance=${FIXTURE_INSTANCE_ID}" \
   | xargs -r docker rm -f
 export PI_PILOT_SECRET_DIR=/tmp/rusty-fossil-pi-pilot.EXACT_DIRECTORY
+image_suffix="${FIXTURE_INSTANCE_ID:0:12}"
 docker compose \
-  --project-name rustyfossilpilot \
+  --project-name "rustyfossilpilot-${image_suffix}" \
   --project-directory "$PWD" \
   -f docker-compose.pi-pilot-test.yml \
   down --volumes --remove-orphans
 rm -rf -- "$PI_PILOT_SECRET_DIR"
+for image in \
+  "rusty-fossil/pi-pilot-gateway:test-${image_suffix}" \
+  "rusty-fossil/pi-mock-inference:test-${image_suffix}"; do
+  if docker image inspect "$image" >/dev/null 2>&1; then docker image rm "$image"; fi
+done
 ```
 
 Replace both placeholders with values printed for that run. Confirm that no
@@ -92,15 +109,9 @@ fixture containers or Compose networks remain and that the exact temporary
 credential directory is gone. If the selected `TMPDIR` is not `/tmp`, use the
 printed directory as-is. Do not use Docker-wide prune commands.
 
-The test images are local only and are not pushed. After confirming no other
-fixture user needs the tags, they can be removed with:
-
-```sh
-docker image rm \
-  rusty-fossil/pi-worker:pilot \
-  rusty-fossil/pi-pilot-gateway:test \
-  rusty-fossil/pi-mock-inference:test
-```
+The test images are local only and are not pushed. This procedure leaves the
+shared local image tags in place for other fixture users; it never runs Docker
+prune or removes those images.
 
 No production configuration or cloud setting is changed by this run, so there
 is no production rollback step. If this code change itself must be reverted,

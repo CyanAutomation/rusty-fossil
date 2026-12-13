@@ -2,17 +2,24 @@
 # upstream network cannot reach the internet; Pi joins only pi_worker_internal.
 services:
   pi-mock-inference:
-    image: rusty-fossil/pi-mock-inference:test
+    image: ${FOSSIL_PI_PILOT_MOCK_IMAGE:-rusty-fossil/pi-mock-inference:test}
     build:
       context: .
       dockerfile: worker/pi/test/Dockerfile.mock-provider
     environment:
       MOCK_AUTH_TOKEN_FILE: /run/pilot/auth-token
+      MOCK_EXPECTED_README_FILE: /run/pilot/expected-readme
       MOCK_MODE: ${PI_PILOT_MOCK_MODE:-write}
     volumes:
       - type: bind
         source: ${PI_PILOT_SECRET_DIR:?Generate fixture-only test credentials}/auth-token
         target: /run/pilot/auth-token
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FOSSIL_PI_PILOT_EXPECTED_README_FILE:-worker/pi/test/fixture/expected-readme.md}
+        target: /run/pilot/expected-readme
         read_only: true
         bind:
           create_host_path: false
@@ -37,7 +44,7 @@ services:
       retries: 30
 
   fossil-gateway-broker:
-    image: rusty-fossil/pi-pilot-gateway:test
+    image: ${FOSSIL_PI_PILOT_GATEWAY_IMAGE:-rusty-fossil/pi-pilot-gateway:test}
     build:
       context: .
       dockerfile: Dockerfile.pi-pilot-gateway

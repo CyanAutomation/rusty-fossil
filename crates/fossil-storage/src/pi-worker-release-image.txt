@@ -1,1 +1,1 @@
-docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:794776dcb1abbb93c05f9182baf187408217337cefbf9e497f4c85c31d5f0ddd
+docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86

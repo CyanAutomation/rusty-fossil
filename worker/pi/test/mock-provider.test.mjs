@@ -13,6 +13,16 @@ test("mock inference returns a real Pi write tool call and never edits files", (
   assert.equal(chunks[2].choices[0].finish_reason, "tool_calls");
 });
 
+test("mock inference can return the exact staged Testacoda README bytes", () => {
+  const expectedReadme = "# Testacoda\n\nUpdated README.\n";
+  const chunks = completionResponse({ messages: [] }, "write", expectedReadme);
+  const toolCall = chunks[1].choices[0].delta.tool_calls[0];
+  assert.deepEqual(JSON.parse(toolCall.function.arguments), {
+    path: "README.md",
+    content: expectedReadme,
+  });
+});
+
 test("mock inference can return an incomplete no-tool stream", () => {
   const chunks = completionResponse({ messages: [] }, "no-tool");
   assert.equal(

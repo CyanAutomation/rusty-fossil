@@ -797,6 +797,7 @@ mod tests {
             ["add", "modify", "delete"]
         );
         assert_eq!(artifact.artifact.base_sha, base_sha);
+        assert_eq!(artifact.artifact.repository.owner, "cyanautomation");
         assert!(artifact.digest.starts_with("sha256:"));
         assert_eq!(
             canonicalize(&serde_json::to_value(&artifact.artifact).unwrap()).unwrap(),

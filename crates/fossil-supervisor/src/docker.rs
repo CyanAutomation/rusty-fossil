@@ -4,6 +4,8 @@ use fossil_core::execution::SyntheticScenario;
 use fossil_gateway::GatewayTokenSigner;
 use fossil_storage::{ContainerLaunchRecord, WorkloadKind};
 #[cfg(feature = "test-support")]
+use fossil_workspace::{TEST_PI_FIXTURE_REPOSITORY_URL, TESTACODA_FIXTURE_REPOSITORY_URL};
+#[cfg(feature = "test-support")]
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
 #[cfg(feature = "test-support")]
@@ -22,6 +24,19 @@ const PID_LIMIT_MAX: u64 = 64;
 const TMPFS_MIB_MIN: u64 = 1;
 const TMPFS_MIB_MAX: u64 = 64;
 const TRUSTED_WORKER_IMAGE: &str = "ghcr.io/cyanautomation/rusty-fossil-synthetic-worker";
+#[cfg(feature = "test-support")]
+const TEST_PI_FIXTURE_COMMIT: &str = "13af0760607eb9a898ea4951515df3c10b93d138";
+#[cfg(feature = "test-support")]
+const TESTACODA_FIXTURE_COMMIT: &str = "4b744aa54afb1d5acfc9436b8b9865febcb48127";
+
+#[cfg(feature = "test-support")]
+fn is_pinned_test_fixture_revision(repository_url: &str, git_ref: &str, commit: &str) -> bool {
+    match repository_url {
+        TEST_PI_FIXTURE_REPOSITORY_URL => git_ref == "main" && commit == TEST_PI_FIXTURE_COMMIT,
+        TESTACODA_FIXTURE_REPOSITORY_URL => git_ref == "main" && commit == TESTACODA_FIXTURE_COMMIT,
+        _ => false,
+    }
+}
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DockerConfigError {
@@ -201,6 +216,8 @@ const TEST_BARRIER_CHECKPOINTS: &[&str] = &[
 pub struct PiFixtureRuntime {
     pub workspace_root: PathBuf,
     pub fixture_repository: PathBuf,
+    pub repository_url: String,
+    pub git_ref: String,
     pub fixture_commit: String,
     pub worker_network: String,
     pub gateway_ca_certificate: PathBuf,
@@ -277,6 +294,11 @@ impl DockerRuntimeConfig {
             || !fixture.workspace_root.is_absolute()
             || !fixture.fixture_repository.is_absolute()
             || !fixture.gateway_ca_certificate.is_absolute()
+            || !is_pinned_test_fixture_revision(
+                &fixture.repository_url,
+                &fixture.git_ref,
+                &fixture.fixture_commit,
+            )
             || fixture.fixture_commit.len() != 40
             || !fixture
                 .fixture_commit
@@ -562,9 +584,7 @@ impl DockerRuntimeConfig {
         launch: &ContainerLaunchRecord,
         image: &str,
     ) -> Result<ContainerCreateBody, DockerConfigError> {
-        use fossil_workspace::{
-            RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, WorkspaceIdentity,
-        };
+        use fossil_workspace::{RepositoryPolicy, WorkspaceIdentity};
 
         let fixture = self
             .pi_fixture
@@ -580,14 +600,14 @@ impl DockerRuntimeConfig {
         if launch.workload_version != 1
             || launch.profile_version != "pi-coding-v1"
             || launch.image_identity.as_deref() != Some(image)
-            || launch.repository_url.as_deref() != Some(TEST_PI_FIXTURE_REPOSITORY_URL)
+            || launch.repository_url.as_deref() != Some(fixture.repository_url.as_str())
             || launch.authorized_git_ref.as_deref() != Some("main")
             || launch.resolved_commit.as_deref() != Some(&fixture.fixture_commit)
         {
             return Err(DockerConfigError::UnsupportedWorkload);
         }
         let policy =
-            RepositoryPolicy::new(&fixture.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL])
+            RepositoryPolicy::new(&fixture.workspace_root, [fixture.repository_url.as_str()])
                 .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
         let (workspace, git_metadata) = policy
             .validate_worker_mount_paths(&identity)
@@ -887,6 +907,149 @@ mod tests {
                 SupervisorLimits::default()
             )
             .is_err()
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn test_support_fixture_sources_require_exact_repository_ref_and_commit() {
+        assert!(is_pinned_test_fixture_revision(
+            TEST_PI_FIXTURE_REPOSITORY_URL,
+            "main",
+            TEST_PI_FIXTURE_COMMIT,
+        ));
+        assert!(is_pinned_test_fixture_revision(
+            TESTACODA_FIXTURE_REPOSITORY_URL,
+            "main",
+            TESTACODA_FIXTURE_COMMIT,
+        ));
+        assert!(!is_pinned_test_fixture_revision(
+            TESTACODA_FIXTURE_REPOSITORY_URL,
+            "release",
+            TESTACODA_FIXTURE_COMMIT,
+        ));
+        assert!(!is_pinned_test_fixture_revision(
+            TESTACODA_FIXTURE_REPOSITORY_URL,
+            "main",
+            TEST_PI_FIXTURE_COMMIT,
+        ));
+        assert!(!is_pinned_test_fixture_revision(
+            "https://github.com/attacker/testacoda",
+            "main",
+            TESTACODA_FIXTURE_COMMIT,
+        ));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn pi_fixture_container_config_uses_the_configured_repository_for_mounts() {
+        use fossil_workspace::{TESTACODA_FIXTURE_REPOSITORY_URL, WorkspaceIdentity};
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace_root = directory.path().join("workspaces");
+        std::fs::create_dir(&workspace_root).unwrap();
+        std::fs::set_permissions(&workspace_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let identity = WorkspaceIdentity::new();
+        let workspace = workspace_root.join(identity.as_str());
+        std::fs::create_dir(&workspace).unwrap();
+        #[cfg(target_os = "linux")]
+        let workspace_mode = 0o2770;
+        #[cfg(not(target_os = "linux"))]
+        let workspace_mode = 0o770;
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(workspace_mode))
+            .unwrap();
+        let git_metadata = workspace.join(".git");
+        std::fs::create_dir(&git_metadata).unwrap();
+        std::fs::write(
+            git_metadata.join("config"),
+            "[core]\nrepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            git_metadata.join("config"),
+            std::fs::Permissions::from_mode(0o440),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_metadata, std::fs::Permissions::from_mode(0o550)).unwrap();
+
+        let prompt = workspace_root.join(format!("{}.task-prompt", identity.as_str()));
+        std::fs::write(&prompt, "Update the README link.").unwrap();
+        std::fs::set_permissions(&prompt, std::fs::Permissions::from_mode(0o440)).unwrap();
+        let token = workspace_root.join(format!("{}.gateway-token", identity.as_str()));
+        std::fs::write(&token, "a".repeat(64)).unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o440)).unwrap();
+        let ca = directory.path().join("gateway-ca.pem");
+        std::fs::write(&ca, "test CA").unwrap();
+        std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let fixture_repository = directory.path().join("testacoda-source");
+        std::fs::create_dir(&fixture_repository).unwrap();
+
+        let image_id = format!("sha256:{}", "a".repeat(64));
+        let fixture = PiFixtureRuntime {
+            workspace_root,
+            fixture_repository,
+            repository_url: TESTACODA_FIXTURE_REPOSITORY_URL.to_owned(),
+            git_ref: "main".to_owned(),
+            fixture_commit: TESTACODA_FIXTURE_COMMIT.to_owned(),
+            worker_network: "rustyfossilpilot-test_pi_worker_internal".to_owned(),
+            gateway_ca_certificate: ca,
+            gateway_signing_key: SecretString::from("a".repeat(64)),
+            gateway_auth_token: SecretString::from("b".repeat(64)),
+            model: "gateway/disposable-test-model".to_owned(),
+            task_prompt: "Update the README link.".to_owned(),
+            expected_file: "README.md".to_owned(),
+            expected_contents: b"metrics link\n".to_vec(),
+            preserve_workspace_after_terminal: true,
+            test_instance_id: "c".repeat(32),
+        };
+        let config = DockerRuntimeConfig::with_pi_fixture_for_test(
+            image_id.clone(),
+            "/var/run/docker.sock",
+            SupervisorLimits::default(),
+            fixture.clone(),
+        )
+        .unwrap();
+        let launch = ContainerLaunchRecord {
+            run_id: fossil_core::ids::RunId::parse(&uuid::Uuid::now_v7().to_string()).unwrap(),
+            worker_id: fossil_core::ids::WorkerId::parse("test-worker").unwrap(),
+            claim_callback_id: fossil_core::ids::ClaimCallbackId::new(),
+            start_callback_id: fossil_core::ids::EventId::new(),
+            workload_kind: WorkloadKind::PiCodingV1,
+            workload_version: 1,
+            scenario: SyntheticScenario::Success,
+            image_identity: Some(image_id),
+            profile_version: "pi-coding-v1".to_owned(),
+            effective_policy_json: config.effective_policy_json(),
+            repository_url: Some(TESTACODA_FIXTURE_REPOSITORY_URL.to_owned()),
+            authorized_git_ref: Some("main".to_owned()),
+            resolved_commit: Some(TESTACODA_FIXTURE_COMMIT.to_owned()),
+            workspace_identity: Some(identity.as_str().to_owned()),
+            runtime_limit_ms: Some(config.limits().max_runtime.as_millis() as i64),
+            effective_deadline_at_ms: None,
+            container_name: "rusty-fossil-test-worker".to_owned(),
+            container_id: None,
+            state: fossil_storage::ContainerLaunchState::LaunchIntentPersisted,
+            exit_code: None,
+            outcome_class: None,
+            diagnostic_summary: None,
+            output_truncated: false,
+            terminal_callback_id: None,
+            stop_reason: None,
+            stop_requested_at_ms: None,
+            started_at_ms: None,
+            completed_at_ms: None,
+            updated_at_ms: 0,
+        };
+
+        let body = config.container_config(&launch).unwrap();
+        let binds = body.host_config.unwrap().binds.unwrap();
+        assert!(binds.iter().any(|bind| bind.ends_with(":/workspace:rw")));
+        assert!(
+            binds
+                .iter()
+                .any(|bind| bind.ends_with(":/workspace/.git:ro"))
         );
     }
 
