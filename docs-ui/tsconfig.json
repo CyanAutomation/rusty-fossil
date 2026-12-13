@@ -1,13 +1,20 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2022", "DOM"],
-    "module": "none",
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "module": "ESNext",
     "strict": true,
     "skipLibCheck": true,
     "removeComments": true,
     "noEmitOnError": true,
-    "outFile": "../crates/rusty-fossil/static/docs.js"
+    "moduleDetection": "legacy",
+    "outDir": "../crates/rusty-fossil/static",
+    "rootDir": "src"
   },
-  "files": ["src/docs.ts"]
+  "files": [
+    "src/docs.ts"
+  ]
 }
