@@ -176,11 +176,6 @@ impl DockerSupervisor {
         self.config.execution_enabled()
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn testacoda_pilot_enabled(&self) -> bool {
-        self.config.testacoda_pilot().is_some()
-    }
-
     pub(crate) fn record_duplicate_launch_prevented(&self) {
         self.metrics
             .duplicate_launch_preventions
@@ -610,7 +605,7 @@ impl DockerSupervisor {
             return Err(SupervisorError::AmbiguousContainerState);
         }
         #[cfg(feature = "test-support")]
-        let pilot_label_ok = if self.config.testacoda_pilot_enabled() {
+        let pilot_label_ok = if self.config.testacoda_pilot().is_some() {
             !labels.contains_key("io.rusty-fossil.test-pilot-instance")
         } else {
             match launch.workload_kind {

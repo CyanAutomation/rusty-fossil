@@ -5,6 +5,8 @@ use fossil_storage::{ContainerLaunchRecord, WorkloadKind};
 use fossil_workspace::{RepositoryPolicy, TESTACODA_REPOSITORY_URL, WorkspaceIdentity};
 #[cfg(feature = "test-support")]
 use fossil_workspace::{TEST_PI_FIXTURE_REPOSITORY_URL, TESTACODA_FIXTURE_REPOSITORY_URL};
+#[cfg(feature = "test-support")]
+use secrecy::ExposeSecret;
 use secrecy::SecretString;
 use std::collections::HashMap;
 #[cfg(feature = "test-support")]
