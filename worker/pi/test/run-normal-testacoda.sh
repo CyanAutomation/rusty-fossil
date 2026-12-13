@@ -135,7 +135,7 @@ export FOSSIL_SUPERVISOR_GATEWAY_SIGNING_KEY_FILE
 export FOSSIL_PI_PILOT_EXPECTED_README_FILE
 export FOSSIL_PI_PILOT_BASE_COMMIT="$source_commit"
 export FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID=""
-export FOSSIL_SUPERVISORD_BIN="$root/target/debug/fossil-supervisord"
+export FOSSIL_SUPERVISORD_BIN="${FOSSIL_SUPERVISORD_BIN:-$root/target/debug/fossil-supervisord}"
 
 docker pull --platform "$worker_platform" "$worker_image"
 "${compose[@]}" build

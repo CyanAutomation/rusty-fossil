@@ -28,15 +28,31 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 Results from the implementation checkout: shell syntax passed; mock-provider tests passed 4/4; workspace check passed; normal-runtime integration compiled; the isolated normal-runtime test passed (4 enabled policy tests and 3 explicitly run Docker tests); the complete workspace test suite passed (one pre-existing network-proxy case remains ignored by default); Clippy passed with warnings denied. The Docker engine reported local architecture `aarch64`. This establishes a local Docker integration result only, not an Agentlab or Raspberry Pi qualification.
 
-## Release and qualification gate
+## Released runtime and qualification pair
 
-The unchanged worker release is `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86`, built from source `b9814fbf29f47cd1d42127472bab17a8e6f54f48`. Do not change this trust pin as part of this pilot.
+The trusted worker pin remains `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86`, built from source `b9814fbf29f47cd1d42127472bab17a8e6f54f48`. Main-branch [Pi worker publication run 22](https://github.com/CyanAutomation/rusty-fossil/actions/runs/49142365601) succeeded; this pilot continues to trust the existing pinned digest.
 
-The previously published runtime `cyanautomation/rusty-fossil@sha256:85e366cf50b9f130fd6ece0501802d5b085fe960a9ce2c3226fdb4729421f5ae` is the v1.0.2 predecessor from source `3c104f7bc7d90c7498149fc98ae4794192286004`; it predates this implementation and is **not** a runtime release for this feature. The qualification pair to capture after merge and a separately approved runtime release is:
+The runtime built from merged feature commit `cd9f92bc0d5d02d6490aca4e632048769d4edc4e` is `docker.io/cyanautomation/rusty-fossil@sha256:be5703ab855020e7d32b3d6a7453a31953b4afea54f0ed30cedd9c25168e293c`, the multi-platform OCI index published by [runtime publication run 92](https://github.com/CyanAutomation/rusty-fossil/actions/runs/49142365608). Agentlab pulled that digest and inspected it as `linux/arm64` with OCI source revision `cd9f92bc0d5d02d6490aca4e632048769d4edc4e`. The unchanged worker digest above was the Pi worker used for the qualification.
 
-- Runtime: `cyanautomation/rusty-fossil@sha256:<manifest digest from the successful release built from the merged pilot commit>`.
-- Worker: `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86`.
+## ARM64 Agentlab qualification · 13 December 2026
 
-The runtime digest is intentionally not fabricated here: producing it requires the later approved registry release, which is outside this change. A separately approved ARM64 Agentlab exercise must record the merged source commit, successful runtime release run and manifest digest, exact worker digest, both image architectures, host/runtime identity, and test output before enabling this profile on any host.
+The run used native Agentlab ARM64 (`aarch64`), Docker Engine 29.2.9 (`arm64`) and Compose 5.6.1. The source checkout was the merged commit above. SHA-256 for `/usr/local/bin/fossil-supervisord` extracted from the published runtime image was `8406b34f6542d998ced8113201d97662d102e8737ed03251f24d0d5b238351e6`.
 
-Remaining qualification gaps: Agentlab/native Pi execution and restart recovery, deployed host Docker socket and UID/GID boundaries, Cloudflare One egress enforcement and direct-route denial, production credential provisioning, and a published runtime manifest built from the merged feature commit. The local mock test does not contact Cloudflare or a live model. Production Queue polling, Testacoda GitHub writes, registry publication and deployment were not performed.
+Commands and results:
+
+```sh
+bash -n worker/pi/test/run-normal-testacoda.sh                         # PASS
+CARGO_BUILD_JOBS=2 FOSSIL_SUPERVISORD_BIN=/home/pi/rf-agentlab-qualify-W06T4C/release-bin/fossil-supervisord bash worker/pi/test/run-normal-testacoda.sh
+# PASS: standard target 4 passed, 3 Docker cases ignored by default
+# PASS: explicit Docker target 3 passed, 0 failed
+```
+
+For this run, the disposable source copy's runner line was changed to accept `FOSSIL_SUPERVISORD_BIN`; this PR makes that optional override reusable. With the variable unset, the runner still uses the normal `target/debug/fossil-supervisord` default. The integration test spawned the released supervisor binary above and used the unchanged worker digest, fake Soyuz and mock inference. It verified the authorized exact README edit, trusted validation, one terminal completion, zero publication attempts, duplicate delivery without duplicate launch, and fail-closed disabled-supervisor, wrong-digest, other-repository, and stale/denied-claim cases. Compose's fake broker used the test-only `test-support` feature; that binary was confined to the test network and was not part of or published with the runtime image.
+
+A separate smoke started the released controller image with no credentials or Docker socket on an internal-only network, read-only root filesystem and resource limits. Logs reported diagnostics-only operation and `queue_intake="paused"`; `/health` returned `{"status":"ok"}` and `/ready` returned `ready=true`, `executionReady=false`. The controller image did not receive a task in this smoke. Its container and network were removed.
+
+The first harness attempt failed during linking because `/tmp` was a full 1.9 GiB tmpfs. The harness's scoped resources were cleaned; the retry moved only the test checkout to Agentlab's root filesystem and passed. The pre-existing `/tmp` cache and unrelated stopped containers were left untouched. Successful-run checks found no run-labeled containers or networks and no remaining `target/normal-testacoda-*` directory. The exact temporary checkout and controller smoke resources were removed.
+
+## Remaining qualification gaps
+
+The task-lifecycle test ran the coordinator integration harness built from the merged source; the published `rusty-fossil` controller binary received only the disabled diagnostics smoke above. No persistent deployment, controller/worker process-restart recovery, or live Queue/Soyuz intake was tested. No live inference/provider call, Testacoda GitHub write, publication, or deployment occurred. Cloudflare One egress enforcement and direct-route denial, deployed Docker socket and UID/GID boundaries, and production credential provisioning remain unverified. Do not enable this profile on a host or perform a real Testacoda task until those operational boundaries have separate review and approval.
