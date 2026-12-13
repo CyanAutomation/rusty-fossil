@@ -328,7 +328,8 @@ impl DockerRuntimeConfig {
         }
         RepositoryPolicy::new(&pilot.workspace_root, [TESTACODA_REPOSITORY_URL])
             .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
-        validate_readonly_file(&pilot.gateway_ca_certificate)?;
+        validate_readonly_file(&pilot.gateway_ca_certificate)
+            .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
         let config = Self::build(
             SupervisorExecutionMode::TestacodaPilot,
             Some(image),
@@ -1146,6 +1147,32 @@ mod tests {
                 Some(fossil_storage::trusted_pi_worker_image().to_owned()),
                 "/var/run/docker.sock",
                 SupervisorLimits::default(),
+            )
+            .unwrap_err(),
+            DockerConfigError::InvalidTestacodaPilot
+        );
+    }
+
+    #[test]
+    fn normal_pilot_maps_an_unreadable_gateway_ca_to_invalid_pilot() {
+        let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pilot = TestacodaPilotRuntime {
+            workspace_root: directory.path().to_path_buf(),
+            worker_network: "rusty-fossil-pi-worker-internal".to_owned(),
+            gateway_ca_certificate: directory.path().join("missing-ca.pem"),
+            gateway_signing_key: SecretString::from("a".repeat(64)),
+            model: "gateway/disposable-test-model".to_owned(),
+        };
+        RepositoryPolicy::new(&pilot.workspace_root, [TESTACODA_REPOSITORY_URL]).unwrap();
+
+        assert_eq!(
+            DockerRuntimeConfig::with_testacoda_pilot(
+                fossil_storage::trusted_pi_worker_image().to_owned(),
+                "/var/run/docker.sock",
+                SupervisorLimits::default(),
+                pilot,
             )
             .unwrap_err(),
             DockerConfigError::InvalidTestacodaPilot
