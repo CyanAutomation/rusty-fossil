@@ -6,8 +6,10 @@
 //! Soyuz's D1/Queue service and does not claim to replace tests against Soyuz.
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -57,6 +59,7 @@ pub struct SoyuzSimulatorSnapshot {
     pub operational_health: String,
     callbacks: Vec<String>,
     requests: HashMap<String, usize>,
+    publication_route_attempts: HashMap<String, usize>,
     pub event_payloads: Vec<Value>,
     // The Pi publication fixture reads these fields from a different
     // integration-test binary; each binary compiles its own copy of support.
@@ -67,6 +70,43 @@ pub struct SoyuzSimulatorSnapshot {
 }
 
 impl SoyuzSimulatorSnapshot {
+    #[allow(dead_code)]
+    pub fn audit_json(&self) -> Value {
+        let mut requests = self.requests.clone();
+        for operation in [
+            "read",
+            "claim",
+            "started",
+            "events",
+            "completed",
+            "failed",
+            "cancelled",
+            "publication-manifests",
+            "publication-intents",
+        ] {
+            requests.entry(operation.to_owned()).or_default();
+        }
+        let mut route_attempts = self.publication_route_attempts.clone();
+        for operation in ["publication-manifests", "publication-intents"] {
+            route_attempts.entry(operation.to_owned()).or_default();
+        }
+        let callbacks: HashMap<&str, usize> = [
+            "claim",
+            "started",
+            "events",
+            "completed",
+            "failed",
+            "cancelled",
+        ]
+        .into_iter()
+        .map(|operation| (operation, self.callback_count(operation)))
+        .collect();
+        json!({"status": self.status, "requests": requests, "callbacks": callbacks,
+            "route_attempts": route_attempts,
+            "publication_evidence_count": self.publication_evidence_count,
+            "eligible_publication_intent_count": self.eligible_publication_intent_count()})
+    }
+
     pub fn callback_count(&self, operation: &str) -> usize {
         self.callbacks
             .iter()
@@ -292,6 +332,7 @@ impl SoyuzSimulator {
                 .map(|event| event.operation.clone())
                 .collect(),
             requests: run.request_counts.clone(),
+            publication_route_attempts: state.publication_route_attempts.clone(),
             event_payloads: run
                 .callbacks
                 .values()
@@ -315,6 +356,7 @@ impl SoyuzSimulator {
 struct SimulatorState {
     now_ms: i64,
     runs: HashMap<String, SimRun>,
+    publication_route_attempts: HashMap<String, usize>,
     fail_after_commit: HashSet<(String, String)>,
     cancel_after_started: HashSet<String>,
 }
@@ -329,6 +371,7 @@ impl SimulatorState {
         Self {
             now_ms,
             runs: HashMap::new(),
+            publication_route_attempts: HashMap::new(),
             fail_after_commit: HashSet::new(),
             cancel_after_started: HashSet::new(),
         }
@@ -460,6 +503,7 @@ impl RecordedCallback {
 }
 
 fn router(inner: Arc<Mutex<SimulatorState>>, token: Arc<str>) -> Router {
+    let audit_state = inner.clone();
     Router::new()
         .route("/v1/worker/runs/{run_id}", get(read_run))
         .route("/v1/worker/runs/{run_id}/claim", post(claim))
@@ -477,7 +521,38 @@ fn router(inner: Arc<Mutex<SimulatorState>>, token: Arc<str>) -> Router {
         .route("/v1/worker/runs/{run_id}/failed", post(failed))
         .route("/v1/worker/runs/{run_id}/cancelled", post(cancelled))
         .layer(DefaultBodyLimit::max(9 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            audit_state,
+            count_publication_route_attempt,
+        ))
         .with_state((inner, token))
+}
+
+async fn count_publication_route_attempt(
+    State(state): State<Arc<Mutex<SimulatorState>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    let operation =
+        if path.starts_with("/v1/worker/runs/") && path.contains("/publication-manifests/") {
+            Some("publication-manifests")
+        } else if path.starts_with("/v1/worker/runs/")
+            && path.trim_end_matches('/').ends_with("/publication-intents")
+        {
+            Some("publication-intents")
+        } else {
+            None
+        };
+    if let Some(operation) = operation {
+        *state
+            .lock()
+            .await
+            .publication_route_attempts
+            .entry(operation.to_owned())
+            .or_default() += 1;
+    }
+    next.run(request).await
 }
 
 type ServerState = (Arc<Mutex<SimulatorState>>, Arc<str>);
