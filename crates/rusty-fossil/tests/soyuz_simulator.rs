@@ -100,6 +100,53 @@ fn run_id() -> RunId {
 }
 
 #[tokio::test]
+async fn standalone_audit_survives_recreated_clients_and_reports_publication_attempts() {
+    let simulator = SoyuzSimulator::start(TOKEN).await.unwrap();
+    let id = run_id();
+    simulator.seed_queued_run(id, "standalone-test").await;
+    client(&simulator).get_run(id).await.unwrap();
+    client(&simulator).get_run(id).await.unwrap();
+    let audit = simulator.snapshot(id).await.unwrap().audit_json();
+    assert_eq!(audit["requests"]["read"], 2);
+    assert_eq!(audit["requests"]["publication-manifests"], 0);
+    assert_eq!(audit["requests"]["publication-intents"], 0);
+    assert_eq!(audit["callbacks"]["completed"], 0);
+}
+
+#[tokio::test]
+async fn standalone_audit_counts_unauthorized_publication_route_attempts() {
+    let simulator = SoyuzSimulator::start(TOKEN).await.unwrap();
+    let id = run_id();
+    simulator.seed_queued_run(id, "standalone-test").await;
+    let unauthorized_client = SoyuzClient::new(
+        SoyuzClientConfig::new(
+            Url::parse(&simulator.uri()).unwrap(),
+            SecretString::from("deliberately-invalid-synthetic-token".to_owned()),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let worker_id = WorkerId::parse(WORKER_ID).unwrap();
+    let claim_id = ClaimCallbackId::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
+    let error = unauthorized_client
+        .upload_publication_manifest(
+            id,
+            &worker_id,
+            claim_id,
+            uuid::Uuid::now_v7(),
+            b"{}".to_vec(),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, SoyuzClientError::Unauthorized));
+    let audit = simulator.snapshot(id).await.unwrap().audit_json();
+    assert_eq!(audit["route_attempts"]["publication-manifests"], 1);
+    assert_eq!(audit["requests"]["publication-manifests"], 0);
+}
+
+#[tokio::test]
 // Soyuz requirements: WORKER-START-02 and WORKER-CLAIM-RECOVERY-01.
 async fn committed_started_response_loss_reconciles_and_opens_the_durable_gate() {
     let harness = Harness::new().await;

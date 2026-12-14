@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 16335)
+Total output lines: 1920
+
 //! Test-only stateful implementation of the Soyuz worker HTTP contract.
 //!
 //! This intentionally models only the worker routes consumed by Rusty-Fossil.
@@ -6,8 +9,10 @@
 //! Soyuz's D1/Queue service and does not claim to replace tests against Soyuz.
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -57,6 +62,7 @@ pub struct SoyuzSimulatorSnapshot {
     pub operational_health: String,
     callbacks: Vec<String>,
     requests: HashMap<String, usize>,
+    publication_route_attempts: HashMap<String, usize>,
     pub event_payloads: Vec<Value>,
     // The Pi publication fixture reads these fields from a different
     // integration-test binary; each binary compiles its own copy of support.
@@ -67,6 +73,43 @@ pub struct SoyuzSimulatorSnapshot {
 }
 
 impl SoyuzSimulatorSnapshot {
+    #[allow(dead_code)]
+    pub fn audit_json(&self) -> Value {
+        let mut requests = self.requests.clone();
+        for operation in [
+            "read",
+            "claim",
+            "started",
+            "events",
+            "completed",
+            "failed",
+            "cancelled",
+            "publication-manifests",
+            "publication-intents",
+        ] {
+            requests.entry(operation.to_owned()).or_default();
+        }
+        let mut route_attempts = self.publication_route_attempts.clone();
+        for operation in ["publication-manifests", "publication-intents"] {
+            route_attempts.entry(operation.to_owned()).or_default();
+        }
+        let callbacks: HashMap<&str, usize> = [
+            "claim",
+            "started",
+            "events",
+            "completed",
+            "failed",
+            "cancelled",
+        ]
+        .into_iter()
+        .map(|operation| (operation, self.callback_count(operation)))
+        .collect();
+        json!({"status": self.status, "requests": requests, "callbacks": callbacks,
+            "route_attempts": route_attempts,
+            "publication_evidence_count": self.publication_evidence_count,
+            "eligible_publication_intent_count": self.eligible_publication_intent_count()})
+    }
+
     pub fn callback_count(&self, operation: &str) -> usize {
         self.callbacks
             .iter()
@@ -292,6 +335,7 @@ impl SoyuzSimulator {
                 .map(|event| event.operation.clone())
                 .collect(),
             requests: run.request_counts.clone(),
+            publication_route_attempts: state.publication_route_attempts.clone(),
             event_payloads: run
                 .callbacks
                 .values()
@@ -315,6 +359,7 @@ impl SoyuzSimulator {
 struct SimulatorState {
     now_ms: i64,
     runs: HashMap<String, SimRun>,
+    publication_route_attempts: HashMap<String, usize>,
     fail_after_commit: HashSet<(String, String)>,
     cancel_after_started: HashSet<String>,
 }
@@ -329,6 +374,7 @@ impl SimulatorState {
         Self {
             now_ms,
             runs: HashMap::new(),
+            publication_route_attempts: HashMap::new(),
             fail_after_commit: HashSet::new(),
             cancel_after_started: HashSet::new(),
         }
@@ -460,6 +506,7 @@ impl RecordedCallback {
 }
 
 fn router(inner: Arc<Mutex<SimulatorState>>, token: Arc<str>) -> Router {
+    let audit_state = inner.clone();
     Router::new()
         .route("/v1/worker/runs/{run_id}", get(read_run))
         .route("/v1/worker/runs/{run_id}/claim", post(claim))
@@ -477,7 +524,38 @@ fn router(inner: Arc<Mutex<SimulatorState>>, token: Arc<str>) -> Router {
         .route("/v1/worker/runs/{run_id}/failed", post(failed))
         .route("/v1/worker/runs/{run_id}/cancelled", post(cancelled))
         .layer(DefaultBodyLimit::max(9 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            audit_state,
+            count_publication_route_attempt,
+        ))
         .with_state((inner, token))
+}
+
+async fn count_publication_route_attempt(
+    State(state): State<Arc<Mutex<SimulatorState>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    let operation =
+        if path.starts_with("/v1/worker/runs/") && path.contains("/publication-manifests/") {
+            Some("publication-manifests")
+        } else if path.starts_with("/v1/worker/runs/")
+            && path.trim_end_matches('/').ends_with("/publication-intents")
+        {
+            Some("publication-intents")
+        } else {
+            None
+        };
+    if let Some(operation) = operation {
+        *state
+            .lock()
+            .await
+            .publication_route_attempts
+            .entry(operation.to_owned())
+            .or_default() += 1;
+    }
+    next.run(request).await
 }
 
 type ServerState = (Arc<Mutex<SimulatorState>>, Arc<str>);
@@ -795,158 +873,7 @@ fn accept_publication_intent(
     run: &mut SimRun,
     headers: &HeaderMap,
     body: &Value,
-    now_ms: i64,
-) -> Result<Value, ApiFailure> {
-    strict_body(
-        body,
-        &[
-            "contractVersion",
-            "artifactId",
-            "artifactDigest",
-            "mode",
-            "title",
-            "body",
-        ],
-        &["contractVersion", "artifactId", "artifactDigest", "mode"],
-    )?;
-    require_version(body)?;
-    let artifact_id = required_uuid(body, "artifactId")?.to_owned();
-    let digest_value = required_string(body, "artifactDigest")?.to_owned();
-    if !valid_artifact_digest(&digest_value) {
-        return Err(invalid_publication("Artifact digest is invalid"));
-    }
-    let mode = required_string(body, "mode")?;
-    if !matches!(mode, "pr" | "branch") {
-        return Err(invalid_publication("Publication mode is invalid"));
-    }
-    let title = body.get("title").and_then(Value::as_str);
-    let description = body.get("body").and_then(Value::as_str);
-    let fields_valid = match mode {
-        "pr" => {
-            title.is_some_and(|title| {
-                !title.trim().is_empty()
-                    && title.len() <= 200
-                    && !title.chars().any(char::is_control)
-            }) && description.is_some_and(|description| {
-                description.len() <= 10_000 && !description.chars().any(char::is_control)
-            })
-        }
-        "branch" => title.is_none() && description.is_none(),
-        _ => false,
-    };
-    if !fields_valid {
-        return Err(invalid_publication(
-            "Publication metadata is invalid for its mode",
-        ));
-    }
-    let (worker_id, claim_callback_id) = ensure_active_publication_claim(run, headers, now_ms)?;
-    let policy = run
-        .publication_policy
-        .as_ref()
-        .ok_or_else(|| publication_conflict("Repository is not approved for publication"))?;
-    let request = run
-        .request
-        .as_ref()
-        .ok_or_else(|| publication_conflict("Canonical run request is unavailable"))?;
-    if request.task_mode != TaskMode::Patch
-        || request.repo_url.as_str() != policy.repository_url
-        || request.git_ref != policy.base_ref
-        || request_publish_mode(request) != Some(mode)
-        || !policy.allowed_modes.contains(mode)
-    {
-        return Err(publication_conflict(
-            "Publication intent does not match the canonical run and policy",
-        ));
-    }
-    let manifest = run
-        .publication_manifests
-        .get(&artifact_id)
-        .ok_or_else(|| publication_conflict("Publication manifest has not been uploaded"))?;
-    if manifest.digest != digest_value
-        || manifest.artifact.run_id.to_string() != run.run_id
-        || manifest.artifact.base_ref != policy.base_ref
-        || manifest.artifact.base_sha != policy.base_sha
-    {
-        return Err(publication_conflict(
-            "Publication intent does not match its uploaded manifest",
-        ));
-    }
-    let evidence = run.validation_evidence.get(&artifact_id).ok_or_else(|| {
-        publication_conflict("Trusted publication validation evidence is missing")
-    })?;
-    let callback = run.callbacks.get(&evidence.event_id);
-    if evidence.worker_id != worker_id
-        || evidence.claim_callback_id != claim_callback_id
-        || evidence.artifact_id != artifact_id
-        || evidence.artifact_digest != digest_value
-        || evidence.base_ref != manifest.artifact.base_ref
-        || evidence.base_sha != manifest.artifact.base_sha
-        || callback
-            .is_none_or(|event| event.operation != "events" || event.kind != "validation.completed")
-    {
-        return Err(publication_conflict(
-            "Trusted validation evidence does not match the current claim and manifest",
-        ));
-    }
-    let run_id = RunId::parse(&run.run_id).map_err(|_| invalid_publication("Run ID is invalid"))?;
-    if let Some(existing) = &run.publication_intent {
-        if existing.request != *body {
-            return Err(publication_conflict(
-                "A different publication intent already exists",
-            ));
-        }
-        return Ok(publication_intent_receipt(
-            existing.publication_id,
-            run_id,
-            existing.state,
-            mode,
-            &existing.artifact_digest,
-        ));
-    }
-    let publication_id = Uuid::now_v7();
-    let intent = SimPublicationIntent {
-        publication_id,
-        state: "authorized",
-        request: body.clone(),
-        artifact_digest: digest_value.clone(),
-        base_sha: manifest.artifact.base_sha.clone(),
-    };
-    let receipt = publication_intent_receipt(
-        publication_id,
-        run_id,
-        intent.state,
-        mode,
-        &intent.artifact_digest,
-    );
-    run.publication_intent = Some(intent);
-    Ok(receipt)
-}
-
-fn publication_intent_receipt(
-    publication_id: Uuid,
-    run_id: RunId,
-    state: &str,
-    mode: &str,
-    digest: &str,
-) -> Value {
-    json!({
-        "publicationId": publication_id,
-        "runId": run_id,
-        "state": state,
-        "mode": mode,
-        "artifactDigest": digest
-    })
-}
-
-fn ensure_active_publication_claim(
-    run: &SimRun,
-    headers: &HeaderMap,
-    now_ms: i64,
-) -> Result<(String, String), ApiFailure> {
-    if run.status != SoyuzRunStatus::Running || claim_expired(run, now_ms) {
-        return Err(publication_conflict("Run is not active for publication"));
-    }
-    let worker_id = headers
+    now_ms…1335 tokens truncated…rker_id = headers
         .get("x-soyuz-worker-id")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
