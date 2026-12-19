@@ -5,7 +5,9 @@ use fossil_core::queue::{
     CloudflareQueueMessage, PublishMode, QueueEnvelope, SoyuzRunRequest, TaskMode,
 };
 use fossil_gateway::GatewayCostReport;
-use fossil_queue::{CloudflareQueueClient, QueueDisposition, retry_delay_seconds};
+use fossil_queue::{
+    CloudflareQueueClient, QueueDisposition, QueueEvidenceEvent, retry_delay_seconds,
+};
 use fossil_senku::{
     AgentStageSettings as SenkuStageSettings, DecisionService, ProfileEvaluation,
     PublishMode as SenkuPublishMode, TaskAdmissionInput, TaskMode as SenkuTaskMode,
@@ -548,10 +550,11 @@ impl AuthorizationCoordinator {
         let store = self.store.clone();
         let coordinator = Arc::clone(&self);
         queue
-            .run(
+            .run_with_observer(
                 poll_interval,
                 shutdown,
                 move || store.intake_capacity_available().unwrap_or(false),
+                |event| event.log(),
                 move |message| {
                     let coordinator = Arc::clone(&coordinator);
                     async move { coordinator.process(message).await }
@@ -1183,6 +1186,10 @@ impl AuthorizationCoordinator {
                     RecoveryAction::ManualReview,
                 );
             }
+            QueueEvidenceEvent::RunTerminal {
+                run_id: record.run_id,
+            }
+            .log();
             let _ = self.store.release_execution_slot(record.run_id);
             return QueueDisposition::Acknowledge;
         }
@@ -1208,15 +1215,20 @@ impl AuthorizationCoordinator {
     }
 
     fn handle_terminal(&self, record: fossil_storage::RunRecord) -> QueueDisposition {
-        if record.lifecycle_state != LocalLifecycleState::ExecutionTerminal
-            && self
+        if record.lifecycle_state != LocalLifecycleState::ExecutionTerminal {
+            if self
                 .store
                 .transition(record.run_id, LocalLifecycleState::ExecutionTerminal)
                 .is_err()
-        {
-            return QueueDisposition::Retry {
-                delay_seconds: retry_delay_seconds(1),
-            };
+            {
+                return QueueDisposition::Retry {
+                    delay_seconds: retry_delay_seconds(1),
+                };
+            }
+            QueueEvidenceEvent::RunTerminal {
+                run_id: record.run_id,
+            }
+            .log();
         }
         let _ = self.store.release_execution_slot(record.run_id);
         QueueDisposition::Acknowledge

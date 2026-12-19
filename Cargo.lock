@@ -504,6 +504,7 @@ dependencies = [
 name = "fossil-queue"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "fossil-core",
  "reqwest",
  "secrecy",
@@ -512,6 +513,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "wiremock",
 ]
 
