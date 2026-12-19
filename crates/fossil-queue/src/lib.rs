@@ -972,10 +972,17 @@ mod tests {
         assert!(!String::from_utf8_lossy(&evidence_json).contains(TEST_LEASE_TOKEN));
         let evidence_dir =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/queue-evidence");
-        std::fs::create_dir_all(&evidence_dir).unwrap();
         let evidence_path = evidence_dir.join("local-fake-queue-evidence.json");
-        std::fs::write(&evidence_path, &evidence_json).unwrap();
-        assert_eq!(std::fs::read(evidence_path).unwrap(), evidence_json);
+        let expected_evidence = evidence_json.clone();
+        let saved_evidence = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&evidence_dir)?;
+            std::fs::write(&evidence_path, &evidence_json)?;
+            std::fs::read(evidence_path)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved_evidence, expected_evidence);
     }
 
     #[test]
