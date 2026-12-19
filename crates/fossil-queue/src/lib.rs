@@ -1,10 +1,10 @@
-use fossil_core::ids::QueueLeaseId;
+use fossil_core::ids::{QueueLeaseId, QueueMessageId, RunId};
 use fossil_core::queue::{
     CloudflareAckRequest, CloudflarePullRequest, CloudflarePullResponse, CloudflareQueueMessage,
 };
 use reqwest::{Client, Method, Response, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -122,6 +122,59 @@ pub struct QueueMetricsSnapshot {
     pub retry_attempts: u64,
     pub retry_failures: u64,
     pub polling_suspensions: u64,
+}
+
+/// Safe correlation fields for Queue intake evidence. Lease IDs and API
+/// credentials are deliberately excluded from this type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum QueueEvidenceEvent {
+    MessagePulled {
+        queue_message_id: QueueMessageId,
+        run_id: Option<RunId>,
+        attempts: u32,
+    },
+    RunTerminal {
+        run_id: RunId,
+    },
+    MessageAcknowledged {
+        queue_message_id: QueueMessageId,
+        run_id: Option<RunId>,
+    },
+}
+
+impl QueueEvidenceEvent {
+    /// Emit only allowlisted correlation fields; never serialize the message or
+    /// its lease, request headers, or API token.
+    pub fn log(&self) {
+        match self {
+            Self::MessagePulled {
+                queue_message_id,
+                run_id,
+                attempts,
+            } => tracing::info!(
+                queue_event = "message_pulled",
+                queue_message_id = %queue_message_id,
+                run_id = ?run_id,
+                attempts,
+                "Cloudflare Queue message pulled"
+            ),
+            Self::RunTerminal { run_id } => tracing::info!(
+                queue_event = "run_terminal",
+                run_id = %run_id,
+                "Rusty Fossil run reached terminal state"
+            ),
+            Self::MessageAcknowledged {
+                queue_message_id,
+                run_id,
+            } => tracing::info!(
+                queue_event = "message_acknowledged",
+                queue_message_id = %queue_message_id,
+                run_id = ?run_id,
+                "Cloudflare Queue acknowledgement confirmed"
+            ),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -268,13 +321,38 @@ impl CloudflareQueueClient {
     pub async fn run<F, Fut, C>(
         &self,
         poll_interval: Duration,
+        shutdown: watch::Receiver<bool>,
+        can_pull: C,
+        process: F,
+    ) where
+        F: FnMut(CloudflareQueueMessage) -> Fut,
+        Fut: Future<Output = QueueDisposition>,
+        C: Fn() -> bool,
+    {
+        self.run_with_observer(
+            poll_interval,
+            shutdown,
+            can_pull,
+            |event| event.log(),
+            process,
+        )
+        .await;
+    }
+
+    /// Polls and processes Queue messages while reporting safe evidence events
+    /// to `observe`. The observer never receives a lease ID or credential.
+    pub async fn run_with_observer<F, Fut, C, O>(
+        &self,
+        poll_interval: Duration,
         mut shutdown: watch::Receiver<bool>,
         can_pull: C,
+        mut observe: O,
         mut process: F,
     ) where
         F: FnMut(CloudflareQueueMessage) -> Fut,
         Fut: Future<Output = QueueDisposition>,
         C: Fn() -> bool,
+        O: FnMut(QueueEvidenceEvent),
     {
         let mut failure_count = 0_u32;
         loop {
@@ -290,22 +368,41 @@ impl CloudflareQueueClient {
             match self.pull_one().await {
                 Ok(Some(message)) => {
                     failure_count = 0;
+                    let queue_message_id = message.id.clone();
+                    let run_id = message
+                        .decode_envelope()
+                        .ok()
+                        .map(|envelope| envelope.run_id);
+                    let attempts = message.attempts;
+                    observe(QueueEvidenceEvent::MessagePulled {
+                        queue_message_id: queue_message_id.clone(),
+                        run_id,
+                        attempts,
+                    });
                     let lease_id = message.lease_id.clone();
                     match process(message).await {
-                        QueueDisposition::Acknowledge => {
-                            if let Err(error) = self.acknowledge(lease_id).await {
+                        QueueDisposition::Acknowledge => match self.acknowledge(lease_id).await {
+                            Ok(()) => observe(QueueEvidenceEvent::MessageAcknowledged {
+                                queue_message_id,
+                                run_id,
+                            }),
+                            Err(error) => {
                                 tracing::warn!(
                                     operation = "acknowledge",
+                                    queue_message_id = %queue_message_id,
+                                    run_id = ?run_id,
                                     error = %error,
                                     delivery_state = "uncertain",
                                     "Cloudflare Queue acknowledgement failed"
                                 );
                             }
-                        }
+                        },
                         QueueDisposition::Retry { delay_seconds } => {
                             if let Err(error) = self.retry(lease_id, delay_seconds).await {
                                 tracing::warn!(
                                     operation = "retry",
+                                    queue_message_id = %queue_message_id,
+                                    run_id = ?run_id,
                                     error = %error,
                                     retry_delay_seconds = delay_seconds,
                                     delivery_state = "uncertain",
@@ -464,8 +561,43 @@ pub fn retry_delay_seconds(attempt: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use fossil_core::queue::QueueEnvelope;
+    use std::io::{self, Write};
+    use std::path::PathBuf;
+    use std::sync::Mutex as StdMutex;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::fmt::MakeWriter;
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TEST_CLOUDFLARE_TOKEN: &str = "dedicated-cloudflare-token-sentinel";
+    const TEST_LEASE_TOKEN: &str = "opaque-lease-token";
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log buffer lock")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for LogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
 
     fn mocked_client(server: &MockServer) -> CloudflareQueueClient {
         let client = Client::builder()
@@ -480,7 +612,7 @@ mod tests {
             client,
             pull_url: format!("{message_url}/pull"),
             ack_url: format!("{message_url}/ack"),
-            api_token: SecretString::from("dedicated-cloudflare-token".to_owned()),
+            api_token: SecretString::from(TEST_CLOUDFLARE_TOKEN.to_owned()),
             visibility_timeout_ms: 10_000,
             metrics: Arc::new(QueueMetrics::default()),
         }
@@ -494,7 +626,10 @@ mod tests {
             .and(path(
                 "/client/v4/accounts/account-123/queues/queue-123/messages/pull",
             ))
-            .and(header("authorization", "Bearer dedicated-cloudflare-token"))
+            .and(header(
+                "authorization",
+                format!("Bearer {TEST_CLOUDFLARE_TOKEN}"),
+            ))
             .and(body_json(serde_json::json!({
                 "batch_size": 1,
                 "visibility_timeout_ms": 10_000
@@ -648,6 +783,199 @@ mod tests {
         assert_eq!(client.metrics().pull_successes, 1);
         assert_eq!(client.metrics().ack_attempts, 1);
         assert_eq!(client.metrics().ack_failures, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_fake_queue_saves_receipt_and_correlates_pull_completion_and_ack() {
+        let server = MockServer::start().await;
+        let pull_fixture = include_str!("../../fossil-core/tests/fixtures/cloudflare-pull-v1.json");
+        let fixture: CloudflarePullResponse = serde_json::from_str(pull_fixture).unwrap();
+        let mut fixture_messages = fixture.result.unwrap().messages.into_iter();
+        let fixture_message = fixture_messages.next().unwrap();
+        assert!(fixture_messages.next().is_none());
+        let envelope_bytes = base64::engine::general_purpose::STANDARD
+            .decode(fixture_message.body.as_bytes())
+            .unwrap();
+        let envelope = QueueEnvelope::parse(&envelope_bytes).unwrap();
+        let run_id = envelope.run_id;
+        let pushed_body = String::from_utf8(envelope_bytes).unwrap();
+        let push_request = serde_json::json!({
+            "body": pushed_body,
+            "content_type": "json"
+        });
+        let push_response = serde_json::json!({
+            "errors": [],
+            "messages": [],
+            "success": true,
+            "result": {
+                "metadata": {
+                    "metrics": {
+                        "backlog_bytes": 512,
+                        "backlog_count": 1,
+                        "oldest_message_timestamp_ms": 1790942400000_u64
+                    }
+                }
+            }
+        });
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/client/v4/accounts/account-123/queues/queue-123/messages",
+            ))
+            .and(header(
+                "authorization",
+                format!("Bearer {TEST_CLOUDFLARE_TOKEN}"),
+            ))
+            .and(body_json(push_request.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(push_response.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/client/v4/accounts/account-123/queues/queue-123/messages/pull",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(pull_fixture))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/client/v4/accounts/account-123/queues/queue-123/messages/ack",
+            ))
+            .and(body_json(serde_json::json!({
+                "acks": [{"lease_id": TEST_LEASE_TOKEN}],
+                "retries": []
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "result": {"ackCount": 1, "retryCount": 0}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let push_url = format!(
+            "{}/client/v4/accounts/account-123/queues/queue-123/messages",
+            server.uri()
+        );
+        let response = Client::new()
+            .post(push_url)
+            .bearer_auth(TEST_CLOUDFLARE_TOKEN)
+            .json(&push_request)
+            .send()
+            .await
+            .unwrap();
+        let enqueue_status = response.status().as_u16();
+        let enqueue_response: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(enqueue_status, 200);
+        assert_eq!(enqueue_response, push_response);
+        assert_eq!(enqueue_response["success"], true);
+
+        let client = mocked_client(&server);
+        let client_for_run = client.clone();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let events = Arc::new(StdMutex::new(Vec::<QueueEvidenceEvent>::new()));
+        let process_events = Arc::clone(&events);
+        let observer_events = Arc::clone(&events);
+        let log_buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log_buffer.clone())
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let run_future = async move {
+            client_for_run
+                .run_with_observer(
+                    Duration::from_millis(1),
+                    shutdown_rx,
+                    || true,
+                    move |event| {
+                        event.log();
+                        observer_events.lock().unwrap().push(event);
+                    },
+                    move |message| {
+                        let process_events = Arc::clone(&process_events);
+                        let shutdown_tx = shutdown_tx.clone();
+                        async move {
+                            let run_id = message.decode_envelope().unwrap().run_id;
+                            let event = QueueEvidenceEvent::RunTerminal { run_id };
+                            event.log();
+                            process_events.lock().unwrap().push(event);
+                            let _ = shutdown_tx.send(true);
+                            QueueDisposition::Acknowledge
+                        }
+                    },
+                )
+                .await;
+        };
+        run_future.with_subscriber(dispatch).await;
+
+        let events = events.lock().unwrap().clone();
+        assert_eq!(
+            events.len(),
+            3,
+            "captured Queue evidence events: {events:?}"
+        );
+        let pulled = match &events[0] {
+            QueueEvidenceEvent::MessagePulled {
+                queue_message_id,
+                run_id: Some(pulled_run_id),
+                ..
+            } => (queue_message_id, pulled_run_id),
+            event => panic!("unexpected pull evidence: {event:?}"),
+        };
+        let completed = match &events[1] {
+            QueueEvidenceEvent::RunTerminal { run_id } => run_id,
+            event => panic!("unexpected completion evidence: {event:?}"),
+        };
+        let acknowledged = match &events[2] {
+            QueueEvidenceEvent::MessageAcknowledged {
+                queue_message_id,
+                run_id: Some(ack_run_id),
+            } => (queue_message_id, ack_run_id),
+            event => panic!("unexpected acknowledgement evidence: {event:?}"),
+        };
+        assert_eq!(*pulled.0, *acknowledged.0);
+        assert_eq!(*pulled.1, run_id);
+        assert_eq!(*completed, run_id);
+        assert_eq!(*acknowledged.1, run_id);
+        assert_eq!(pulled.0.as_str(), "msg-0001");
+        assert_eq!(client.metrics().ack_attempts, 1);
+        assert_eq!(client.metrics().ack_failures, 0);
+
+        let safe_log = String::from_utf8(log_buffer.0.lock().unwrap().clone()).unwrap();
+        let safe_events = serde_json::to_string(&events).unwrap();
+        assert!(!safe_log.contains(TEST_CLOUDFLARE_TOKEN));
+        assert!(!safe_log.contains(TEST_LEASE_TOKEN));
+        assert!(!safe_events.contains(TEST_CLOUDFLARE_TOKEN));
+        assert!(!safe_events.contains(TEST_LEASE_TOKEN));
+
+        let evidence = serde_json::json!({
+            "kind": "local_fake_queue_evidence_capture",
+            "enqueue": {
+                "http_status": enqueue_status,
+                "receipt": enqueue_response,
+                "run_id": run_id,
+            },
+            "pull": serde_json::to_value(&events[0]).unwrap(),
+            "completion": serde_json::to_value(&events[1]).unwrap(),
+            "acknowledgement": {
+                "event": serde_json::to_value(&events[2]).unwrap(),
+                "confirmed": true,
+                "ack_count": 1
+            }
+        });
+        let evidence_json = serde_json::to_vec_pretty(&evidence).unwrap();
+        assert!(!String::from_utf8_lossy(&evidence_json).contains(TEST_CLOUDFLARE_TOKEN));
+        assert!(!String::from_utf8_lossy(&evidence_json).contains(TEST_LEASE_TOKEN));
+        let evidence_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/queue-evidence");
+        std::fs::create_dir_all(&evidence_dir).unwrap();
+        let evidence_path = evidence_dir.join("local-fake-queue-evidence.json");
+        std::fs::write(&evidence_path, &evidence_json).unwrap();
+        assert_eq!(std::fs::read(evidence_path).unwrap(), evidence_json);
     }
 
     #[test]
