@@ -89,4 +89,7 @@ networks:
   # service; the broker also joins supervisor_egress for its fixed upstream.
   pi_worker_internal:
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
     name: ${FOSSIL_SUPERVISOR_PI_WORKER_NETWORK:-rusty-fossil-pi-worker-internal}
