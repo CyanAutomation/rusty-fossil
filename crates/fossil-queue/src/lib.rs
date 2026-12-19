@@ -1,6 +1,7 @@
 use fossil_core::ids::{QueueLeaseId, QueueMessageId, RunId};
 use fossil_core::queue::{
     CloudflareAckRequest, CloudflarePullRequest, CloudflarePullResponse, CloudflareQueueMessage,
+    QueueEnvelopeError,
 };
 use reqwest::{Client, Method, Response, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
@@ -133,6 +134,9 @@ pub enum QueueEvidenceEvent {
         queue_message_id: QueueMessageId,
         run_id: Option<RunId>,
         attempts: u32,
+        body_type: &'static str,
+        base64_decode_succeeded: bool,
+        envelope_decode_succeeded: bool,
     },
     RunTerminal {
         run_id: RunId,
@@ -152,11 +156,17 @@ impl QueueEvidenceEvent {
                 queue_message_id,
                 run_id,
                 attempts,
+                body_type,
+                base64_decode_succeeded,
+                envelope_decode_succeeded,
             } => tracing::info!(
                 queue_event = "message_pulled",
                 queue_message_id = %queue_message_id,
                 run_id = ?run_id,
                 attempts,
+                body_type,
+                base64_decode_succeeded,
+                envelope_decode_succeeded,
                 "Cloudflare Queue message pulled"
             ),
             Self::RunTerminal { run_id } => tracing::info!(
@@ -369,16 +379,8 @@ impl CloudflareQueueClient {
                 Ok(Some(message)) => {
                     failure_count = 0;
                     let queue_message_id = message.id.clone();
-                    let run_id = message
-                        .decode_envelope()
-                        .ok()
-                        .map(|envelope| envelope.run_id);
-                    let attempts = message.attempts;
-                    observe(QueueEvidenceEvent::MessagePulled {
-                        queue_message_id: queue_message_id.clone(),
-                        run_id,
-                        attempts,
-                    });
+                    let (pull_evidence, run_id) = message_pulled_evidence(&message);
+                    observe(pull_evidence);
                     let lease_id = message.lease_id.clone();
                     match process(message).await {
                         QueueDisposition::Acknowledge => match self.acknowledge(lease_id).await {
@@ -462,6 +464,28 @@ impl CloudflareQueueClient {
         }
         Ok(response)
     }
+}
+
+fn message_pulled_evidence(
+    message: &CloudflareQueueMessage,
+) -> (QueueEvidenceEvent, Option<RunId>) {
+    let (base64_decode_succeeded, envelope_decode_succeeded, run_id) =
+        match message.decode_envelope() {
+            Ok(envelope) => (true, true, Some(envelope.run_id)),
+            Err(QueueEnvelopeError::InvalidCloudflareBody) => (false, false, None),
+            Err(_) => (true, false, None),
+        };
+    (
+        QueueEvidenceEvent::MessagePulled {
+            queue_message_id: message.id.clone(),
+            run_id,
+            attempts: message.attempts,
+            body_type: "string",
+            base64_decode_succeeded,
+            envelope_decode_succeeded,
+        },
+        run_id,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,6 +640,88 @@ mod tests {
             visibility_timeout_ms: 10_000,
             metrics: Arc::new(QueueMetrics::default()),
         }
+    }
+
+    #[test]
+    fn pulled_body_evidence_distinguishes_decode_failures_without_logging_body() {
+        let invalid_base64_body = "!raw-body-sentinel!";
+        let invalid_base64_message = CloudflareQueueMessage {
+            id: QueueMessageId::parse("msg-invalid-base64").unwrap(),
+            attempts: 1,
+            body: invalid_base64_body.to_owned(),
+            lease_id: QueueLeaseId::parse(TEST_LEASE_TOKEN).unwrap(),
+            timestamp_ms: None,
+            metadata: None,
+        };
+        let (invalid_base64_event, invalid_base64_run_id) =
+            message_pulled_evidence(&invalid_base64_message);
+        assert_eq!(invalid_base64_run_id, None);
+
+        let invalid_envelope_body = "not-json-envelope-sentinel";
+        let invalid_envelope_message = CloudflareQueueMessage {
+            id: QueueMessageId::parse("msg-invalid-envelope").unwrap(),
+            attempts: 2,
+            body: base64::engine::general_purpose::STANDARD.encode(invalid_envelope_body),
+            lease_id: QueueLeaseId::parse(TEST_LEASE_TOKEN).unwrap(),
+            timestamp_ms: None,
+            metadata: None,
+        };
+        let (invalid_envelope_event, invalid_envelope_run_id) =
+            message_pulled_evidence(&invalid_envelope_message);
+        assert_eq!(invalid_envelope_run_id, None);
+
+        for event in [&invalid_base64_event, &invalid_envelope_event] {
+            let QueueEvidenceEvent::MessagePulled {
+                body_type,
+                envelope_decode_succeeded,
+                run_id,
+                ..
+            } = event
+            else {
+                panic!("expected pull event, got {event:?}");
+            };
+            assert_eq!(*body_type, "string");
+            assert!(!*envelope_decode_succeeded);
+            assert_eq!(*run_id, None);
+        }
+        let QueueEvidenceEvent::MessagePulled {
+            base64_decode_succeeded,
+            ..
+        } = &invalid_base64_event
+        else {
+            unreachable!();
+        };
+        assert!(!*base64_decode_succeeded);
+        let QueueEvidenceEvent::MessagePulled {
+            base64_decode_succeeded,
+            ..
+        } = &invalid_envelope_event
+        else {
+            unreachable!();
+        };
+        assert!(*base64_decode_succeeded);
+
+        let log_buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log_buffer.clone())
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        tracing::dispatcher::with_default(&dispatch, || {
+            invalid_base64_event.log();
+            invalid_envelope_event.log();
+        });
+        let safe_log = String::from_utf8(log_buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(safe_log.contains("queue_message_id=msg-invalid-base64"));
+        assert!(safe_log.contains("body_type=\"string\""));
+        assert!(safe_log.contains("base64_decode_succeeded=false"));
+        assert!(safe_log.contains("base64_decode_succeeded=true"));
+        assert!(safe_log.contains("envelope_decode_succeeded=false"));
+        assert!(!safe_log.contains(invalid_base64_body));
+        assert!(!safe_log.contains(invalid_envelope_body));
+        assert!(!safe_log.contains(TEST_CLOUDFLARE_TOKEN));
+        assert!(!safe_log.contains(TEST_LEASE_TOKEN));
     }
 
     #[tokio::test]
@@ -799,6 +905,8 @@ mod tests {
         let envelope = QueueEnvelope::parse(&envelope_bytes).unwrap();
         let run_id = envelope.run_id;
         let pushed_body = String::from_utf8(envelope_bytes).unwrap();
+        let pulled_body_for_assertion = fixture_message.body.clone();
+        let envelope_body_for_assertion = pushed_body.clone();
         let push_request = serde_json::json!({
             "body": pushed_body,
             "content_type": "json"
@@ -922,8 +1030,16 @@ mod tests {
             QueueEvidenceEvent::MessagePulled {
                 queue_message_id,
                 run_id: Some(pulled_run_id),
+                body_type,
+                base64_decode_succeeded,
+                envelope_decode_succeeded,
                 ..
-            } => (queue_message_id, pulled_run_id),
+            } => {
+                assert_eq!(*body_type, "string");
+                assert!(*base64_decode_succeeded);
+                assert!(*envelope_decode_succeeded);
+                (queue_message_id, pulled_run_id)
+            }
             event => panic!("unexpected pull evidence: {event:?}"),
         };
         let completed = match &events[1] {
@@ -949,6 +1065,8 @@ mod tests {
         let safe_events = serde_json::to_string(&events).unwrap();
         assert!(!safe_log.contains(TEST_CLOUDFLARE_TOKEN));
         assert!(!safe_log.contains(TEST_LEASE_TOKEN));
+        assert!(!safe_log.contains(&pulled_body_for_assertion));
+        assert!(!safe_log.contains(&envelope_body_for_assertion));
         assert!(!safe_events.contains(TEST_CLOUDFLARE_TOKEN));
         assert!(!safe_events.contains(TEST_LEASE_TOKEN));
 
