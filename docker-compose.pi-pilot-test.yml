@@ -113,5 +113,8 @@ services:
 networks:
   pi_worker_internal:
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
   pi_mock_internal:
     internal: true

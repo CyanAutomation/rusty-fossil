@@ -87,6 +87,7 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
         `FOSSIL_GATEWAY_SIGNING_KEY_HOST_FILE=${gatewaySigningKey}`,
         `FOSSIL_GATEWAY_TLS_CERT_HOST_FILE=${gatewayTlsCertificate}`,
         `FOSSIL_GATEWAY_TLS_KEY_HOST_FILE=${gatewayTlsKey}`,
+        `PI_PILOT_SECRET_DIR=${join(temporaryDirectory, "pi-pilot-secrets")}`,
         "FOSSIL_GATEWAY_ENDPOINT=https://gateway.example.invalid/v1",
         "FOSSIL_GATEWAY_MODEL=compose-test-model",
         `SENKU_API_TOKEN_HOST_FILE=${senkuToken}`,
@@ -233,6 +234,13 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
     assert.equal(controlledController.environment.RUSTY_FOSSIL_CONTROLLED_QUEUE_ID, "isolated-test-queue");
     assert.ok(controlledController.secrets.some((secret) => secret.source === "cloudflare_queue_token"));
     assert.equal(controlledConfig.secrets.cloudflare_queue_token.file, cloudflareQueueToken);
+    assert.equal(
+      controlledConfig.services["fossil-supervisord"].secrets.some(
+        (secret) => secret.source === "cloudflare_queue_token",
+      ),
+      false,
+      "only the controller may receive the Queue credential",
+    );
 
     const senkuOverlayRendered = execFileSync(
       "docker",
@@ -324,10 +332,46 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
     assert.ok(Object.hasOwn(broker.networks, "pi_worker_internal"));
     assert.ok(Object.hasOwn(broker.networks, "supervisor_egress"));
     assert.equal(piOverlay.networks.pi_worker_internal.internal, true);
+    assert.deepEqual(piOverlay.networks.pi_worker_internal.driver_opts, {
+      "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+      "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
+    });
     assert.equal(piOverlay.networks.supervisor_egress.internal, undefined);
     assert.equal(broker.read_only, true);
     assert.deepEqual(broker.cap_drop, ["ALL"]);
     assert.ok(broker.security_opt.includes("no-new-privileges:true"));
+
+    const mockOverlayRendered = execFileSync(
+      "docker",
+      [
+        "compose",
+        "--project-directory",
+        repositoryRoot,
+        "--env-file",
+        envFile,
+        "-f",
+        join(repositoryRoot, "docker-compose.yml"),
+        "-f",
+        join(repositoryRoot, "docker-compose.pi-pilot-test.yml"),
+        "config",
+        "--format",
+        "json",
+      ],
+      { cwd: repositoryRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const mockOverlay = JSON.parse(mockOverlayRendered);
+    const mockBroker = mockOverlay.services["fossil-gateway-broker"];
+    assert.equal(mockOverlay.networks.pi_worker_internal.internal, true);
+    assert.deepEqual(mockOverlay.networks.pi_worker_internal.driver_opts, {
+      "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+      "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
+    });
+    assert.equal(mockBroker.ports, undefined, "test broker must not publish a host port");
+    assert.equal(
+      mockBroker.volumes.some((volume) => volume.source === dockerSocket),
+      false,
+      "test broker must not receive Docker Engine access",
+    );
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
