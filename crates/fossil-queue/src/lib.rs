@@ -480,12 +480,28 @@ fn message_pulled_evidence(
             queue_message_id: message.id.clone(),
             run_id,
             attempts: message.attempts,
-            body_type: "string",
+            body_type: message_body_type(message),
             base64_decode_succeeded,
             envelope_decode_succeeded,
         },
         run_id,
     )
+}
+
+fn message_body_type(message: &CloudflareQueueMessage) -> &'static str {
+    match message
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("CF-Content-Type"))
+        .and_then(|content_type| content_type.as_str())
+    {
+        Some("json") => "json",
+        Some("bytes") => "bytes",
+        Some("text") => "text",
+        Some("v8") => "v8",
+        Some(_) => "other",
+        None => "unknown",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,7 +667,7 @@ mod tests {
             body: invalid_base64_body.to_owned(),
             lease_id: QueueLeaseId::parse(TEST_LEASE_TOKEN).unwrap(),
             timestamp_ms: None,
-            metadata: None,
+            metadata: Some(serde_json::json!({"CF-Content-Type": "json"})),
         };
         let (invalid_base64_event, invalid_base64_run_id) =
             message_pulled_evidence(&invalid_base64_message);
@@ -664,13 +680,16 @@ mod tests {
             body: base64::engine::general_purpose::STANDARD.encode(invalid_envelope_body),
             lease_id: QueueLeaseId::parse(TEST_LEASE_TOKEN).unwrap(),
             timestamp_ms: None,
-            metadata: None,
+            metadata: Some(serde_json::json!({"CF-Content-Type": "bytes"})),
         };
         let (invalid_envelope_event, invalid_envelope_run_id) =
             message_pulled_evidence(&invalid_envelope_message);
         assert_eq!(invalid_envelope_run_id, None);
 
-        for event in [&invalid_base64_event, &invalid_envelope_event] {
+        for (event, expected_body_type) in [
+            (&invalid_base64_event, "json"),
+            (&invalid_envelope_event, "bytes"),
+        ] {
             let QueueEvidenceEvent::MessagePulled {
                 body_type,
                 envelope_decode_succeeded,
@@ -680,7 +699,7 @@ mod tests {
             else {
                 panic!("expected pull event, got {event:?}");
             };
-            assert_eq!(*body_type, "string");
+            assert_eq!(*body_type, expected_body_type);
             assert!(!*envelope_decode_succeeded);
             assert_eq!(*run_id, None);
         }
@@ -714,7 +733,8 @@ mod tests {
         });
         let safe_log = String::from_utf8(log_buffer.0.lock().unwrap().clone()).unwrap();
         assert!(safe_log.contains("queue_message_id=msg-invalid-base64"));
-        assert!(safe_log.contains("body_type=\"string\""));
+        assert!(safe_log.contains("body_type=\"json\""));
+        assert!(safe_log.contains("body_type=\"bytes\""));
         assert!(safe_log.contains("base64_decode_succeeded=false"));
         assert!(safe_log.contains("base64_decode_succeeded=true"));
         assert!(safe_log.contains("envelope_decode_succeeded=false"));
@@ -895,7 +915,13 @@ mod tests {
     async fn local_fake_queue_saves_receipt_and_correlates_pull_completion_and_ack() {
         let server = MockServer::start().await;
         let pull_fixture = include_str!("../../fossil-core/tests/fixtures/cloudflare-pull-v1.json");
-        let fixture: CloudflarePullResponse = serde_json::from_str(pull_fixture).unwrap();
+        let mut fixture: CloudflarePullResponse = serde_json::from_str(pull_fixture).unwrap();
+        {
+            let messages = &mut fixture.result.as_mut().unwrap().messages;
+            assert_eq!(messages.len(), 1);
+            messages[0].metadata = Some(serde_json::json!({"CF-Content-Type": "json"}));
+        }
+        let pull_fixture = serde_json::to_string(&fixture).unwrap();
         let mut fixture_messages = fixture.result.unwrap().messages.into_iter();
         let fixture_message = fixture_messages.next().unwrap();
         assert!(fixture_messages.next().is_none());
@@ -1035,7 +1061,7 @@ mod tests {
                 envelope_decode_succeeded,
                 ..
             } => {
-                assert_eq!(*body_type, "string");
+                assert_eq!(*body_type, "json");
                 assert!(*base64_decode_succeeded);
                 assert!(*envelope_decode_succeeded);
                 (queue_message_id, pulled_run_id)
