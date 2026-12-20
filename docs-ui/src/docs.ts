@@ -48,6 +48,24 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string)
   return result;
 }
 
+type StatusVariant = "loading" | "error";
+
+class StatusMessage {
+  constructor(private readonly element: HTMLElement) {}
+
+  show(message: string, variant: StatusVariant): void {
+    this.element.className = variant === "error" ? "error" : "muted";
+    this.element.textContent = message;
+    this.element.hidden = false;
+  }
+
+  clear(): void {
+    this.element.className = "";
+    this.element.textContent = "";
+    this.element.hidden = true;
+  }
+}
+
 function codeBlock(label: string, value: unknown): HTMLElement {
   const section = node("section", "schema");
   const heading = node("h4");
@@ -207,16 +225,18 @@ function renderDocument(root: HTMLElement, documentSpec: OpenApiDocument): void 
 
 async function loadDocumentation(): Promise<void> {
   const root = document.querySelector<HTMLElement>("#api-docs");
-  if (!root) return;
+  const statusElement = document.querySelector<HTMLElement>("#load-status");
+  if (!root || !statusElement) return;
+  const status = new StatusMessage(statusElement);
+  status.show("Loading API documentation…", "loading");
   try {
     const response = await fetch("../openapi.json", { headers: { Accept: "application/json" } });
     if (!response.ok) throw new Error(`OpenAPI request failed with HTTP ${response.status}`);
     const documentSpec = (await response.json()) as OpenApiDocument;
     renderDocument(root, documentSpec);
-  } catch (error) {
-    const message = node("p", "error");
-    message.textContent = `Could not load the API documentation: ${error instanceof Error ? error.message : "unknown error"}`;
-    root.replaceChildren(message);
+    status.clear();
+  } catch {
+    status.show("Could not load API documentation.", "error");
   }
 }
 

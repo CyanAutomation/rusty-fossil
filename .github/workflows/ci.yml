@@ -122,9 +122,9 @@ jobs:
       - name: Type-check the documentation renderer
         working-directory: docs-ui
         run: npm run check
-      - name: Build the checked-in documentation asset
+      - name: Test renderer and build the checked-in documentation asset
         working-directory: docs-ui
-        run: npm run build
+        run: npm test
       - name: Verify the generated asset is up to date
         run: git diff --exit-code -- crates/rusty-fossil/static/docs.js
 
