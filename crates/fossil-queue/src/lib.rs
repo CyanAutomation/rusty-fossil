@@ -1,7 +1,6 @@
 use fossil_core::ids::{QueueLeaseId, QueueMessageId, RunId};
 use fossil_core::queue::{
     CloudflareAckRequest, CloudflarePullRequest, CloudflarePullResponse, CloudflareQueueMessage,
-    QueueEnvelopeError,
 };
 use reqwest::{Client, Method, Response, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
@@ -469,12 +468,11 @@ impl CloudflareQueueClient {
 fn message_pulled_evidence(
     message: &CloudflareQueueMessage,
 ) -> (QueueEvidenceEvent, Option<RunId>) {
-    let (base64_decode_succeeded, envelope_decode_succeeded, run_id) =
-        match message.decode_envelope() {
-            Ok(envelope) => (true, true, Some(envelope.run_id)),
-            Err(QueueEnvelopeError::InvalidCloudflareBody) => (false, false, None),
-            Err(_) => (true, false, None),
-        };
+    let base64_decode_succeeded = message.base64_decode_succeeded();
+    let (envelope_decode_succeeded, run_id) = match message.decode_envelope() {
+        Ok(envelope) => (true, Some(envelope.run_id)),
+        Err(_) => (false, None),
+    };
     (
         QueueEvidenceEvent::MessagePulled {
             queue_message_id: message.id.clone(),
@@ -656,6 +654,28 @@ mod tests {
             visibility_timeout_ms: 10_000,
             metrics: Arc::new(QueueMetrics::default()),
         }
+    }
+
+    #[test]
+    fn pulled_plain_json_evidence_records_envelope_without_base64() {
+        let message = CloudflareQueueMessage {
+            id: QueueMessageId::parse("msg-plain").unwrap(),
+            attempts: 1,
+            body: include_str!("../../fossil-core/tests/fixtures/queue-v1-valid.json").to_owned(),
+            lease_id: QueueLeaseId::parse(TEST_LEASE_TOKEN).unwrap(),
+            timestamp_ms: None,
+            metadata: Some(serde_json::json!({"CF-Content-Type": "json"})),
+        };
+        let (event, run_id) = message_pulled_evidence(&message);
+        assert!(run_id.is_some());
+        assert!(matches!(
+            event,
+            QueueEvidenceEvent::MessagePulled {
+                base64_decode_succeeded: false,
+                envelope_decode_succeeded: true,
+                ..
+            }
+        ));
     }
 
     #[test]

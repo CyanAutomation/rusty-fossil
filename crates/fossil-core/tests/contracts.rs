@@ -286,3 +286,30 @@ fn cloudflare_pull_fixture_decodes_json_body_and_keeps_lease_identity_separate()
     assert!(CloudflarePullRequest::new(101, 10_000).is_none());
     assert!(CloudflarePullRequest::new(2, 43_200_001).is_none());
 }
+
+#[test]
+fn cloudflare_json_metadata_accepts_plain_envelope_and_rejects_invalid_inputs() {
+    let response: CloudflarePullResponse =
+        serde_json::from_str(include_str!("fixtures/cloudflare-pull-v1.json")).unwrap();
+    let mut message = response.result.unwrap().messages.remove(0);
+    message.metadata = Some(json!({"CF-Content-Type": "json"}));
+    message.body = include_str!("fixtures/queue-v1-valid.json").to_owned();
+    assert!(!message.base64_decode_succeeded());
+    assert_eq!(
+        message.decode_envelope().unwrap().run_id.to_string(),
+        RUN_ID
+    );
+    message.body = message
+        .body
+        .replace("\"contractVersion\":\"1\"", "\"contractVersion\":\"2\"");
+    assert!(matches!(
+        message.decode_envelope(),
+        Err(QueueEnvelopeError::UnsupportedContractVersion(_))
+    ));
+    message.body = include_str!("fixtures/queue-v1-valid.json").to_owned();
+    message.metadata = Some(json!({"CF-Content-Type": "text"}));
+    assert!(message.decode_envelope().is_err());
+    message.metadata = Some(json!({"CF-Content-Type": "json"}));
+    message.body = "{invalid".to_owned();
+    assert!(message.decode_envelope().is_err());
+}

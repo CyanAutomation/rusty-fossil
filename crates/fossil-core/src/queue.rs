@@ -467,12 +467,28 @@ pub struct CloudflareQueueMessage {
 }
 
 impl CloudflareQueueMessage {
-    /// Cloudflare HTTP pull returns JSON-content messages as base64-encoded bodies.
+    /// Decode either the observed JSON body or the documented Base64 form.
     pub fn decode_envelope(&self) -> Result<QueueEnvelope, QueueEnvelopeError> {
+        if self
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("CF-Content-Type"))
+            .and_then(Value::as_str)
+            == Some("json")
+            && self.body.trim_start().starts_with('{')
+        {
+            return QueueEnvelope::parse(self.body.as_bytes());
+        }
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(self.body.as_bytes())
             .map_err(|_| QueueEnvelopeError::InvalidCloudflareBody)?;
         QueueEnvelope::parse(&decoded)
+    }
+
+    pub fn base64_decode_succeeded(&self) -> bool {
+        base64::engine::general_purpose::STANDARD
+            .decode(self.body.as_bytes())
+            .is_ok()
     }
 }
 
