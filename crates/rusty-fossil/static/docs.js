@@ -6,6 +6,22 @@ function node(tag, className) {
         result.className = className;
     return result;
 }
+class StatusMessage {
+    element;
+    constructor(element) {
+        this.element = element;
+    }
+    show(message, variant) {
+        this.element.className = variant === "error" ? "error" : "muted";
+        this.element.textContent = message;
+        this.element.hidden = false;
+    }
+    clear() {
+        this.element.className = "";
+        this.element.textContent = "";
+        this.element.hidden = true;
+    }
+}
 function codeBlock(label, value) {
     const section = node("section", "schema");
     const heading = node("h4");
@@ -161,19 +177,21 @@ function renderDocument(root, documentSpec) {
 }
 async function loadDocumentation() {
     const root = document.querySelector("#api-docs");
-    if (!root)
+    const statusElement = document.querySelector("#load-status");
+    if (!root || !statusElement)
         return;
+    const status = new StatusMessage(statusElement);
+    status.show("Loading API documentation…", "loading");
     try {
         const response = await fetch("../openapi.json", { headers: { Accept: "application/json" } });
         if (!response.ok)
             throw new Error(`OpenAPI request failed with HTTP ${response.status}`);
         const documentSpec = (await response.json());
         renderDocument(root, documentSpec);
+        status.clear();
     }
-    catch (error) {
-        const message = node("p", "error");
-        message.textContent = `Could not load the API documentation: ${error instanceof Error ? error.message : "unknown error"}`;
-        root.replaceChildren(message);
+    catch {
+        status.show("Could not load API documentation.", "error");
     }
 }
 void loadDocumentation();

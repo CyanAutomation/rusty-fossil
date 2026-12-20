@@ -18,6 +18,7 @@
       .route-heading { align-items: baseline; display: flex; flex-wrap: wrap; gap: .75rem; }
       .method { background: #16803c; border-radius: .25rem; color: white; font: 700 .8rem/1.4 ui-monospace, monospace; padding: .15rem .45rem; }
       code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+      .route-heading code, pre { overflow-wrap: anywhere; }
       pre { background: #8882; border-radius: .35rem; overflow: auto; padding: .8rem; white-space: pre-wrap; }
       details { margin: .75rem 0; }
       summary { cursor: pointer; font-weight: 600; }
@@ -34,9 +35,8 @@
       <p class="muted">Read-only service diagnostics. This API does not accept or start tasks.</p>
       <a href="../openapi.json">Open the raw OpenAPI 3.1.1 document</a>
     </header>
-    <main id="api-docs" aria-live="polite">
-      <p id="load-status">Loading API documentation…</p>
-    </main>
+    <p id="load-status" role="status">Loading API documentation…</p>
+    <main id="api-docs"></main>
     <footer class="muted">The service binds to 127.0.0.1:8080 by default.</footer>
   </body>
 </html>
