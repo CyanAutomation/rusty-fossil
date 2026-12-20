@@ -62,21 +62,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-read -r source_commit _ < <(git ls-remote https://github.com/CyanAutomation/testacoda.git refs/heads/main)
-if [[ ! "$source_commit" =~ ^[a-f0-9]{40}$ ]]; then
-  printf 'Could not resolve Testacoda main to an immutable Git commit\n' >&2
-  exit 2
-fi
+# Anchor the expected README to an immutable fixture, independent of main.
+source_commit='36f46e6c19852314a57d58c747c9376d353606f4'
+source_readme_blob='98b66347ab5b709095e62e5d827e3ae9b901f7ac'
 old_line='These source counts are estimates. See docs/metrics.md for the scan limits and methodology.'
 new_line='These source counts are estimates. See [docs/metrics.md](docs/metrics.md) for the scan limits and methodology.'
 
-git clone --quiet --no-checkout https://github.com/CyanAutomation/testacoda.git "$source_dir"
-git -C "$source_dir" checkout --quiet --detach "$source_commit"
+git init --quiet "$source_dir"
+git -C "$source_dir" fetch --quiet --depth=1 https://github.com/CyanAutomation/testacoda.git "$source_commit"
+git -C "$source_dir" checkout --quiet --detach FETCH_HEAD
 actual_commit="$(git -C "$source_dir" rev-parse HEAD)"
 actual_blob="$(git -C "$source_dir" rev-parse HEAD:README.md)"
 clean_status="$(git -C "$source_dir" status --porcelain --untracked-files=all)"
 old_line_count="$(grep -Fxc -- "$old_line" "$source_dir/README.md")"
-if [[ "$actual_commit" != "$source_commit" || -z "$actual_blob" || -n "$clean_status" || "$old_line_count" != 1 ]]; then
+if [[ "$actual_commit" != "$source_commit" || "$actual_blob" != "$source_readme_blob" || -n "$clean_status" || "$old_line_count" != 1 ]]; then
   printf 'The immutable Testacoda base commit, README, or target line is not suitable for this pilot\n' >&2
   exit 2
 fi
@@ -133,7 +132,7 @@ export FOSSIL_SUPERVISOR_PI_WORKER_NETWORK
 export FOSSIL_SUPERVISOR_GATEWAY_CA_FILE
 export FOSSIL_SUPERVISOR_GATEWAY_SIGNING_KEY_FILE
 export FOSSIL_PI_PILOT_EXPECTED_README_FILE
-export FOSSIL_PI_PILOT_BASE_COMMIT="$source_commit"
+export FOSSIL_PI_PILOT_BASE_README_BLOB="$source_readme_blob"
 export FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID=""
 export FOSSIL_SUPERVISORD_BIN="${FOSSIL_SUPERVISORD_BIN:-$root/target/debug/fossil-supervisord}"
 
