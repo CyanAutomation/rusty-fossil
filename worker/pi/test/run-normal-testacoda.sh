@@ -68,7 +68,7 @@ if [[ ! "$source_commit" =~ ^[a-f0-9]{40}$ ]]; then
   exit 2
 fi
 old_line='These source counts are estimates. See docs/metrics.md for the scan limits and methodology.'
-new_line='These source counts are estimates. See [scan limits and methodology](docs/metrics.md) for the scan limits and methodology.'
+new_line='These source counts are estimates. See [docs/metrics.md](docs/metrics.md) for the scan limits and methodology.'
 
 git clone --quiet --no-checkout https://github.com/CyanAutomation/testacoda.git "$source_dir"
 git -C "$source_dir" checkout --quiet --detach "$source_commit"
@@ -80,7 +80,7 @@ if [[ "$actual_commit" != "$source_commit" || -z "$actual_blob" || -n "$clean_st
   printf 'The immutable Testacoda base commit, README, or target line is not suitable for this pilot\n' >&2
   exit 2
 fi
-sed 's|^These source counts are estimates\. See docs/metrics\.md for the scan limits and methodology\.$|These source counts are estimates. See [scan limits and methodology](docs/metrics.md) for the scan limits and methodology.|' \
+sed 's|^These source counts are estimates\. See docs/metrics\.md for the scan limits and methodology\.$|These source counts are estimates. See [docs/metrics.md](docs/metrics.md) for the scan limits and methodology.|' \
   "$source_dir/README.md" > "$expected_readme"
 if [[ "$(grep -Fxc -- "$new_line" "$expected_readme")" != 1 ]]; then
   printf 'Expected README does not contain exactly one approved replacement line\n' >&2
