@@ -33,7 +33,6 @@ use uuid::Uuid;
 
 const WORKER_ID: &str = "testacoda-normal-runtime-worker";
 const IPC_TOKEN: &str = "normal-runtime-supervisor-ipc-test-token-32bytes";
-const TESTACODA_BASE_COMMIT: &str = "4b744aa54afb1d5acfc9436b8b9865febcb48127";
 const PILOT_MODEL: &str = "gateway/disposable-test-model";
 
 struct Harness {
@@ -408,11 +407,14 @@ async fn normal_runtime_completes_one_exact_testacoda_edit_and_replay_cannot_dup
         Some(TESTACODA_REPOSITORY_URL)
     );
     assert_eq!(launch.authorized_git_ref.as_deref(), Some("main"));
-    let expected_commit = std::env::var("FOSSIL_PI_PILOT_BASE_COMMIT")
-        .unwrap_or_else(|_| TESTACODA_BASE_COMMIT.to_owned());
-    assert_eq!(
-        launch.resolved_commit.as_deref(),
-        Some(expected_commit.as_str())
+    // The supervisor resolves main independently. Keep the README fixture
+    // pinned while verifying the immutable commit recorded for this launch.
+    let resolved_commit = launch
+        .resolved_commit
+        .as_deref()
+        .expect("the supervisor records the resolved Testacoda commit");
+    assert!(
+        resolved_commit.len() == 40 && resolved_commit.bytes().all(|byte| byte.is_ascii_hexdigit())
     );
 
     let descriptor = harness
@@ -438,8 +440,11 @@ async fn normal_runtime_completes_one_exact_testacoda_edit_and_replay_cannot_dup
     wait_for_exact_readme(
         &policy,
         &identity,
-        &expected_commit,
-        &expected_readme,
+        resolved_commit,
+        ExpectedReadme {
+            base_blob: &required_env("FOSSIL_PI_PILOT_BASE_README_BLOB"),
+            contents: &expected_readme,
+        },
         &harness.store,
         harness.run_id,
         launch.container_id.as_deref().unwrap(),
@@ -620,11 +625,16 @@ async fn normal_supervisor_binary_rejects_a_wrong_trusted_worker_digest_at_start
     );
 }
 
+struct ExpectedReadme<'a> {
+    base_blob: &'a str,
+    contents: &'a [u8],
+}
+
 async fn wait_for_exact_readme(
     policy: &RepositoryPolicy,
     identity: &WorkspaceIdentity,
-    expected_commit: &str,
-    expected_readme: &[u8],
+    resolved_commit: &str,
+    expected: ExpectedReadme<'_>,
     store: &SqliteStore,
     run_id: RunId,
     container_id: &str,
@@ -637,20 +647,24 @@ async fn wait_for_exact_readme(
                     identity.clone(),
                     TESTACODA_REPOSITORY_URL,
                     "main",
-                    expected_commit,
+                    resolved_commit,
                 )
                 .await
             {
                 Ok(workspace) => match policy.validate_testacoda_readme_change(&workspace).await {
-                    Ok(_)
-                        if fs::read(workspace.path().join("README.md"))
-                            .is_ok_and(|bytes| bytes == expected_readme) =>
+                    Ok(changes)
+                        if changes
+                            .first()
+                            .is_some_and(|change| change.old_blob_sha == expected.base_blob)
+                            && fs::read(workspace.path().join("README.md"))
+                                .is_ok_and(|bytes| bytes == expected.contents) =>
                     {
                         return;
                     }
                     Ok(_) => {
                         last_validation_issue =
-                            "README bytes differ from the exact expected result".to_owned()
+                            "base README blob or final README differs from the pinned fixture"
+                                .to_owned()
                     }
                     Err(error) => last_validation_issue = error.to_string(),
                 },
