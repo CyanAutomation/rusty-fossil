@@ -31,10 +31,10 @@ use uuid::Uuid;
 
 pub const TESTACODA_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/testacoda";
 pub const PILOT_REPOSITORY_URL: &str = TESTACODA_REPOSITORY_URL;
-pub const TESTACODA_TASK_PROMPT: &str = "Edit README.md only. On the existing line beginning `These source counts are estimates.`, replace the plain `docs/metrics.md` reference with `[scan limits and methodology](docs/metrics.md)`. Preserve every other byte and do not edit any other file.";
+pub const TESTACODA_TASK_PROMPT: &str = "Edit README.md only. On the existing line beginning `These source counts are estimates.`, replace the plain `docs/metrics.md` reference with `[docs/metrics.md](docs/metrics.md)`. Preserve every other byte and do not edit any other file.";
 pub const TESTACODA_README_OLD_LINE: &str =
     "These source counts are estimates. See docs/metrics.md for the scan limits and methodology.";
-pub const TESTACODA_README_NEW_LINE: &str = "These source counts are estimates. See [scan limits and methodology](docs/metrics.md) for the scan limits and methodology.";
+pub const TESTACODA_README_NEW_LINE: &str = "These source counts are estimates. See [docs/metrics.md](docs/metrics.md) for the scan limits and methodology.";
 #[cfg(feature = "test-support")]
 pub const TEST_PI_FIXTURE_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/rusty-fossil";
 #[cfg(feature = "test-support")]
