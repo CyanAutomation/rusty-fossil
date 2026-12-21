@@ -72,7 +72,6 @@ services:
       FOSSIL_SUPERVISOR_EXECUTION_MODE: disabled
       FOSSIL_SUPERVISOR_IMAGE: ""
       FOSSIL_SUPERVISOR_IPC_TOKEN_FILE: /run/secrets/fossil_supervisor_ipc_token
-      FOSSIL_SUPERVISOR_SCENARIO: success
       SOYUZ_API_ORIGIN: ${SOYUZ_API_ORIGIN:?Install bundle first}
       SOYUZ_WORKER_ID: ${SOYUZ_WORKER_ID:?Install bundle first}
       SOYUZ_WORKER_API_TOKEN_FILE: /run/secrets/soyuz_worker_api_token
