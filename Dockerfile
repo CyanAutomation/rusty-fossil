@@ -8,6 +8,8 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 65532 nonroot \
+    && useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin nonroot \
     && mkdir -p /var/lib/rusty-fossil /var/lib/fossil-gateway \
     && chown 65532:65532 /var/lib/rusty-fossil /var/lib/fossil-gateway
 
