@@ -58,6 +58,7 @@ function checkRelease(release) {
   assert.equal(publish.needs, "preflight");
   assert.equal(publish.if, MAIN);
   assert.equal(publish.environment, "docker");
+  assert.deepEqual(publish.concurrency, { group: "rusty-fossil-pi-worker-publish", queue: "max" });
   const meta = publish.steps.find(step => step.id === "meta");
   assert.ok(meta.uses.startsWith("docker/metadata-action@"));
   assert.equal(meta.with.images, "cyanautomation/rusty-fossil-pi-worker");
@@ -77,6 +78,15 @@ function checkRelease(release) {
   assert.match(verify.run, /--entrypoint git \"\$image\" --version/);
   assert.match(verify.run, /linux\/amd64/);
   assert.match(verify.run, /linux\/arm64/);
+  const promote = publish.steps.at(-1);
+  assert.equal(publish.steps.at(-2), verify);
+  assert.equal(promote.name, "Promote the verified worker to latest");
+  assert.equal(promote.if, undefined, "the default success gate must remain in effect");
+  assert.equal(promote["continue-on-error"], undefined);
+  assert.deepEqual(promote.env, { GH_TOKEN: "${{ github.token }}", IMAGE_DIGEST: "${{ steps.build.outputs.digest }}" });
+  assert.ok(promote.run.includes("git/ref/heads/main"));
+  assert.ok(promote.run.includes('[[ "$GITHUB_SHA" != "$main_sha" ]]'));
+  assert.ok(promote.run.includes('docker buildx imagetools create --tag "$image:latest" "$image@$IMAGE_DIGEST"'));
 }
 
 const ci = workflow(readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"));

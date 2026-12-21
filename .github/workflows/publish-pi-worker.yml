@@ -43,6 +43,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: docker
+    concurrency:
+      group: rusty-fossil-pi-worker-publish
+      queue: max
     steps:
       - uses: actions/checkout@v7
         with:
@@ -104,3 +107,20 @@ jobs:
             printf -- '- Git is installed (AMD64 and ARM64).\n'
             printf '\nPublication does not authorize or enable Pi execution.\n'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Promote the verified worker to latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          [[ "$main_sha" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$GITHUB_SHA" != "$main_sha" ]]; then
+            echo "Not the current main commit; keeping latest unchanged."
+            exit 0
+          fi
+          image="cyanautomation/rusty-fossil-pi-worker"
+          docker buildx imagetools create --tag "$image:latest" "$image@$IMAGE_DIGEST"
+          printf '\n- Promoted verified index to `%s:latest`.\n' "$image" >> "$GITHUB_STEP_SUMMARY"
