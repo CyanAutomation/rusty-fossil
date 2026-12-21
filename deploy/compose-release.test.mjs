@@ -309,6 +309,7 @@ test("bundle Compose pins the runtime, pauses Queue, disables execution, and con
     assert.equal(supervisor.volumes.filter((volume) => volume.target === "/var/run/docker.sock").length, 1);
     assert.equal(controller.environment.SENKU_CLIENT_TOKEN_FILE, undefined);
     assert.equal(controller.environment.CLOUDFLARE_QUEUE_TOKEN_FILE, undefined);
+    assert.equal(supervisor.environment.FOSSIL_SUPERVISOR_SCENARIO, undefined);
 
     const lock = JSON.parse(readFileSync(join(bundleDirectory, "bundle.lock.json"), "utf8"));
     assert.equal(controller.image, lock.images.runtime.reference);
@@ -375,6 +376,10 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
   assert.equal(lock.releaseEvidence.piWorkerPublish.reference, expectedReference);
   assert.equal(lock.rollbackBundle.version, "1.0.2");
   assert.equal(lock.rollbackBundle.path, "../v1.0.2");
+  const rollbackBundlePath = resolve(bundleDirectory, lock.rollbackBundle.path);
+  assert.equal(existsSync(join(rollbackBundlePath, "compose.yaml")), true);
+  assert.equal(existsSync(join(rollbackBundlePath, "release.version")), true);
+  assert.equal(existsSync(join(rollbackBundlePath, "state-format")), true);
   assert.equal(lock.execution.queueIntake, "paused");
   assert.equal(lock.execution.supervisorMode, "disabled");
   assert.deepEqual(lock.images.runtime.platforms, ["linux/amd64", "linux/arm64"]);
