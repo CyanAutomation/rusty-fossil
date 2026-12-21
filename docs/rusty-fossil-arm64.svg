@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="782" viewBox="0 0 1200 782" role="img" aria-labelledby="title desc">
+<title id="title">Rusty Fossil: two images on one ARM64 host</title>
+<desc id="desc">Soyuz sends a job via Cloudflare Queue. On the ARM64 Docker host, controller, supervisor, and model broker use the same runtime image. The supervisor alone uses Docker Engine to start a disposable Pi worker from a separate image. The worker accesses the job workspace and talks only to the broker for inference. Rusty Fossil reports validation and results to Soyuz.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#45718a"/></marker>
+<style>
+text{font-family:'DejaVu Sans',sans-serif;fill:#122638}.eyebrow{font-size:15px;font-weight:700;letter-spacing:2px;fill:#355e74}.headline{font-size:39px;font-weight:700;letter-spacing:-.7px}.sub{font-size:20px;fill:#475f70}.tag{font-size:15px;font-weight:700;letter-spacing:1px}.repo{font-family:'DejaVu Sans Mono',monospace;font-size:16px;font-weight:700}.label{font-size:23px;font-weight:700}.small{font-size:17px;fill:#3b5364}.tiny{font-size:15px;fill:#3b5364}.link{stroke:#45718a;stroke-width:2.25;fill:none;marker-end:url(#arrow)}.mint{fill:#16604d}.white{fill:#fff}.mutedwhite{fill:#dfeef3}
+</style></defs>
+<rect width="1200" height="782" fill="#f5f8fa"/>
+<text x="45" y="49" class="eyebrow">DEPLOYMENT MAP  /  LINUX · ARM64 ONLY</text>
+<text x="44" y="104" class="headline">Rusty Fossil: two images, one Docker host</text>
+<text x="45" y="141" class="sub">The runtime runs the service. Each Pi worker container handles one job.</text>
+<rect x="44" y="170" width="1112" height="58" rx="12" fill="#17384d"/>
+<text x="65" y="206" class="tag white">SOYUZ</text>
+<text x="155" y="206" class="small mutedwhite">Sends a job via Cloudflare Queue</text>
+<text x="1133" y="206" text-anchor="end" class="small mutedwhite">Receives the result, diff and validation</text>
+<rect x="44" y="252" width="1112" height="430" rx="18" fill="#fff" stroke="#bcced9" stroke-width="2"/>
+<path d="M236 229 V251" class="link"/>
+<text x="65" y="286" class="tag">ARM64 DOCKER HOST · E.G. AGENTLAB</text>
+<rect x="64" y="305" width="713" height="351" rx="13" fill="#edf5f9" stroke="#c1d5e0"/>
+<rect x="797" y="305" width="338" height="351" rx="13" fill="#eaf6f1" stroke="#b9dbce"/>
+<text x="86" y="334" class="tag">IMAGE 1  /  HOST RUNTIME</text>
+<text x="86" y="361" class="repo">cyanautomation/rusty-fossil</text>
+<text x="813" y="334" class="tag mint">IMAGE 2  /  DISPOSABLE WORKER</text>
+<text x="813" y="361" class="repo mint">cyanautomation/</text>
+<text x="813" y="382" class="repo mint">rusty-fossil-pi-worker</text>
+<rect x="86" y="415" width="266" height="100" rx="10" fill="#fff" stroke="#c1d5e0"/>
+<text x="105" y="446" class="label">Controller</text>
+<text x="105" y="474" class="small">Polls the Queue; tracks jobs</text>
+<text x="105" y="496" class="tiny">Queue credential stays here</text>
+<path d="M354 467 H453" class="link"/>
+<text x="404" y="454" class="tiny" text-anchor="middle">handoff</text>
+<rect x="458" y="415" width="282" height="100" rx="10" fill="#fff" stroke="#c1d5e0"/>
+<text x="477" y="446" class="label">Supervisor</text>
+<text x="477" y="474" class="small">Prepares the Git workspace</text>
+<text x="477" y="496" class="tiny">Only process with Docker access</text>
+<path d="M743 466 H820" class="link"/>
+<text x="787" y="450" class="tiny" text-anchor="middle">launches</text>
+<rect x="824" y="415" width="290" height="220" rx="10" fill="#fff" stroke="#b9dbce"/>
+<text x="845" y="451" class="label">Pi worker container</text>
+<text x="845" y="480" class="small">Node.js · Pi agent · Git</text>
+<text x="845" y="508" class="small">Edits the task workspace</text>
+<path d="M846 532 H1093" stroke="#d5e7df"/>
+<text x="845" y="558" class="tiny">No Docker socket</text>
+<text x="845" y="581" class="tiny">No Queue credential</text>
+<text x="845" y="604" class="tiny">Removed after the job</text>
+<rect x="458" y="553" width="214" height="82" rx="10" fill="#fff" stroke="#c1d5e0"/>
+<text x="476" y="583" class="label">Model broker</text>
+<text x="476" y="610" class="small">Routes model calls</text>
+<path d="M823 590 H676" class="link"/>
+<text x="749" y="576" class="tiny" text-anchor="middle">model calls</text>
+<rect x="44" y="703" width="1112" height="52" rx="10" fill="#e5eef3"/>
+<text x="64" y="735" class="small"><tspan font-weight="700">Why separate?</tspan><tspan dx="10">The worker gets the task, not host privileges. It can be updated separately.</tspan></text>
+</svg>
