@@ -31,7 +31,7 @@ jobs:
             machine: aarch64
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Verify native runner architecture
         env:
@@ -59,11 +59,33 @@ jobs:
           file: Dockerfile
           platforms: ${{ matrix.platform }}
           push: false
-          tags: ${{ steps.meta.outputs.tags }}
+          load: true
+          tags: rusty-fossil-runtime-ci:local
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=rusty-fossil
-          sbom: true
-          provenance: mode=max
+          # The Docker image store used by the smoke check cannot retain attestations.
+          # The release build below continues to publish SBOM and provenance.
+          sbom: false
+          provenance: false
+
+      - name: Verify supervisor Git checkout in runtime image
+        run: |
+          docker run --rm --network none --read-only --entrypoint /usr/bin/getent \
+            rusty-fossil-runtime-ci:local passwd 65532
+          for runtime_uid in 65532 1000; do
+            docker run --rm --read-only \
+              --tmpfs "/tmp:rw,noexec,nosuid,nodev,uid=$runtime_uid,gid=$runtime_uid" \
+              --user "$runtime_uid:$runtime_uid" --cap-drop ALL --security-opt no-new-privileges:true \
+              --entrypoint /usr/bin/env rusty-fossil-runtime-ci:local \
+              -i PATH=/usr/bin:/bin:/usr/local/bin HOME=/tmp \
+              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+              GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 GIT_ALLOW_PROTOCOL=https \
+              git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+              -c credential.helper= -c http.followRedirects=false \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              -c protocol.ssh.allow=never -c protocol.https.allow=always \
+              clone --depth=1 --no-tags https://github.com/CyanAutomation/testacoda.git /tmp/checkout
+          done
 
   validate-images:
     name: Build Rusty Fossil image
@@ -99,7 +121,7 @@ jobs:
             machine: aarch64
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Verify native runner architecture
         env:
