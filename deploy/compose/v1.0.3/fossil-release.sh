@@ -299,8 +299,8 @@ ensure_ipc_secret() {
     (umask 077; mkdir -p "$directory")
   fi
   [[ -d "$directory" && ! -L "$directory" ]] || fail "IPC secret directory must be a real directory"
-  temporary="$(mktemp "${directory%/}/.fossil-ipc.XXXXXX")"
-  if ! head -c 32 /dev/urandom | base64 | tr -d '\r\n' > "$temporary"; then
+  temporary="$(umask 077; mktemp "${directory%/}/.fossil-ipc.XXXXXX")"
+  if ! (umask 077; head -c 32 /dev/urandom | base64 | tr -d '\r\n' > "$temporary"); then
     rm -f "$temporary"
     fail "could not generate the host-only IPC secret"
   fi
