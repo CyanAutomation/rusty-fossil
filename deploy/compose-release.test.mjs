@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const bundleDirectory = join(repositoryRoot, "deploy/compose/v1.0.2");
+const bundleDirectory = join(repositoryRoot, "deploy/compose/v1.0.3");
 const releaseScript = join(bundleDirectory, "fossil-release.sh");
 
 function fixture() {
@@ -352,13 +352,31 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
   assert.equal(worker.sbom, true);
   assert.match(worker.buildRecordArtifact.digest, /^sha256:[a-f0-9]{64}$/);
   assert.equal(lock.images.runtime.trustedPiWorkerReference, expectedReference);
-  assert.equal(lock.bundleVersion, "1.0.2");
-  assert.equal(lock.releaseStatus, "candidate_pending_agentlab_approval");
+  assert.equal(lock.bundleVersion, "1.0.3");
+  assert.equal(lock.releaseStatus, "candidate_pending_agentlab_qualification");
   assert.equal(
     lock.images.runtime.reference,
-    "cyanautomation/rusty-fossil@sha256:85e366cf50b9f130fd6ece0501802d5b085fe960a9ce2c3226fdb4729421f5ae",
+    "cyanautomation/rusty-fossil@sha256:648fd61f4daa164d49588642b80709c68c458378229da97a9874791302488293",
   );
-  assert.equal(lock.images.runtime.sourceCommit, "3c104f7bc7d90c7498149fc98ae4794192286004");
+  assert.equal(lock.images.runtime.sourceCommit, "f00d3b7d12027083327b4aa9dd1cb2695d0a160d");
+  assert.deepEqual(lock.images.runtime.platformDigests, {
+    "linux/amd64": "sha256:928a28ab1ec1dbd303575192cda4a5c634ece3e9a628e30c20276fa3a52c17e9",
+    "linux/arm64": "sha256:3721518abb29b672df830cd4e94eaa75dd5cca23581355bdb2583236659bb001",
+  });
+  assert.equal(lock.releaseEvidence.sourceCommit, "f00d3b7d12027083327b4aa9dd1cb2695d0a160d");
+  assert.equal(lock.releaseEvidence.mainRustCi.conclusion, "success");
+  assert.equal(lock.releaseEvidence.runtimePublish.conclusion, "success");
+  assert.equal(lock.releaseEvidence.runtimePublish.reference, lock.images.runtime.reference);
+  assert.equal(
+    lock.releaseEvidence.runtimePublish.arm64ChildDigest,
+    "sha256:3721518abb29b672df830cd4e94eaa75dd5cca23581355bdb2583236659bb001",
+  );
+  assert.equal(lock.releaseEvidence.piWorkerPublish.conclusion, "success");
+  assert.equal(lock.releaseEvidence.piWorkerPublish.reference, expectedReference);
+  assert.equal(lock.rollbackBundle.version, "1.0.2");
+  assert.equal(lock.rollbackBundle.path, "../v1.0.2");
+  assert.equal(lock.execution.queueIntake, "paused");
+  assert.equal(lock.execution.supervisorMode, "disabled");
   assert.deepEqual(lock.images.runtime.platforms, ["linux/amd64", "linux/arm64"]);
   assert.equal(lock.images.runtime.buildRecord.provenance.type, "BuildKit SLSA provenance");
   assert.equal(lock.images.runtime.buildRecord.provenance.mode, "max");
@@ -495,11 +513,11 @@ test("install, rerun, status, restart, compatible upgrade, and rollback preserve
     const restart = runRelease(f, "restart");
     assert.equal(restart.status, 0, restart.stderr || restart.stdout);
 
-    const compatibleBundle = join(f.root, "v1.0.3");
+    const compatibleBundle = join(f.root, "v1.0.4");
     cpSync(bundleDirectory, compatibleBundle, { recursive: true });
-    writeFileSync(join(compatibleBundle, "release.version"), "1.0.3\n");
+    writeFileSync(join(compatibleBundle, "release.version"), "1.0.4\n");
     const compatibleLock = JSON.parse(readFileSync(join(compatibleBundle, "bundle.lock.json"), "utf8"));
-    compatibleLock.bundleVersion = "1.0.3";
+    compatibleLock.bundleVersion = "1.0.4";
     writeFileSync(join(compatibleBundle, "bundle.lock.json"), `${JSON.stringify(compatibleLock, null, 2)}\n`);
     const upgrade = runRelease(f, "upgrade", "--bundle", compatibleBundle);
     assert.equal(upgrade.status, 0, upgrade.stderr || upgrade.stdout);
