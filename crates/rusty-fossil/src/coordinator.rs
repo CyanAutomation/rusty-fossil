@@ -1339,6 +1339,9 @@ impl AuthorizationCoordinator {
                 if let Some(supervisor) = &self.supervisor_client
                     && supervisor.launch(run_id).await.is_err()
                 {
+                    // Keep the slot on an ambiguous IPC failure: the supervisor
+                    // may have accepted launch before its response was lost.
+                    // Re-delivery reuses the same run's reservation idempotently.
                     return ProcessDecision::retry("supervisor_launch_failed", attempts);
                 }
                 ProcessDecision::acknowledge(if self.supervisor_client.is_some() {
@@ -2345,7 +2348,7 @@ mod tests {
 
     #[tokio::test]
     // Soyuz requirements: QUEUE-MESSAGE-01, WORKER-CLAIM-01, WORKER-START-01.
-    async fn valid_delivery_reaches_supervisor_before_accepted_disposition() {
+    async fn supervisor_launch_failure_retries_same_run_then_accepts_after_launch() {
         let server = MockServer::start().await;
         configure_success(&server, "running").await;
         let directory = tempdir().unwrap();
@@ -2356,22 +2359,26 @@ mod tests {
         let launch_count = Arc::new(AtomicUsize::new(0));
         let server_launch_count = Arc::clone(&launch_count);
         let supervisor_server = tokio::spawn(async move {
-            let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
-                .await
-                .expect("coordinator did not send supervisor launch")
-                .unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line).await.unwrap();
-            let request: serde_json::Value = serde_json::from_str(&request_line).unwrap();
-            assert_eq!(request["command"], "launch");
-            assert_eq!(request["runId"], RUN_ID_TEXT);
-            server_launch_count.fetch_add(1, Ordering::SeqCst);
-            reader
-                .get_mut()
-                .write_all(b"{\"ok\":true,\"result\":\"accepted\"}\n")
-                .await
-                .unwrap();
+            let responses = [
+                None,
+                Some(b"{\"ok\":true,\"result\":\"accepted\"}\n".as_slice()),
+            ];
+            for response in responses {
+                let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("coordinator did not retry supervisor launch")
+                    .unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&request_line).unwrap();
+                assert_eq!(request["command"], "launch");
+                assert_eq!(request["runId"], RUN_ID_TEXT);
+                server_launch_count.fetch_add(1, Ordering::SeqCst);
+                if let Some(response) = response {
+                    reader.get_mut().write_all(response).await.unwrap();
+                }
+            }
         });
         let supervisor =
             SupervisorIpcClient::new(socket_path, "test-supervisor-token-32-bytes-long").unwrap();
@@ -2383,11 +2390,26 @@ mod tests {
         coordinator.workload_kind = WorkloadKind::Synthetic;
         let coordinator = coordinator.with_supervisor_client(supervisor);
 
-        let decision = coordinator.process_with_reason(queue_message()).await;
-        assert_eq!(decision.disposition, QueueDisposition::Acknowledge);
-        assert_eq!(decision.reason, "supervisor_launch_accepted");
+        let failed_launch = coordinator.process_with_reason(queue_message()).await;
+        assert!(matches!(
+            failed_launch.disposition,
+            QueueDisposition::Retry { .. }
+        ));
+        assert_eq!(failed_launch.reason, "supervisor_launch_failed");
+        let record = store.get_run(RunId::parse(RUN_ID_TEXT).unwrap()).unwrap();
+        assert_eq!(
+            record.lifecycle_state,
+            LocalLifecycleState::StartAuthorizationPersisted
+        );
+        assert!(record.start_authorized);
+        assert!(store.execution_descriptor(record.run_id).unwrap().is_some());
+        assert!(!store.execution_capacity_available().unwrap());
+
+        let accepted_launch = coordinator.process_with_reason(queue_message()).await;
+        assert_eq!(accepted_launch.disposition, QueueDisposition::Acknowledge);
+        assert_eq!(accepted_launch.reason, "supervisor_launch_accepted");
         supervisor_server.await.unwrap();
-        assert_eq!(launch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(launch_count.load(Ordering::SeqCst), 2);
         let record = store.get_run(RunId::parse(RUN_ID_TEXT).unwrap()).unwrap();
         assert_eq!(
             record.lifecycle_state,
