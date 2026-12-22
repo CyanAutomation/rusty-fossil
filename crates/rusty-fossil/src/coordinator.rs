@@ -84,6 +84,35 @@ enum EnvelopeSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcessDecision {
+    disposition: QueueDisposition,
+    reason: &'static str,
+}
+
+impl ProcessDecision {
+    fn acknowledge(reason: &'static str) -> Self {
+        Self {
+            disposition: QueueDisposition::Acknowledge,
+            reason,
+        }
+    }
+
+    fn retry(reason: &'static str, attempts: u32) -> Self {
+        Self {
+            disposition: retry_for(attempts),
+            reason,
+        }
+    }
+
+    fn retry_after(reason: &'static str, delay_seconds: u32) -> Self {
+        Self {
+            disposition: QueueDisposition::Retry { delay_seconds },
+            reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoordinatorMetricsSnapshot {
     pub message_validation_failures: u64,
     pub duplicate_deliveries: u64,
@@ -566,18 +595,41 @@ impl AuthorizationCoordinator {
     /// Processes one leased delivery. The Queue layer performs the returned
     /// ack/retry operation; this method never treats Queue data as authorization.
     pub async fn process(&self, message: CloudflareQueueMessage) -> QueueDisposition {
+        self.process_with_reason(message).await.disposition
+    }
+
+    async fn process_with_reason(&self, message: CloudflareQueueMessage) -> ProcessDecision {
         let _guard = self.processing_lock.lock().await;
-        let envelope = match message.decode_envelope() {
-            Ok(envelope) => envelope,
+        let queue_message_id = message.id.clone();
+        let attempts = message.attempts;
+        let (decision, run_id) = match message.decode_envelope() {
+            Ok(envelope) => {
+                let run_id = envelope.run_id;
+                (
+                    self.process_envelope(envelope, attempts, EnvelopeSource::QueueDelivery)
+                        .await,
+                    Some(run_id),
+                )
+            }
             Err(_) => {
                 self.metrics
                     .message_validation_failures
                     .fetch_add(1, Ordering::Relaxed);
-                return retry_for(message.attempts);
+                (
+                    ProcessDecision::retry("envelope_decode_failed", attempts),
+                    None,
+                )
             }
         };
-        self.process_envelope(envelope, message.attempts, EnvelopeSource::QueueDelivery)
-            .await
+        tracing::info!(
+            queue_event = "processing_disposition",
+            queue_message_id = %queue_message_id,
+            run_id = ?run_id,
+            disposition = ?decision.disposition,
+            disposition_reason = decision.reason,
+            "Queue message processing reached a disposition"
+        );
+        decision
     }
 
     async fn process_envelope(
@@ -585,27 +637,27 @@ impl AuthorizationCoordinator {
         envelope: QueueEnvelope,
         attempts: u32,
         source: EnvelopeSource,
-    ) -> QueueDisposition {
+    ) -> ProcessDecision {
         let run_id = envelope.run_id;
         let current_time = now_ms();
         if envelope.is_expired_at(current_time) {
             let _ = self.store.purge_expired_records(current_time);
-            return QueueDisposition::Acknowledge;
+            return ProcessDecision::acknowledge("envelope_expired");
         }
         if self.testacoda_pilot_enabled && !testacoda_pilot_request_matches(&envelope.request) {
-            return QueueDisposition::Acknowledge;
+            return ProcessDecision::acknowledge("testacoda_pilot_scope_mismatch");
         }
         #[cfg(feature = "test-support")]
         if let Some(prompt) = self.pi_fixture_pilot_prompt.as_deref() {
             let Some(repository_url) = self.pi_fixture_pilot_repository_url.as_deref() else {
-                return QueueDisposition::Acknowledge;
+                return ProcessDecision::acknowledge("test_pilot_repository_scope_missing");
             };
             let Some(publish_mode) = self.pi_fixture_pilot_publish_mode.as_ref() else {
-                return QueueDisposition::Acknowledge;
+                return ProcessDecision::acknowledge("test_pilot_publish_mode_missing");
             };
             if !test_pilot_request_matches(&envelope.request, repository_url, prompt, publish_mode)
             {
-                return QueueDisposition::Acknowledge;
+                return ProcessDecision::acknowledge("test_pilot_request_scope_mismatch");
             }
         }
         #[cfg(feature = "test-support")]
@@ -621,7 +673,7 @@ impl AuthorizationCoordinator {
             // Do not claim/start a new canonical run when its selected
             // workload cannot execute on this supervisor build. Existing
             // durable runs continue through recovery below.
-            return retry_for(attempts);
+            return ProcessDecision::retry("supervisor_workload_unsupported", attempts);
         }
         let (mut record, newly_observed) = match self.store.get_run(run_id) {
             Ok(record) => {
@@ -635,7 +687,7 @@ impl AuthorizationCoordinator {
             Err(fossil_storage::StoreError::RunNotFound) => {
                 let canonical_created_at_ms = match envelope.created_at_unix_ms() {
                     Ok(created_at_ms) => created_at_ms,
-                    Err(_) => return QueueDisposition::Acknowledge,
+                    Err(_) => return ProcessDecision::acknowledge("envelope_created_at_invalid"),
                 };
                 match self.store.observe_run_at(
                     run_id,
@@ -643,25 +695,25 @@ impl AuthorizationCoordinator {
                     canonical_created_at_ms,
                 ) {
                     Ok(record) => (record, true),
-                    Err(_) => return retry_for(attempts),
+                    Err(_) => return ProcessDecision::retry("run_observation_failed", attempts),
                 }
             }
-            Err(_) => return retry_for(attempts),
+            Err(_) => return ProcessDecision::retry("run_lookup_failed", attempts),
         };
-        if matches!(
-            record.recovery_action,
-            RecoveryAction::ManualReview | RecoveryAction::AmbiguousExecution
-        ) {
-            return QueueDisposition::Acknowledge;
+        if record.recovery_action == RecoveryAction::ManualReview {
+            return ProcessDecision::acknowledge("run_manual_review_required");
+        }
+        if record.recovery_action == RecoveryAction::AmbiguousExecution {
+            return ProcessDecision::acknowledge("run_ambiguous_execution");
         }
         if record.worker_id != self.worker_id {
             let _ = self
                 .store
                 .record_recovery_action(run_id, RecoveryAction::ManualReview);
-            return QueueDisposition::Acknowledge;
+            return ProcessDecision::acknowledge("run_owned_by_different_worker");
         }
         if record.lifecycle_state == LocalLifecycleState::ExecutionTerminal {
-            return QueueDisposition::Acknowledge;
+            return ProcessDecision::acknowledge("run_already_terminal");
         }
 
         if record.lifecycle_state == LocalLifecycleState::QueueObserved {
@@ -670,29 +722,39 @@ impl AuthorizationCoordinator {
                 .transition(run_id, LocalLifecycleState::MessageValidated)
             {
                 Ok(record) => record,
-                Err(_) => return retry_for(attempts),
+                Err(_) => {
+                    return ProcessDecision::retry("message_validated_transition_failed", attempts);
+                }
             };
         }
         let mut descriptor = ExecutionDescriptor::from(&envelope);
         descriptor.workload_kind = self.workload_kind;
         if self.store.persist_execution_descriptor(descriptor).is_err() {
-            return self.require_manual_review(run_id, attempts);
+            return self.require_manual_review(
+                run_id,
+                attempts,
+                "execution_descriptor_persist_failed",
+            );
         }
         if self.store.reserve_intake_slot(run_id).is_err() {
-            return self.recover_and_retry(run_id, attempts);
+            return self.recover_and_retry(run_id, attempts, "intake_slot_reservation_failed");
         }
 
         let canonical = match self.soyuz.get_run(run_id).await {
             Ok(run) if run.run_id == run_id => run,
-            _ => return self.recover_and_retry(run_id, attempts),
+            _ => return self.recover_and_retry(run_id, attempts, "soyuz_run_lookup_failed"),
         };
 
         if canonical.cancellation_requested() || canonical.status == SoyuzRunStatus::CancelRequested
         {
-            return self.handle_cancellation(record, attempts);
+            return self.handle_cancellation(
+                record,
+                attempts,
+                "canonical_run_cancellation_requested",
+            );
         }
         if is_terminal(canonical.status) {
-            return self.handle_terminal(record);
+            return self.handle_terminal(record, "canonical_run_terminal");
         }
 
         let admission_eligible = match canonical.status {
@@ -711,7 +773,9 @@ impl AuthorizationCoordinator {
         }
 
         match canonical.status {
-            SoyuzRunStatus::Admitting => self.recover_and_retry(run_id, attempts),
+            SoyuzRunStatus::Admitting => {
+                self.recover_and_retry(run_id, attempts, "soyuz_run_still_admitting")
+            }
             SoyuzRunStatus::Queued => {
                 if record.lifecycle_state == LocalLifecycleState::MessageValidated {
                     record = match self
@@ -719,7 +783,12 @@ impl AuthorizationCoordinator {
                         .transition(run_id, LocalLifecycleState::CanonicalRunChecked)
                     {
                         Ok(record) => record,
-                        Err(_) => return retry_for(attempts),
+                        Err(_) => {
+                            return ProcessDecision::retry(
+                                "canonical_run_checked_transition_failed",
+                                attempts,
+                            );
+                        }
                     };
                 }
                 if matches!(
@@ -729,26 +798,46 @@ impl AuthorizationCoordinator {
                         | LocalLifecycleState::StartAuthorizationPersisted
                         | LocalLifecycleState::ExecutionActive
                 ) {
-                    return self.require_manual_review(run_id, attempts);
+                    return self.require_manual_review(
+                        run_id,
+                        attempts,
+                        "queued_run_has_prior_start_state",
+                    );
                 }
                 self.claim_and_authorize(envelope, record, attempts).await
             }
             SoyuzRunStatus::Claimed => {
                 if canonical.worker_id.as_ref() != Some(&self.worker_id) {
-                    return self.handle_owned_elsewhere(record, attempts);
+                    return self.handle_owned_elsewhere(
+                        record,
+                        attempts,
+                        "claimed_run_owned_elsewhere",
+                    );
                 }
                 if canonical.claim_callback_id != record.claim_callback_id {
-                    return self.require_manual_review(run_id, attempts);
+                    return self.require_manual_review(
+                        run_id,
+                        attempts,
+                        "claimed_run_callback_mismatch",
+                    );
                 }
                 self.reconcile_claim_and_authorize(envelope, record, canonical, attempts)
                     .await
             }
             SoyuzRunStatus::Running => {
                 if canonical.worker_id.as_ref() != Some(&self.worker_id) {
-                    return self.handle_owned_elsewhere(record, attempts);
+                    return self.handle_owned_elsewhere(
+                        record,
+                        attempts,
+                        "running_run_owned_elsewhere",
+                    );
                 }
                 if canonical.claim_callback_id != record.claim_callback_id {
-                    return self.require_manual_review(run_id, attempts);
+                    return self.require_manual_review(
+                        run_id,
+                        attempts,
+                        "running_run_callback_mismatch",
+                    );
                 }
                 if record.lifecycle_state == LocalLifecycleState::ExecutionActive {
                     if let Some(supervisor) = &self.supervisor_client {
@@ -757,18 +846,21 @@ impl AuthorizationCoordinator {
                                 if launch.state
                                     == fossil_storage::ContainerLaunchState::ManualReviewRequired =>
                             {
-                                return self.require_manual_review(run_id, attempts);
+                                return self.require_manual_review(run_id, attempts, "active_launch_requires_manual_review");
                             }
                             Ok(_) => {}
-                            Err(_) => return retry_for(attempts),
+                            Err(_) => return ProcessDecision::retry("container_launch_state_lookup_failed", attempts),
                         }
                         // This is an idempotent resume request, not permission to
                         // create a replacement. The supervisor reloads its durable
                         // launch identity and fences any uncertain Docker side effect.
                         if supervisor.launch(run_id).await.is_err() {
-                            return retry_for(attempts);
+                            return ProcessDecision::retry(
+                                "supervisor_resume_launch_failed",
+                                attempts,
+                            );
                         }
-                        return QueueDisposition::Acknowledge;
+                        return ProcessDecision::acknowledge("supervisor_resume_accepted");
                     }
                     // Without the explicitly configured supervisor client, the
                     // active execution cannot be safely resumed from a Queue
@@ -776,7 +868,9 @@ impl AuthorizationCoordinator {
                     let _ = self
                         .store
                         .record_recovery_action(run_id, RecoveryAction::AmbiguousExecution);
-                    return QueueDisposition::Acknowledge;
+                    return ProcessDecision::acknowledge(
+                        "execution_marked_ambiguous_without_supervisor",
+                    );
                 }
                 self.reconcile_started_and_handoff(envelope, record, canonical, attempts)
                     .await
@@ -871,14 +965,14 @@ impl AuthorizationCoordinator {
         envelope: QueueEnvelope,
         record: fossil_storage::RunRecord,
         attempts: u32,
-    ) -> QueueDisposition {
+    ) -> ProcessDecision {
         let run_id = envelope.run_id;
         let claim_callback_id = match record.claim_callback_id {
             Some(callback_id) => callback_id,
             None => {
                 let callback_id = ClaimCallbackId::new();
                 if self.store.begin_claim_intent(run_id, callback_id).is_err() {
-                    return retry_for(attempts);
+                    return ProcessDecision::retry("claim_intent_persist_failed", attempts);
                 }
                 callback_id
             }
@@ -908,7 +1002,12 @@ impl AuthorizationCoordinator {
                         } else {
                             RecoveryAction::ManualReview
                         };
-                        return self.recover_with_action(run_id, attempts, action);
+                        return self.recover_with_action(
+                            run_id,
+                            attempts,
+                            action,
+                            "claim_failed_and_reconciliation_failed",
+                        );
                     }
                 }
             }
@@ -919,27 +1018,42 @@ impl AuthorizationCoordinator {
             .record_claim_authorization(run_id, claim_proof)
             .is_err()
         {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "claim_authorization_persist_failed",
+            );
         }
         let canonical = match self.soyuz.get_run(run_id).await {
             Ok(run) if run.run_id == run_id => run,
-            _ => return self.recover_and_retry(run_id, attempts),
+            _ => return self.recover_and_retry(run_id, attempts, "claimed_run_lookup_failed"),
         };
         if canonical.cancellation_requested()
             || canonical.status == SoyuzRunStatus::CancelRequested
             || is_terminal(canonical.status)
         {
-            return self.handle_cancellation_or_terminal(run_id, canonical.status, attempts);
+            return self.handle_cancellation_or_terminal(
+                run_id,
+                canonical.status,
+                attempts,
+                "claim_transition_found_cancellation_or_terminal_run",
+            );
         }
         if canonical.status != SoyuzRunStatus::Claimed
             || canonical.worker_id.as_ref() != Some(&self.worker_id)
             || canonical.claim_callback_id != Some(claim_callback_id)
         {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "claim_response_does_not_match_canonical_run",
+            );
         }
         let record = match self.store.get_run(run_id) {
             Ok(record) => record,
-            Err(_) => return retry_for(attempts),
+            Err(_) => return ProcessDecision::retry("claimed_run_state_lookup_failed", attempts),
         };
         self.start_and_handoff(envelope, record, attempts).await
     }
@@ -950,16 +1064,26 @@ impl AuthorizationCoordinator {
         record: fossil_storage::RunRecord,
         canonical: SoyuzRunRead,
         attempts: u32,
-    ) -> QueueDisposition {
+    ) -> ProcessDecision {
         let run_id = envelope.run_id;
         if canonical.worker_id.as_ref() != Some(&self.worker_id) {
-            return retry_for(attempts);
+            return ProcessDecision::retry("canonical_claim_owned_by_different_worker", attempts);
         }
         let Some(claim_callback_id) = record.claim_callback_id else {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "claim_callback_missing_during_reconciliation",
+            );
         };
         if canonical.claim_callback_id != Some(claim_callback_id) {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "claim_callback_mismatch_during_reconciliation",
+            );
         }
         if record.lifecycle_state == LocalLifecycleState::ClaimIntentPersisted {
             let proof = match self
@@ -968,24 +1092,38 @@ impl AuthorizationCoordinator {
                 .await
             {
                 Ok(proof) => proof,
-                Err(_) => return self.recover_and_retry(run_id, attempts),
+                Err(_) => {
+                    return self.recover_and_retry(run_id, attempts, "claim_reconciliation_failed");
+                }
             };
             if self
                 .store
                 .record_claim_authorization(run_id, proof)
                 .is_err()
             {
-                return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+                return self.recover_with_action(
+                    run_id,
+                    attempts,
+                    RecoveryAction::ManualReview,
+                    "reconciled_claim_authorization_persist_failed",
+                );
             }
         } else if record.lifecycle_state != LocalLifecycleState::ClaimAuthorized
             && record.lifecycle_state != LocalLifecycleState::StartIntentPersisted
             && record.lifecycle_state != LocalLifecycleState::StartAuthorizationPersisted
         {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "claim_lifecycle_state_unexpected",
+            );
         }
         let record = match self.store.get_run(run_id) {
             Ok(record) => record,
-            Err(_) => return retry_for(attempts),
+            Err(_) => {
+                return ProcessDecision::retry("reconciled_claim_state_lookup_failed", attempts);
+            }
         };
         self.start_and_handoff(envelope, record, attempts).await
     }
@@ -995,17 +1133,22 @@ impl AuthorizationCoordinator {
         envelope: QueueEnvelope,
         record: fossil_storage::RunRecord,
         attempts: u32,
-    ) -> QueueDisposition {
+    ) -> ProcessDecision {
         let run_id = envelope.run_id;
         let Some(claim_callback_id) = record.claim_callback_id else {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "start_claim_callback_missing",
+            );
         };
         let start_callback_id = match record.start_callback_id {
             Some(callback_id) => callback_id,
             None => {
                 let callback_id = EventId::new();
                 if self.store.begin_start_intent(run_id, callback_id).is_err() {
-                    return retry_for(attempts);
+                    return ProcessDecision::retry("start_intent_persist_failed", attempts);
                 }
                 callback_id
             }
@@ -1036,7 +1179,13 @@ impl AuthorizationCoordinator {
                     .await
                 {
                     Ok(proof) => proof,
-                    Err(_) => return self.recover_and_retry(run_id, attempts),
+                    Err(_) => {
+                        return self.recover_and_retry(
+                            run_id,
+                            attempts,
+                            "soyuz_start_and_reconciliation_failed",
+                        );
+                    }
                 }
             }
         };
@@ -1046,7 +1195,12 @@ impl AuthorizationCoordinator {
             .record_start_authorization(run_id, started.clone())
             .is_err()
         {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "start_authorization_persist_failed",
+            );
         }
         self.verify_and_reserve(envelope, started, attempts).await
     }
@@ -1057,18 +1211,28 @@ impl AuthorizationCoordinator {
         record: fossil_storage::RunRecord,
         canonical: SoyuzRunRead,
         attempts: u32,
-    ) -> QueueDisposition {
+    ) -> ProcessDecision {
         let run_id = envelope.run_id;
         let Some(claim_callback_id) = record.claim_callback_id else {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "reconciled_start_claim_callback_missing",
+            );
         };
         let Some(start_callback_id) = record.start_callback_id else {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "reconciled_start_callback_missing",
+            );
         };
         if canonical.claim_callback_id != Some(claim_callback_id)
             || canonical.worker_id.as_ref() != Some(&self.worker_id)
         {
-            return self.handle_terminal(record);
+            return self.handle_terminal(record, "reconciled_running_owner_mismatch");
         }
         let started = match self
             .soyuz
@@ -1081,7 +1245,13 @@ impl AuthorizationCoordinator {
             .await
         {
             Ok(proof) => proof,
-            Err(_) => return self.recover_and_retry(run_id, attempts),
+            Err(_) => {
+                return self.recover_and_retry(
+                    run_id,
+                    attempts,
+                    "soyuz_started_reconciliation_failed",
+                );
+            }
         };
         if matches!(
             record.lifecycle_state,
@@ -1092,10 +1262,20 @@ impl AuthorizationCoordinator {
                 .record_start_authorization(run_id, started.clone())
                 .is_err()
             {
-                return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+                return self.recover_with_action(
+                    run_id,
+                    attempts,
+                    RecoveryAction::ManualReview,
+                    "reconciled_start_authorization_persist_failed",
+                );
             }
         } else if record.lifecycle_state != LocalLifecycleState::StartAuthorizationPersisted {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "start_lifecycle_state_unexpected",
+            );
         }
         self.verify_and_reserve(envelope, started, attempts).await
     }
@@ -1105,14 +1285,20 @@ impl AuthorizationCoordinator {
         envelope: QueueEnvelope,
         started: StartedAuthorization,
         attempts: u32,
-    ) -> QueueDisposition {
+    ) -> ProcessDecision {
         let run_id = envelope.run_id;
         let gate = match self.soyuz.verify_execution_gate(&started).await {
             Ok(proof) => proof,
             Err(_) => {
                 let canonical = match self.soyuz.get_run(run_id).await {
                     Ok(run) if run.run_id == run_id => run,
-                    _ => return self.recover_and_retry(run_id, attempts),
+                    _ => {
+                        return self.recover_and_retry(
+                            run_id,
+                            attempts,
+                            "execution_gate_failed_run_lookup_failed",
+                        );
+                    }
                 };
                 if canonical.cancellation_requested()
                     || canonical.status == SoyuzRunStatus::CancelRequested
@@ -1122,9 +1308,14 @@ impl AuthorizationCoordinator {
                         run_id,
                         canonical.status,
                         attempts,
+                        "execution_gate_failed_canonical_run_terminal",
                     );
                 }
-                return self.recover_and_retry(run_id, attempts);
+                return self.recover_and_retry(
+                    run_id,
+                    attempts,
+                    "execution_gate_verification_failed",
+                );
             }
         };
         if gate.run_id() != run_id
@@ -1136,18 +1327,30 @@ impl AuthorizationCoordinator {
                 .flatten()
                 .is_none()
         {
-            return self.recover_with_action(run_id, attempts, RecoveryAction::ManualReview);
+            return self.recover_with_action(
+                run_id,
+                attempts,
+                RecoveryAction::ManualReview,
+                "execution_gate_identity_or_descriptor_mismatch",
+            );
         }
         match self.store.reserve_execution_slot(run_id) {
             Ok(_) => {
                 if let Some(supervisor) = &self.supervisor_client
                     && supervisor.launch(run_id).await.is_err()
                 {
-                    return retry_for(attempts);
+                    // Keep the slot on an ambiguous IPC failure: the supervisor
+                    // may have accepted launch before its response was lost.
+                    // Re-delivery reuses the same run's reservation idempotently.
+                    return ProcessDecision::retry("supervisor_launch_failed", attempts);
                 }
-                QueueDisposition::Acknowledge
+                ProcessDecision::acknowledge(if self.supervisor_client.is_some() {
+                    "supervisor_launch_accepted"
+                } else {
+                    "execution_authorized_without_configured_supervisor"
+                })
             }
-            Err(_) => self.recover_and_retry(run_id, attempts),
+            Err(_) => self.recover_and_retry(run_id, attempts, "execution_slot_reservation_failed"),
         }
     }
 
@@ -1155,12 +1358,15 @@ impl AuthorizationCoordinator {
         &self,
         record: fossil_storage::RunRecord,
         attempts: u32,
-    ) -> QueueDisposition {
+        reason: &'static str,
+    ) -> ProcessDecision {
         if record.lifecycle_state == LocalLifecycleState::ExecutionActive {
             let _ = self
                 .store
                 .record_recovery_action(record.run_id, RecoveryAction::ManualReview);
-            return QueueDisposition::Acknowledge;
+            return ProcessDecision::acknowledge(
+                "active_execution_cancellation_requires_manual_review",
+            );
         }
         if let Some(claim_callback_id) = record.claim_callback_id {
             let callback = CallbackOutboxRecord::new(
@@ -1184,6 +1390,7 @@ impl AuthorizationCoordinator {
                     record.run_id,
                     attempts,
                     RecoveryAction::ManualReview,
+                    "cancellation_terminal_record_persist_failed",
                 );
             }
             QueueEvidenceEvent::RunTerminal {
@@ -1191,9 +1398,9 @@ impl AuthorizationCoordinator {
             }
             .log();
             let _ = self.store.release_execution_slot(record.run_id);
-            return QueueDisposition::Acknowledge;
+            return ProcessDecision::acknowledge("cancellation_recorded_before_worker_launch");
         }
-        self.handle_terminal(record)
+        self.handle_terminal(record, reason)
     }
 
     fn handle_cancellation_or_terminal(
@@ -1201,29 +1408,37 @@ impl AuthorizationCoordinator {
         run_id: RunId,
         status: SoyuzRunStatus,
         attempts: u32,
-    ) -> QueueDisposition {
+        reason: &'static str,
+    ) -> ProcessDecision {
         let record = match self.store.get_run(run_id) {
             Ok(record) => record,
-            Err(_) => return retry_for(attempts),
+            Err(_) => {
+                return ProcessDecision::retry("canonical_terminal_run_lookup_failed", attempts);
+            }
         };
         if status == SoyuzRunStatus::CancelRequested
             || record.lifecycle_state == LocalLifecycleState::ExecutionActive
         {
-            return self.handle_cancellation(record, attempts);
+            return self.handle_cancellation(record, attempts, reason);
         }
-        self.handle_terminal(record)
+        self.handle_terminal(record, reason)
     }
 
-    fn handle_terminal(&self, record: fossil_storage::RunRecord) -> QueueDisposition {
+    fn handle_terminal(
+        &self,
+        record: fossil_storage::RunRecord,
+        reason: &'static str,
+    ) -> ProcessDecision {
         if record.lifecycle_state != LocalLifecycleState::ExecutionTerminal {
             if self
                 .store
                 .transition(record.run_id, LocalLifecycleState::ExecutionTerminal)
                 .is_err()
             {
-                return QueueDisposition::Retry {
-                    delay_seconds: retry_delay_seconds(1),
-                };
+                return ProcessDecision::retry_after(
+                    "terminal_state_persist_failed",
+                    retry_delay_seconds(1),
+                );
             }
             QueueEvidenceEvent::RunTerminal {
                 run_id: record.run_id,
@@ -1231,38 +1446,57 @@ impl AuthorizationCoordinator {
             .log();
         }
         let _ = self.store.release_execution_slot(record.run_id);
-        QueueDisposition::Acknowledge
+        ProcessDecision::acknowledge(reason)
     }
 
     fn handle_owned_elsewhere(
         &self,
         record: fossil_storage::RunRecord,
         attempts: u32,
-    ) -> QueueDisposition {
+        reason: &'static str,
+    ) -> ProcessDecision {
         if matches!(
             record.lifecycle_state,
             LocalLifecycleState::ExecutionActive | LocalLifecycleState::CancellationRequested
         ) {
-            return self.require_manual_review(record.run_id, attempts);
+            return self.require_manual_review(
+                record.run_id,
+                attempts,
+                "owned_elsewhere_but_execution_is_active",
+            );
         }
         match self.store.supersede_run_owned_elsewhere(record.run_id) {
-            Ok(()) => QueueDisposition::Acknowledge,
-            Err(_) => self.require_manual_review(record.run_id, attempts),
+            Ok(()) => ProcessDecision::acknowledge(reason),
+            Err(_) => self.require_manual_review(
+                record.run_id,
+                attempts,
+                "owned_elsewhere_state_persist_failed",
+            ),
         }
     }
 
-    fn require_manual_review(&self, run_id: RunId, _attempts: u32) -> QueueDisposition {
+    fn require_manual_review(
+        &self,
+        run_id: RunId,
+        _attempts: u32,
+        reason: &'static str,
+    ) -> ProcessDecision {
         self.metrics
             .recovery_operations
             .fetch_add(1, Ordering::Relaxed);
         let _ = self
             .store
             .record_recovery_action(run_id, RecoveryAction::ManualReview);
-        QueueDisposition::Acknowledge
+        ProcessDecision::acknowledge(reason)
     }
 
-    fn recover_and_retry(&self, run_id: RunId, attempts: u32) -> QueueDisposition {
-        self.recover_with_action(run_id, attempts, RecoveryAction::ReconcileWithSoyuz)
+    fn recover_and_retry(
+        &self,
+        run_id: RunId,
+        attempts: u32,
+        reason: &'static str,
+    ) -> ProcessDecision {
+        self.recover_with_action(run_id, attempts, RecoveryAction::ReconcileWithSoyuz, reason)
     }
 
     fn recover_with_action(
@@ -1270,7 +1504,8 @@ impl AuthorizationCoordinator {
         run_id: RunId,
         attempts: u32,
         action: RecoveryAction,
-    ) -> QueueDisposition {
+        reason: &'static str,
+    ) -> ProcessDecision {
         self.metrics
             .recovery_operations
             .fetch_add(1, Ordering::Relaxed);
@@ -1279,9 +1514,9 @@ impl AuthorizationCoordinator {
             action,
             RecoveryAction::ManualReview | RecoveryAction::AmbiguousExecution
         ) {
-            QueueDisposition::Acknowledge
+            ProcessDecision::acknowledge(reason)
         } else {
-            retry_for(attempts)
+            ProcessDecision::retry(reason, attempts)
         }
     }
 }
@@ -1432,7 +1667,7 @@ impl RecoveryManager {
                 RecoveryOutcome::CancellationPending
             }
             _ if latest.lifecycle_state == LocalLifecycleState::StartAuthorizationPersisted
-                && disposition == QueueDisposition::Acknowledge =>
+                && disposition.disposition == QueueDisposition::Acknowledge =>
             {
                 let _ = self
                     .coordinator
@@ -1549,6 +1784,8 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use tempfile::tempdir;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
     use wiremock::matchers::{method, path};
 
     #[test]
@@ -2111,26 +2348,68 @@ mod tests {
 
     #[tokio::test]
     // Soyuz requirements: QUEUE-MESSAGE-01, WORKER-CLAIM-01, WORKER-START-01.
-    async fn valid_delivery_becomes_a_durable_authorized_handoff_before_ack() {
+    async fn supervisor_launch_failure_retries_same_run_then_accepts_after_launch() {
         let server = MockServer::start().await;
         configure_success(&server, "running").await;
         let directory = tempdir().unwrap();
         let store =
             SqliteStore::open(directory.path().join("private-state/state.sqlite3")).unwrap();
-        let coordinator = AuthorizationCoordinator::new(
+        let socket_path = directory.path().join("supervisor.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let launch_count = Arc::new(AtomicUsize::new(0));
+        let server_launch_count = Arc::clone(&launch_count);
+        let supervisor_server = tokio::spawn(async move {
+            let responses = [
+                None,
+                Some(b"{\"ok\":true,\"result\":\"accepted\"}\n".as_slice()),
+            ];
+            for response in responses {
+                let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("coordinator did not retry supervisor launch")
+                    .unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&request_line).unwrap();
+                assert_eq!(request["command"], "launch");
+                assert_eq!(request["runId"], RUN_ID_TEXT);
+                server_launch_count.fetch_add(1, Ordering::SeqCst);
+                if let Some(response) = response {
+                    reader.get_mut().write_all(response).await.unwrap();
+                }
+            }
+        });
+        let supervisor =
+            SupervisorIpcClient::new(socket_path, "test-supervisor-token-32-bytes-long").unwrap();
+        let mut coordinator = AuthorizationCoordinator::new(
             soyuz_client(&server),
             store.clone(),
             WorkerId::parse("fossil-host-01").unwrap(),
         );
+        coordinator.workload_kind = WorkloadKind::Synthetic;
+        let coordinator = coordinator.with_supervisor_client(supervisor);
 
+        let failed_launch = coordinator.process_with_reason(queue_message()).await;
+        assert!(matches!(
+            failed_launch.disposition,
+            QueueDisposition::Retry { .. }
+        ));
+        assert_eq!(failed_launch.reason, "supervisor_launch_failed");
+        let record = store.get_run(RunId::parse(RUN_ID_TEXT).unwrap()).unwrap();
         assert_eq!(
-            coordinator.process(queue_message()).await,
-            QueueDisposition::Acknowledge
+            record.lifecycle_state,
+            LocalLifecycleState::StartAuthorizationPersisted
         );
-        assert_eq!(
-            coordinator.process(queue_message()).await,
-            QueueDisposition::Acknowledge
-        );
+        assert!(record.start_authorized);
+        assert!(store.execution_descriptor(record.run_id).unwrap().is_some());
+        assert!(!store.execution_capacity_available().unwrap());
+
+        let accepted_launch = coordinator.process_with_reason(queue_message()).await;
+        assert_eq!(accepted_launch.disposition, QueueDisposition::Acknowledge);
+        assert_eq!(accepted_launch.reason, "supervisor_launch_accepted");
+        supervisor_server.await.unwrap();
+        assert_eq!(launch_count.load(Ordering::SeqCst), 2);
         let record = store.get_run(RunId::parse(RUN_ID_TEXT).unwrap()).unwrap();
         assert_eq!(
             record.lifecycle_state,
@@ -2141,7 +2420,6 @@ mod tests {
         assert!(!store.execution_capacity_available().unwrap());
         assert_eq!(coordinator.metrics().claim_successes, 1);
         assert_eq!(coordinator.metrics().start_successes, 1);
-        assert_eq!(coordinator.metrics().duplicate_deliveries, 1);
     }
 
     #[tokio::test]
