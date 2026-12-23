@@ -33,6 +33,6 @@ The profile is default-off and does not change Queue defaults. It only permits o
 - Policy and parsing remain testable without production credentials. The normal-runtime test verifies both authorization failures and the exact successful patch.
 - A branch moving between resolution and fetch fails closed rather than silently changing the task input.
 - Repository size and path features are deliberately restricted; repositories requiring symlinks, submodules, Git LFS, large files, or non-UTF-8 paths are unsupported.
-- Native ARM64 Agentlab execution and recovery, deployed Docker socket/UID boundaries, and Cloudflare One egress policy remain unverified. The current Compose bridges permit direct outbound access.
+- Native ARM64 Agentlab execution and recovery, deployed Docker socket/UID boundaries, and target-host worker confinement remain unverified. Trusted-component Compose bridges permit ordinary outbound connectivity under [ADR 0015](0015-cloudflared-egress-path.md).
 - A successful runtime release built from the merged feature commit must be paired with the unchanged trusted Pi worker digest and exercised in a separately approved ARM64 Agentlab run. See [the pilot record](../TESTACODA-NORMAL-RUNTIME-PILOT.md).
 - No host-level account or permission changes and no Testacoda write were performed.

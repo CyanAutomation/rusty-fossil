@@ -127,9 +127,8 @@ secrets:
 networks:
   controller_internal:
     internal: true
-  # These egress bridges are scaffolding: they currently permit direct
-  # outbound access. The intended per-host cloudflared/Gateway service and
-  # port mappings are operator-managed and are not enforced by this Compose
-  # network. See docs/DECISIONS/0015-cloudflared-egress-path.md.
+  # Trusted-service egress bridges permit ordinary LAN outbound access.
+  # They are not destination allowlists. Disposable workers must not join
+  # them; verify broker-only isolation under docs/DECISIONS/0015-cloudflared-egress-path.md.
   controller_egress: {}
   supervisor_egress: {}

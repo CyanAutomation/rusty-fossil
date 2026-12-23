@@ -11,7 +11,7 @@
 | Docker | Rootful Docker Engine 29.x, cgroup v2, `overlayfs`, and built-in seccomp support were reported. These properties need rechecking on any deployment target. |
 | Capacity | The host class has approximately 4 GiB RAM and SD-backed storage. Exact readings and safe under-load limits were not recorded here. |
 | Docker authority | Docker access is host-level authority. A candidate non-loopback Docker Engine TCP listener was observed. The operator confirmed that listener is expected. No connection or reachability test was made; its effective transport and authentication controls remain unverified. |
-| Cloudflare egress | Intended design is one `cloudflared` container per host with explicit service/port mappings and Cloudflare One egress routes/Gateway policy. Routes and no-bypass behavior were not verified. Ordinary Tunnel application routes do not filter server-initiated requests. |
+| Host egress (historical) | At the time of this read-only check, Cloudflare-managed routing was proposed but unverified. [ADR 0015](DECISIONS/0015-cloudflared-egress-path.md) now supersedes that proposal with trusted-LAN outbound access and broker-only worker isolation. |
 | Worker network | Host access does not extend to the Pi worker. The worker-to-broker-only path and denial of metadata, Docker Engine, administrative endpoints, and direct egress have not been implemented or tested. |
 | Other workloads | No unrelated workload was changed. Reserve memory, CPU, and storage for existing services before any pilot. |
 | Repository preparation | No remote fetch or checkout was performed. |
