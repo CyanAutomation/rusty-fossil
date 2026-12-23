@@ -5,9 +5,15 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$root"
 
 worker_image_expected='docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597'
+runtime_image_expected='cyanautomation/rusty-fossil@sha256:d6471fd605284beb4138ce914f7f4fef15438e4a6714530d9510c2bfdd22bf01'
 worker_image="$(tr -d '\r\n' < crates/fossil-storage/src/pi-worker-release-image.txt)"
 if [[ "$worker_image" != "$worker_image_expected" ]]; then
   printf 'The trusted Pi worker pin changed; review the release pair before this test\n' >&2
+  exit 2
+fi
+runtime_image="$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' deploy/compose/v1.0.4/compose.yaml | head -n 1)"
+if [[ "$runtime_image" != "$runtime_image_expected" ]]; then
+  printf 'The v1.0.4 runtime pin changed; review the release pair before this test\n' >&2
   exit 2
 fi
 
@@ -20,6 +26,7 @@ secret_dir="$test_root/secrets"
 operator_secret_dir="$test_root/operator-secrets"
 expected_readme="$test_root/expected-readme.md"
 source_dir="$test_root/source/testacoda"
+extractor_id=""
 compose=(docker compose --project-name "$project" --project-directory "$root" -f "$root/docker-compose.pi-pilot-test.yml")
 run_hex="$(openssl rand -hex 16)"
 run_id="${run_hex:0:8}-${run_hex:8:4}-4${run_hex:13:3}-8${run_hex:17:3}-${run_hex:20:12}"
@@ -29,6 +36,9 @@ cleanup() {
   trap - EXIT INT TERM
   set +e
   if docker info >/dev/null 2>&1; then
+    if [[ -n "$extractor_id" ]]; then
+      docker rm -f "$extractor_id" >/dev/null 2>&1
+    fi
     local container_ids
     container_ids="$(docker ps -aq \
       --filter "label=io.rusty-fossil.managed=true" \
@@ -137,6 +147,12 @@ export FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID=""
 export FOSSIL_SUPERVISORD_BIN="${FOSSIL_SUPERVISORD_BIN:-$root/target/debug/fossil-supervisord}"
 
 docker pull --platform "$worker_platform" "$worker_image"
+docker pull --platform "$worker_platform" "$runtime_image"
+runtime_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$runtime_image")"
+if [[ "$runtime_platform" != "linux/${worker_platform#linux/}" ]]; then
+  printf 'Pinned v1.0.4 runtime resolved to %s, expected linux/%s\n' "$runtime_platform" "${worker_platform#linux/}" >&2
+  exit 2
+fi
 "${compose[@]}" build
 "${compose[@]}" up --detach --wait
 export FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID="$("${compose[@]}" ps --quiet pi-mock-inference)"
@@ -148,3 +164,51 @@ export FOSSIL_PI_PILOT_GATEWAY_CONTAINER_ID="$("${compose[@]}" ps --quiet fossil
 ~/.cargo/bin/cargo build --locked -p rusty-fossil --bin rusty-fossil
 ~/.cargo/bin/cargo test --locked -p rusty-fossil --test testacoda_normal_runtime -- --test-threads=1
 ~/.cargo/bin/cargo test --locked -p rusty-fossil --test testacoda_normal_runtime -- --ignored --test-threads=1
+
+# The offline Queue lifecycle uses a test-only controller process and the
+# supervisor executable copied from the exact published v1.0.4 runtime image.
+# Linux is required because that supervisor binary is not executable on macOS.
+if [[ "$(uname -s)" == Linux ]]; then
+  published_supervisor="$test_root/published-fossil-supervisord"
+  extractor_id="$(docker create --platform "$worker_platform" "$runtime_image")"
+  docker cp "$extractor_id:/usr/local/bin/fossil-supervisord" "$published_supervisor"
+  docker rm "$extractor_id" >/dev/null
+  extractor_id=""
+  chmod 0700 "$published_supervisor"
+
+  if ! command -v strings >/dev/null 2>&1; then
+    printf 'The Linux host needs strings to inspect the published supervisor worker pin\n' >&2
+    exit 2
+  fi
+  mapfile -t published_worker_refs < <(
+    strings "$published_supervisor" \
+      | grep -oE 'docker\.io/cyanautomation/rusty-fossil-pi-worker@sha256:[0-9a-f]{64}' \
+      | sort -u
+  )
+  if [[ "${#published_worker_refs[@]}" != 1 ]]; then
+    printf 'Could not identify one trusted Pi worker digest in the published supervisor\n' >&2
+    exit 2
+  fi
+  published_worker_image="${published_worker_refs[0]}"
+  if [[ "$published_worker_image" != "$worker_image_expected" ]]; then
+    printf 'Published supervisor trusts %s; the v1.0.4 bundle worker index is %s. The offline lifecycle uses the embedded supervisor pin; this does not qualify the bundle image pair.\n' \
+      "$published_worker_image" "$worker_image_expected" >&2
+  fi
+  docker pull --platform "$worker_platform" "$published_worker_image"
+  published_worker_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$published_worker_image")"
+  if [[ "$published_worker_platform" != "linux/${worker_platform#linux/}" ]]; then
+    printf 'Published supervisor worker resolved to %s, expected linux/%s\n' \
+      "$published_worker_platform" "${worker_platform#linux/}" >&2
+    exit 2
+  fi
+
+  ~/.cargo/bin/cargo build --locked -p rusty-fossil --features offline-queue-fixture --bin rusty-fossil
+  export FOSSIL_CONTROLLER_BIN="$root/target/debug/rusty-fossil"
+  export FOSSIL_SUPERVISORD_BIN="$published_supervisor"
+  export FOSSIL_PUBLISHED_SUPERVISOR_WORKER_IMAGE="$published_worker_image"
+  ~/.cargo/bin/cargo test --locked -p rusty-fossil --features offline-queue-fixture \
+    --test testacoda_normal_runtime offline_controller_restart_replay_acks_without_a_second_worker_launch \
+    -- --ignored --exact --test-threads=1
+else
+  printf 'Skipped the published-supervisor offline restart test; it requires a Linux host\n'
+fi

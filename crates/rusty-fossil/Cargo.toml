@@ -12,6 +12,7 @@ test-support = [
     "fossil-gateway/test-support",
     "fossil-storage/test-support",
 ]
+offline-queue-fixture = ["fossil-queue/offline-queue-fixture"]
 
 [dependencies]
 axum.workspace = true

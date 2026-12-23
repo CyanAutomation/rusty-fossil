@@ -22,6 +22,7 @@ const MAX_RETRY_DELAY_SECONDS: u32 = 375;
 pub struct CloudflareQueueConfig {
     account_id: String,
     queue_id: String,
+    api_origin: String,
     api_token: SecretString,
     request_timeout: Duration,
     visibility_timeout_ms: u32,
@@ -50,10 +51,36 @@ impl CloudflareQueueConfig {
         Ok(Self {
             account_id,
             queue_id,
+            api_origin: API_ORIGIN.to_owned(),
             api_token,
             request_timeout,
             visibility_timeout_ms,
         })
+    }
+
+    #[cfg(any(test, feature = "offline-queue-fixture"))]
+    pub fn with_offline_fixture_origin(
+        mut self,
+        origin: impl AsRef<str>,
+    ) -> Result<Self, QueueError> {
+        let origin =
+            reqwest::Url::parse(origin.as_ref()).map_err(|_| QueueError::InvalidConfiguration)?;
+        let local_host = origin
+            .host_str()
+            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|address| address.is_loopback());
+        if origin.scheme() != "http"
+            || !local_host
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+            || origin.path() != "/client/v4"
+        {
+            return Err(QueueError::InvalidConfiguration);
+        }
+        self.api_origin = origin.as_str().trim_end_matches('/').to_owned();
+        Ok(self)
     }
 }
 
@@ -203,8 +230,8 @@ impl CloudflareQueueClient {
             .build()
             .map_err(|_| QueueError::InvalidConfiguration)?;
         let message_url = format!(
-            "{API_ORIGIN}/accounts/{}/queues/{}/messages",
-            config.account_id, config.queue_id
+            "{}/accounts/{}/queues/{}/messages",
+            config.api_origin, config.account_id, config.queue_id
         );
         Ok(Self {
             client,
@@ -1170,6 +1197,92 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn default_client_keeps_the_cloudflare_api_origin() {
+        let config = CloudflareQueueConfig::new(
+            "account-123",
+            "queue-123",
+            SecretString::from(TEST_CLOUDFLARE_TOKEN.to_owned()),
+            Duration::from_secs(5),
+            10_000,
+        )
+        .unwrap();
+        let client = CloudflareQueueClient::new(config).unwrap();
+
+        assert_eq!(
+            client.pull_url,
+            "https://api.cloudflare.com/client/v4/accounts/account-123/queues/queue-123/messages/pull"
+        );
+        assert_eq!(
+            client.ack_url,
+            "https://api.cloudflare.com/client/v4/accounts/account-123/queues/queue-123/messages/ack"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_queue_fixture_uses_the_cloudflare_request_contract() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/client/v4/accounts/account-123/queues/queue-123/messages/pull",
+            ))
+            .and(header(
+                "authorization",
+                "Bearer dedicated-cloudflare-token-sentinel",
+            ))
+            .and(body_json(serde_json::json!({
+                "batch_size": 1,
+                "visibility_timeout_ms": 10_000
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"success":true,"result":{"messages":[]}}"#,
+                "application/json",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = CloudflareQueueConfig::new(
+            "account-123",
+            "queue-123",
+            SecretString::from(TEST_CLOUDFLARE_TOKEN.to_owned()),
+            Duration::from_secs(5),
+            10_000,
+        )
+        .unwrap()
+        .with_offline_fixture_origin(format!("{}/client/v4", server.uri()))
+        .unwrap();
+        let client = CloudflareQueueClient::new(config).unwrap();
+
+        assert!(client.pull_one().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn offline_queue_fixture_rejects_nonlocal_or_tls_origins() {
+        let config = CloudflareQueueConfig::new(
+            "account-123",
+            "queue-123",
+            SecretString::from(TEST_CLOUDFLARE_TOKEN.to_owned()),
+            Duration::from_secs(5),
+            10_000,
+        )
+        .unwrap();
+
+        for origin in [
+            "https://queue-fixture:8787/client/v4",
+            "http://localhost:8787/client/v4",
+            "http://queue-fixture:8787/client/v4",
+            "http://api.example.test/client/v4",
+            "http://queue-fixture:8787/client/v4?redirect=1",
+            "http://queue-fixture:8787/accounts",
+        ] {
+            assert!(
+                config.clone().with_offline_fixture_origin(origin).is_err(),
+                "accepted unsafe fixture origin {origin}"
+            );
+        }
     }
 
     #[test]
