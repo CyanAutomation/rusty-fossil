@@ -768,11 +768,10 @@ async fn normal_runtime_completes_one_exact_testacoda_edit_and_replay_cannot_dup
 async fn offline_controller_restart_replay_acks_without_a_second_worker_launch() {
     let message = queue_message(TESTACODA_REPOSITORY_URL);
     let harness = Harness::new(message.clone(), true).await;
+    let published_worker_image = std::env::var("FOSSIL_PUBLISHED_SUPERVISOR_WORKER_IMAGE")
+        .unwrap_or_else(|_| fossil_storage::trusted_pi_worker_image().to_owned());
     let mut supervisor = harness
-        .start_supervisor(
-            "testacoda_pilot",
-            Some(fossil_storage::trusted_pi_worker_image()),
-        )
+        .start_supervisor("testacoda_pilot", Some(&published_worker_image))
         .await;
     let queue_token = format!("offline-queue-fixture-{}", Uuid::now_v7());
     let queue_token_path = harness._directory.path().join("queue-token");
@@ -789,7 +788,7 @@ async fn offline_controller_restart_replay_acks_without_a_second_worker_launch()
     assert_eq!(launch.workload_kind, WorkloadKind::PiCodingV1);
     assert_eq!(
         launch.image_identity.as_deref(),
-        Some(fossil_storage::trusted_pi_worker_image())
+        Some(published_worker_image.as_str())
     );
     assert_eq!(
         launch.repository_url.as_deref(),
