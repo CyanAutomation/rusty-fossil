@@ -287,6 +287,14 @@ elif [[ "${PI_PILOT_TEST_CASE}" == testacoda_readme_link_is_validated_with_publi
     outcomes+=("Testacoda publication-off workload test binary compiled: FAIL")
     exit "$code"
   fi
+elif [[ "${PI_PILOT_TEST_CASE}" == pi_fixture_coordinator_reconstruction_and_duplicate_complete_once_with_publication_off ]]; then
+  if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker --locked --no-run; then
+    outcomes+=("Coordinator reconstruction and duplicate publication-off test binary compiled: PASS")
+  else
+    code=$?
+    outcomes+=("Coordinator reconstruction and duplicate publication-off test binary compiled: FAIL")
+    exit "$code"
+  fi
 else
   printf 'Unsupported PI_PILOT_TEST_CASE: %s\n' "$PI_PILOT_TEST_CASE" >&2
   exit 2
@@ -338,8 +346,11 @@ if [[ "${PI_PILOT_TEST_CASE:-all}" == all ]]; then
   run_case cancellation_stops_the_real_pi_worker_and_cleans_up hold 32
   run_case broker_outage_fails_closed_and_cleans_up write 32
   run_case fixture_budget_exhaustion_fails_closed_and_cleans_up write 1
+  run_case pi_fixture_coordinator_reconstruction_and_duplicate_complete_once_with_publication_off write 32
 elif [[ "${PI_PILOT_TEST_CASE}" == testacoda_readme_link_is_validated_with_publication_off ]]; then
   run_case approved_testacoda_readme_link_is_validated_with_publication_off write 32
+elif [[ "${PI_PILOT_TEST_CASE}" == pi_fixture_coordinator_reconstruction_and_duplicate_complete_once_with_publication_off ]]; then
+  run_case pi_fixture_coordinator_reconstruction_and_duplicate_complete_once_with_publication_off write 32
 else
   run_case "$PI_PILOT_TEST_CASE" write 32
 fi

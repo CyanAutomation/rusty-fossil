@@ -29,17 +29,19 @@ use fossil_workspace::{
 };
 use ring::digest::{SHA256, digest};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
 
 const WORKER_ID: &str = "pi-pilot-test-worker";
@@ -59,6 +61,31 @@ const TESTACODA_README_OLD_LINE: &str =
 const TESTACODA_README_NEW_LINE: &str = "These source counts are estimates. See [docs/metrics.md](docs/metrics.md) for the scan limits and methodology.";
 const TESTACODA_VALIDATION: &str = "testacoda:metrics-link-v1";
 const TESTACODA_TASK_PROMPT: &str = "Edit README.md only. In the sentence beginning `These source counts are estimates.`, change the `docs/metrics.md` path into the Markdown link `[docs/metrics.md](docs/metrics.md)`. Preserve all other README bytes and do not edit any other file.";
+
+#[derive(Clone)]
+struct CaptureWriter(Arc<StdMutex<Vec<u8>>>);
+
+impl<'a> MakeWriter<'a> for CaptureWriter {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl Write for CaptureWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("test log capture mutex poisoned"))?
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PilotScenario {
@@ -203,6 +230,10 @@ impl Harness {
 
     async fn new_without_publication() -> Self {
         Self::build(false, PublishMode::None, PilotScenario::RustyFossilFixture).await
+    }
+
+    async fn new_without_publication_with_barrier() -> Self {
+        Self::build(true, PublishMode::None, PilotScenario::RustyFossilFixture).await
     }
 
     async fn new_testacoda_without_publication() -> Self {
@@ -918,7 +949,7 @@ async fn publication_intent_fails_closed_for_claim_manifest_and_evidence_mismatc
 #[test]
 fn trusted_pi_diff_and_approved_validation_fail_closed() {
     let expected = fixture_workspace_change("README.md", 'M', "100644", "100644");
-    assert!(verify_exact_fixture_changes(&[expected.clone()], FIXTURE_CONTENT).is_ok());
+    assert!(verify_exact_fixture_changes(std::slice::from_ref(&expected), FIXTURE_CONTENT).is_ok());
     assert!(
         verify_exact_fixture_changes(
             &[
@@ -1039,6 +1070,165 @@ async fn approved_pi_fixture_edit_is_validated_and_cleaned_up_with_publication_o
     let docker = docker(&harness.docker_socket).await;
     assert_container_absent(&docker, &launch.container_name).await;
     harness.cleanup_workspace(&launch).await;
+    harness.stop_ipc().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, the pinned ARM64 Pi worker image, and the local mock-inference broker stack"]
+async fn pi_fixture_coordinator_reconstruction_and_duplicate_complete_once_with_publication_off() {
+    let mut harness = Harness::new_without_publication_with_barrier().await;
+    let request = harness.message.decode_envelope().unwrap().request;
+    assert_eq!(request.publish_mode, PublishMode::None);
+    let captured_logs = Arc::new(StdMutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(CaptureWriter(Arc::clone(&captured_logs)))
+        .finish();
+    let dispatch = tracing::Dispatch::new(subscriber);
+    assert_eq!(
+        harness.deliver().with_subscriber(dispatch.clone()).await,
+        QueueDisposition::Acknowledge
+    );
+    harness.wait_for_publication_barrier().await;
+
+    let initial_launch = harness
+        .store
+        .container_launch(harness.run_id)
+        .unwrap()
+        .expect("Pi worker launch is durably recorded before terminal finalization");
+    assert_eq!(
+        initial_launch.workload_kind,
+        fossil_storage::WorkloadKind::PiCodingV1
+    );
+    assert_eq!(initial_launch.state, ContainerLaunchState::ContainerRunning);
+    let initial_container_id = initial_launch.container_id.clone();
+    let identity =
+        WorkspaceIdentity::parse(initial_launch.workspace_identity.as_deref().unwrap()).unwrap();
+    let worker_token = std::fs::read_to_string(
+        harness
+            .workspace_root
+            .join(format!("{}.gateway-token", identity.as_str())),
+    )
+    .unwrap();
+    let gateway_signing_key = harness.gateway_signing_key.expose_secret().to_owned();
+
+    // Reconstruct the controller coordinator over durable SQLite state before
+    // redelivering the same envelope. The supervisor and worker remain active.
+    let supervisor = SupervisorIpcClient::new(&harness.socket_path, IPC_TOKEN).unwrap();
+    harness.coordinator = Arc::new(
+        AuthorizationCoordinator::new(
+            Arc::new(harness.soyuz_client.clone()),
+            harness.store.clone(),
+            harness.worker_id.clone(),
+        )
+        .with_pi_fixture_pilot_without_publication_for_test(
+            harness.scenario.repository_url(),
+            harness.scenario.task_prompt(),
+        )
+        .with_supervisor_client(supervisor),
+    );
+    assert_eq!(
+        harness.deliver().with_subscriber(dispatch).await,
+        QueueDisposition::Acknowledge
+    );
+    assert_eq!(harness.coordinator.metrics().duplicate_deliveries, 1);
+    let captured_logs = String::from_utf8(captured_logs.lock().unwrap().clone()).unwrap();
+    let disposition_events = captured_logs
+        .lines()
+        .filter(|line| line.contains("processing_disposition"))
+        .collect::<Vec<_>>();
+    assert_eq!(disposition_events.len(), 2);
+    assert!(disposition_events[0].contains("supervisor_launch_accepted"));
+    assert!(disposition_events[1].contains("supervisor_resume_accepted"));
+    for event in disposition_events {
+        assert!(event.contains(harness.message.id.as_str()));
+        assert!(event.contains(&harness.run_id.to_string()));
+        assert!(event.contains("Acknowledge"));
+        assert!(!event.contains(&harness.message.body));
+        assert!(!event.contains(harness.message.lease_id.as_str()));
+        assert!(!event.contains(SOYUZ_TOKEN));
+        assert!(!event.contains(IPC_TOKEN));
+        assert!(!event.contains(worker_token.trim()));
+        assert!(!event.contains(&gateway_signing_key));
+        assert!(!event.contains(TASK_PROMPT));
+    }
+    let replayed_launch = harness
+        .store
+        .container_launch(harness.run_id)
+        .unwrap()
+        .expect("duplicate is correlated with the existing launch");
+    assert_eq!(replayed_launch.container_id, initial_container_id);
+    assert_eq!(
+        replayed_launch.container_name,
+        initial_launch.container_name
+    );
+    let run_containers = Command::new("docker")
+        .args([
+            "ps",
+            "-aq",
+            "--filter",
+            &format!("label=io.rusty-fossil.run-id={}", harness.run_id),
+        ])
+        .output()
+        .expect("Docker CLI can list the one fixture run");
+    assert!(run_containers.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run_containers.stdout)
+            .lines()
+            .count(),
+        1,
+        "coordinator reconstruction and duplicate delivery must not create a second Pi worker"
+    );
+
+    harness.release_publication_barrier();
+    let completed = harness
+        .wait_for_state(ContainerLaunchState::CleanupCompleted)
+        .await;
+    assert_eq!(completed.outcome_class.as_deref(), Some("pi_completed"));
+    let identity =
+        WorkspaceIdentity::parse(completed.workspace_identity.as_deref().unwrap()).unwrap();
+    let policy =
+        RepositoryPolicy::new(&harness.workspace_root, [TEST_PI_FIXTURE_REPOSITORY_URL]).unwrap();
+    let workspace = policy
+        .restore_prepared_workspace(
+            identity.clone(),
+            TEST_PI_FIXTURE_REPOSITORY_URL,
+            "main",
+            FIXTURE_COMMIT,
+        )
+        .await
+        .unwrap();
+    let resulting_readme = std::fs::read(workspace.path().join("README.md")).unwrap();
+    let changes = policy.inspect_changes(&workspace).await.unwrap();
+    verify_exact_fixture_changes(&changes, &resulting_readme)
+        .expect("trusted host validation accepts only the deterministic README edit");
+    assert_eq!(
+        run_approved_fixture_validations(request.validation_commands.as_deref(), &resulting_readme)
+            .unwrap(),
+        ["fixture:readme-exact-v1:passed"]
+    );
+    assert_eq!(
+        harness
+            .coordinator
+            .replay_pending_callbacks(100)
+            .await
+            .delivered,
+        1
+    );
+    let canonical = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(canonical.status, SoyuzRunStatus::Completed);
+    assert_eq!(canonical.callback_count("completed"), 1);
+    assert_eq!(canonical.request_count("claim"), 1);
+    assert_eq!(canonical.request_count("started"), 1);
+    assert_eq!(canonical.request_count("publication-intents"), 0);
+    assert_eq!(canonical.request_count("publication-manifests"), 0);
+    assert_eq!(canonical.publication_evidence_count, 0);
+
+    let docker = docker(&harness.docker_socket).await;
+    assert_container_absent(&docker, &completed.container_name).await;
+    harness.cleanup_workspace(&completed).await;
     harness.stop_ipc().await;
 }
 
@@ -1373,7 +1563,7 @@ async fn real_pi_run_is_authorised_diffed_and_replayed_once() {
     verify_exact_fixture_changes(&changes, &resulting_readme)
         .expect("trusted controller independently verifies the exact intended diff");
     assert_eq!(
-        std::fs::read(&harness.source_repository.join("README.md")).unwrap(),
+        std::fs::read(harness.source_repository.join("README.md")).unwrap(),
         BASE_CONTENT,
         "trusted source fixture remained unchanged"
     );
@@ -2472,12 +2662,11 @@ fn git_output(path: &Path, args: &[&str]) -> String {
 }
 
 async fn docker(socket: &Path) -> Docker {
-    let docker = Docker::connect_with_socket(&socket.to_string_lossy(), 30, API_DEFAULT_VERSION)
+    Docker::connect_with_socket(&socket.to_string_lossy(), 30, API_DEFAULT_VERSION)
         .expect("Docker socket connects")
         .negotiate_version()
         .await
-        .expect("Docker API version negotiates");
-    docker
+        .expect("Docker API version negotiates")
 }
 
 async fn assert_container_absent(docker: &Docker, name: &str) {

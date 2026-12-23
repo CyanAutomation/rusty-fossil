@@ -1,0 +1,99 @@
+{
+  "formatVersion": 1,
+  "bundleVersion": "1.0.4",
+  "releaseStatus": "candidate_native_arm64_worker_fixture_verified_runtime_dispatch_unverified",
+  "stateFormat": "rusty-fossil-sqlite-v8",
+  "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
+  "images": {
+    "runtime": {
+      "reference": "cyanautomation/rusty-fossil@sha256:d6471fd605284beb4138ce914f7f4fef15438e4a6714530d9510c2bfdd22bf01",
+      "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
+      "platforms": ["linux/amd64", "linux/arm64"],
+      "digestKind": "multi-platform OCI index",
+      "platformDigests": {
+        "linux/amd64": "sha256:02b80d4023dad93102dd94b2eff11de57f9b441c6e2840eea561bb39885ac252",
+        "linux/arm64": "sha256:43342c6359f74ec93a00c1496f242ce6746a29f967aa6b481b5029c06ba9027a"
+      },
+      "trustedPiWorkerReference": "cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100167",
+      "workflowJobs": {
+        "amd64": "https://github.com/CyanAutomation/rusty-fossil/runs/158110067650",
+        "arm64": "https://github.com/CyanAutomation/rusty-fossil/runs/158110068317",
+        "index": "https://github.com/CyanAutomation/rusty-fossil/runs/158112859448"
+      },
+      "provenance": "BuildKit SLSA mode=max",
+      "sbom": "SPDX-2.3"
+    },
+    "piWorker": {
+      "reference": "cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "publishedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
+      "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
+      "platforms": ["linux/amd64", "linux/arm64"],
+      "platformDigests": {
+        "linux/amd64": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+        "linux/arm64": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45"
+      },
+      "gitVersions": {
+        "linux/amd64": "2.39.5",
+        "linux/arm64": "2.39.5"
+      },
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+      "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/158110302537",
+      "provenance": "BuildKit mode=max",
+      "sbom": true,
+      "executionEnabled": false
+    }
+  },
+  "execution": {
+    "enabled": false,
+    "queueIntake": "paused",
+    "supervisorMode": "disabled",
+    "optionalCredentialsIncluded": false,
+    "piWorkerPulledAtInstall": true,
+    "dockerSocketMountedBy": ["fossil-supervisord"]
+  },
+  "knownExecutionBlockers": [
+    "The native ARM64 local Git fixture suite passed against the exact published Pi worker index. It uses the source-built coordinator and DockerSupervisor test-support harness; the published controller and supervisor images were pulled and inspected but did not dispatch this task together. Exact released-runtime task execution remains unproven.",
+    "The release helper caches the pinned worker image but keeps Queue intake paused and supervisor execution disabled.",
+    "Queue identity, empty backlog, single poller, visibility/timeout match, live host/LAN/network isolation, and any live run require separate verification and approval."
+  ],
+  "releaseEvidence": {
+    "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
+    "mainRustCi": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100225",
+      "conclusion": "success"
+    },
+    "runtimePublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100167",
+      "conclusion": "success",
+      "reference": "cyanautomation/rusty-fossil@sha256:d6471fd605284beb4138ce914f7f4fef15438e4a6714530d9510c2bfdd22bf01",
+      "arm64ChildDigest": "sha256:43342c6359f74ec93a00c1496f242ce6746a29f967aa6b481b5029c06ba9027a",
+      "amd64ChildDigest": "sha256:02b80d4023dad93102dd94b2eff11de57f9b441c6e2840eea561bb39885ac252"
+    },
+    "piWorkerPublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+      "conclusion": "success",
+      "reference": "cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "arm64ChildDigest": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45"
+    },
+    "nativeArm64WorkerFixture": {
+      "checkedAt": "2026-12-22",
+      "hostArchitecture": "arm64",
+      "dockerEngineArchitecture": "arm64",
+      "runtimeImagePulledAndInspected": "linux/arm64",
+      "piWorkerImagePulledAndInspected": "linux/arm64",
+      "testCommand": "FOSSIL_PI_PILOT_WORKER_IMAGE=docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597 PI_PILOT_REQUIRE_NATIVE_ARM64=1 PI_PILOT_TEST_CASE=all CARGO_BIN=$HOME/.cargo/bin/cargo bash worker/pi/test/run-docker-pilot.sh",
+      "result": "pass",
+      "controllerAndSupervisorHarness": "source-built coordinator and DockerSupervisor with test-support; published runtime images were not used for task dispatch",
+      "workerLaunchesInCoordinatorReconstructionDuplicateCase": 1,
+      "redactedDispositionEvidence": "two processing_disposition events asserted; message ID, run ID, ACK, fixed reason; body, lease token and credentials absent",
+      "publicationAttempts": 0,
+      "cleanup": "pass"
+    }
+  },
+  "rollbackBundle": {
+    "version": "1.0.3",
+    "path": "../v1.0.3",
+    "stateFormat": "rusty-fossil-sqlite-v8"
+  }
+}

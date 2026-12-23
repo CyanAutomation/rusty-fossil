@@ -46,7 +46,7 @@ index digest; the runner pulls its ARM64 child and gives each temporary local
 image a per-run tag:
 
 ```sh
-FOSSIL_PI_PILOT_WORKER_IMAGE=docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86 \
+FOSSIL_PI_PILOT_WORKER_IMAGE=docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597 \
 PI_PILOT_REQUIRE_NATIVE_ARM64=1 \
 PI_PILOT_TEST_CASE=approved_pi_fixture_edit_is_validated_and_cleaned_up_with_publication_off \
 bash worker/pi/test/run-docker-pilot.sh

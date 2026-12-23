@@ -4,7 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$root"
 
-worker_image_expected='docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86'
+worker_image_expected='docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597'
 worker_image="$(tr -d '\r\n' < crates/fossil-storage/src/pi-worker-release-image.txt)"
 if [[ "$worker_image" != "$worker_image_expected" ]]; then
   printf 'The trusted Pi worker pin changed; review the release pair before this test\n' >&2

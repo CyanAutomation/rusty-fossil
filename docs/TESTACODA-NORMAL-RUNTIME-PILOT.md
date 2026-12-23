@@ -30,7 +30,7 @@ Results from the implementation checkout: shell syntax passed; mock-provider tes
 
 ## Released runtime and qualification pair
 
-The trusted worker pin remains `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86`, built from source `b9814fbf29f47cd1d42127472bab17a8e6f54f48`. Main-branch [Pi worker publication run 22](https://github.com/CyanAutomation/rusty-fossil/actions/runs/49142365601) succeeded; this pilot continues to trust the existing pinned digest.
+For the 13 December 2026 record below, the trusted worker pin was `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86`, built from source `b9814fbf29f47cd1d42127472bab17a8e6f54f48`. Main-branch [Pi worker publication run 22](https://github.com/CyanAutomation/rusty-fossil/actions/runs/49142365601) succeeded; this was the digest used for that historical pilot record.
 
 The runtime built from merged feature commit `cd9f92bc0d5d02d6490aca4e632048769d4edc4e` is `docker.io/cyanautomation/rusty-fossil@sha256:be5703ab855020e7d32b3d6a7453a31953b4afea54f0ed30cedd9c25168e293c`, the multi-platform OCI index published by [runtime publication run 92](https://github.com/CyanAutomation/rusty-fossil/actions/runs/49142365608). Agentlab pulled that digest and inspected it as `linux/arm64` with OCI source revision `cd9f92bc0d5d02d6490aca4e632048769d4edc4e`. The unchanged worker digest above was the Pi worker used for the qualification.
 
@@ -56,3 +56,20 @@ The first harness attempt failed during linking because `/tmp` was a full 1.9 Gi
 ## Remaining qualification gaps
 
 The task-lifecycle test ran the coordinator integration harness built from the merged source; the published `rusty-fossil` controller binary received only the disabled diagnostics smoke above. No persistent deployment, controller/worker process-restart recovery, or live Queue/Soyuz intake was tested. No live inference/provider call, Testacoda GitHub write, publication, or deployment occurred. Cloudflare One egress enforcement and direct-route denial, deployed Docker socket and UID/GID boundaries, and production credential provisioning remain unverified. Do not enable this profile on a host or perform a real Testacoda task until those operational boundaries have separate review and approval.
+
+## #81 release pair and native ARM64 local fixture · 22 December 2026
+
+The #81 main commit is `923ebebcd56431d8ab9116fb82149b503727d479`. Main Rust CI passed. Runtime publication run [51191100167](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100167) produced the OCI index `cyanautomation/rusty-fossil@sha256:d6471fd605284beb4138ce914f7f4fef15438e4a6714530d9510c2bfdd22bf01`; its ARM64 child is `sha256:43342c6359f74ec93a00c1496f242ce6746a29f967aa6b481b5029c06ba9027a`. Worker publication run [51191100261](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261) produced `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597`; its ARM64 child is `sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45`. Both were pulled and inspected as ARM64 on the local ARM64 Docker engine.
+
+The focused local command used the exact worker index, a local Git fixture, fake Soyuz and mock inference:
+
+```sh
+FOSSIL_PI_PILOT_WORKER_IMAGE=docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597 \
+PI_PILOT_REQUIRE_NATIVE_ARM64=1 \
+PI_PILOT_TEST_CASE=pi_fixture_coordinator_reconstruction_and_duplicate_complete_once_with_publication_off \
+CARGO_BIN="$HOME/.cargo/bin/cargo" bash worker/pi/test/run-docker-pilot.sh
+```
+
+The complete fixture matrix also passed with `PI_PILOT_TEST_CASE=all`: real Pi edit and duplicate replay, incomplete-result rejection, cancellation, broker outage, one-request budget exhaustion, coordinator reconstruction with duplicate delivery, and denied authorization. The publication-off coordinator-reconstruction/duplicate case asserted one Pi worker launch, exact README diff, trusted validation, one completed Soyuz callback, zero publication intents/manifests, no second worker, and removal of the worker, workspace, prompt and run token. It captures both #81 `processing_disposition` events and checks their message ID, run ID, ACK disposition and fixed reason while asserting that the body, lease token, Soyuz token, IPC token and prompt are absent. The runner removed its labeled containers, networks, temporary images, and generated files. The suite used the source-built coordinator and DockerSupervisor through the test-support harness.
+
+The published runtime and supervisor binaries were not used to dispatch the task. The bundle contains both images at immutable digests, starts with Queue intake paused and supervisor execution disabled, and provides a read-only activation preflight. This is not a qualification of the released controller/supervisor task path, Agentlab isolation, Cloudflare Queue behavior, live Soyuz, live inference or publication. Do not enable intake or execution based on this local result.
