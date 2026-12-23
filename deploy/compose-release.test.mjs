@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -14,13 +15,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const bundleDirectory = join(repositoryRoot, "deploy/compose/v1.0.5");
 const bundleArchive = join(repositoryRoot, "deploy/compose/releases/rusty-fossil-compose-v1.0.5.tar.gz");
+const bundleArchiveChecksum = `${bundleArchive}.sha256`;
 const releaseScript = join(bundleDirectory, "fossil-release.sh");
 
 function relativeFiles(root, prefix = "") {
@@ -348,6 +350,11 @@ test("the published runtime image build uses default Cargo features", () => {
 });
 
 test("the single-download release archive exactly matches the versioned bundle", () => {
+  const archiveSha256 = createHash("sha256").update(readFileSync(bundleArchive)).digest("hex");
+  assert.equal(
+    readFileSync(bundleArchiveChecksum, "utf8"),
+    `${archiveSha256}  ${basename(bundleArchive)}\n`,
+  );
   const extraction = mkdtempSync(join(tmpdir(), "rusty-fossil-bundle-"));
   try {
     execFileSync("tar", ["-xzf", bundleArchive, "-C", extraction]);
@@ -393,7 +400,7 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
   assert.equal(lock.bundleVersion, "1.0.5");
   assert.equal(
     lock.releaseStatus,
-    "candidate_published_arm64_compose_install_pending",
+    "candidate_published_arm64_compose_install_verified_execution_disabled",
   );
   assert.equal(
     lock.images.runtime.reference,
@@ -404,6 +411,11 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
     "linux/amd64": "sha256:283629da2708da045f601749b7a5c5b680bae3bb17103c12acffa3d1345950dd",
     "linux/arm64": "sha256:f6ee9a0303f5c397e54b838a5c4ef08c06d9e919e4e7c84736358a2a4ee29104",
   });
+  for (const image of [lock.images.runtime, lock.images.piWorker]) {
+    for (const digest of Object.values(image.platformDigests)) {
+      assert.match(digest, /^sha256:[a-f0-9]{64}$/, "platform child digests must be full SHA-256 values");
+    }
+  }
   assert.equal(lock.releaseEvidence.sourceCommit, "28d5f1dbc00670c94e9c944d2666bf9a62a83540");
   assert.equal(lock.releaseEvidence.mainRustCi.conclusion, "success");
   assert.equal(lock.releaseEvidence.runtimePublish.conclusion, "success");
@@ -414,6 +426,13 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
   );
   assert.equal(lock.releaseEvidence.piWorkerPublish.conclusion, "success");
   assert.equal(lock.releaseEvidence.piWorkerPublish.reference, expectedReference);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.runtimeImage, lock.images.runtime.reference);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.runtimeImageArchitecture, "linux/arm64");
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.piWorkerImage, lock.images.piWorker.reference);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.piWorkerImageArchitecture, "linux/arm64");
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.healthStatus, "ok");
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.executionReady, false);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.queueIntakeActive, false);
   assert.equal(lock.rollbackBundle.version, "1.0.4");
   assert.equal(lock.rollbackBundle.path, "../v1.0.4");
   const rollbackBundlePath = resolve(bundleDirectory, lock.rollbackBundle.path);
