@@ -1138,11 +1138,11 @@ mod tests {
     }
 
     #[test]
-    fn normal_pilot_rejects_any_worker_digest_other_than_the_release_pin() {
-        let wrong_image = format!(
-            "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
-            "0".repeat(64)
-        );
+    fn normal_pilot_rejects_shorthand_worker_reference_when_digest_matches() {
+        let wrong_image = fossil_storage::trusted_pi_worker_image()
+            .strip_prefix("docker.io/")
+            .expect("release image uses the canonical registry")
+            .to_owned();
         let pilot = TestacodaPilotRuntime {
             workspace_root: PathBuf::from("/unused/workspaces"),
             worker_network: "rusty-fossil-pi-worker-internal".to_owned(),
