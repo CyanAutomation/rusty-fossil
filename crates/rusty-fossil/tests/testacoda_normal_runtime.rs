@@ -856,7 +856,7 @@ async fn offline_controller_restart_replay_acks_without_a_second_worker_launch()
     );
     let first_queue_snapshot = wait_for_queue_fixture_acks(&queue, 1).await;
     assert_eq!(first_queue_snapshot.acknowledged_lease_ids.len(), 1);
-    let first_canonical = snapshot(&harness).await;
+    let first_canonical = wait_for_completed_callback(&harness).await;
     assert_eq!(first_canonical.callback_count("claim"), 1);
     assert_eq!(first_canonical.callback_count("started"), 1);
     assert_eq!(first_canonical.callback_count("completed"), 1);
@@ -962,6 +962,21 @@ async fn wait_for_queue_fixture_acks(
     })
     .await
     .expect("controller did not confirm the expected offline Queue ACK count")
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+async fn wait_for_completed_callback(harness: &Harness) -> SoyuzSimulatorSnapshot {
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let snapshot = snapshot(harness).await;
+            if snapshot.callback_count("completed") >= 1 {
+                return snapshot;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("controller did not deliver the completion callback to the isolated Soyuz fixture")
 }
 
 #[cfg(feature = "offline-queue-fixture")]
