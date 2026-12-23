@@ -53,8 +53,20 @@ pub enum DockerConfigError {
     InvalidLimits,
     #[error("Docker runtime only accepts the configured synthetic workload")]
     UnsupportedWorkload,
-    #[error("Testacoda pilot configuration is invalid")]
+    #[error("FOSSIL_SUPERVISOR_TESTACODA_PILOT_CONFIG_INVALID")]
     InvalidTestacodaPilot,
+    #[error("FOSSIL_SUPERVISOR_TESTACODA_PILOT_WORKER_IMAGE_MISMATCH")]
+    InvalidTestacodaPilotWorkerImage,
+    #[error("FOSSIL_SUPERVISOR_TESTACODA_PILOT_WORKER_NETWORK_INVALID")]
+    InvalidTestacodaPilotWorkerNetwork,
+    #[error("FOSSIL_SUPERVISOR_TESTACODA_PILOT_MODEL_INVALID")]
+    InvalidTestacodaPilotModel,
+    #[error("FOSSIL_SUPERVISOR_TESTACODA_PILOT_SIGNING_KEY_INVALID")]
+    InvalidTestacodaPilotSigningKey,
+    #[error("FOSSIL_SUPERVISOR_TESTACODA_PILOT_WORKSPACE_INVALID")]
+    InvalidTestacodaPilotWorkspace,
+    #[error("FOSSIL_SUPERVISOR_TESTACODA_PILOT_CA_FILE_INVALID")]
+    InvalidTestacodaPilotCaFile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -309,27 +321,34 @@ impl DockerRuntimeConfig {
         pilot: TestacodaPilotRuntime,
     ) -> Result<Self, DockerConfigError> {
         let image = image.into();
-        if image != fossil_storage::trusted_pi_worker_image()
-            || pilot.worker_network.is_empty()
+        if image != fossil_storage::trusted_pi_worker_image() {
+            return Err(DockerConfigError::InvalidTestacodaPilotWorkerImage);
+        }
+        if pilot.worker_network.is_empty()
             || pilot.worker_network.len() > 64
             || !pilot
                 .worker_network
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-            || pilot.model.is_empty()
+        {
+            return Err(DockerConfigError::InvalidTestacodaPilotWorkerNetwork);
+        }
+        if pilot.model.is_empty()
             || pilot.model.len() > 200
             || !pilot
                 .model
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._:@/-".contains(&byte))
-            || GatewayTokenSigner::new(pilot.gateway_signing_key.clone()).is_err()
         {
-            return Err(DockerConfigError::InvalidTestacodaPilot);
+            return Err(DockerConfigError::InvalidTestacodaPilotModel);
+        }
+        if GatewayTokenSigner::new(pilot.gateway_signing_key.clone()).is_err() {
+            return Err(DockerConfigError::InvalidTestacodaPilotSigningKey);
         }
         RepositoryPolicy::new(&pilot.workspace_root, [TESTACODA_REPOSITORY_URL])
-            .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
+            .map_err(|_| DockerConfigError::InvalidTestacodaPilotWorkspace)?;
         validate_readonly_file(&pilot.gateway_ca_certificate)
-            .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
+            .map_err(|_| DockerConfigError::InvalidTestacodaPilotCaFile)?;
         let config = Self::build(
             SupervisorExecutionMode::TestacodaPilot,
             Some(image),
@@ -1119,11 +1138,11 @@ mod tests {
     }
 
     #[test]
-    fn normal_pilot_rejects_any_worker_digest_other_than_the_release_pin() {
-        let wrong_image = format!(
-            "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:{}",
-            "0".repeat(64)
-        );
+    fn normal_pilot_rejects_shorthand_worker_reference_when_digest_matches() {
+        let wrong_image = fossil_storage::trusted_pi_worker_image()
+            .strip_prefix("docker.io/")
+            .expect("release image uses the canonical registry")
+            .to_owned();
         let pilot = TestacodaPilotRuntime {
             workspace_root: PathBuf::from("/unused/workspaces"),
             worker_network: "rusty-fossil-pi-worker-internal".to_owned(),
@@ -1139,7 +1158,7 @@ mod tests {
                 pilot,
             )
             .unwrap_err(),
-            DockerConfigError::InvalidTestacodaPilot
+            DockerConfigError::InvalidTestacodaPilotWorkerImage
         );
         assert_eq!(
             DockerRuntimeConfig::with_mode(
@@ -1154,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_pilot_maps_an_unreadable_gateway_ca_to_invalid_pilot() {
+    fn normal_pilot_maps_an_unreadable_gateway_ca_to_ca_file_error() {
         let directory = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1175,7 +1194,7 @@ mod tests {
                 pilot,
             )
             .unwrap_err(),
-            DockerConfigError::InvalidTestacodaPilot
+            DockerConfigError::InvalidTestacodaPilotCaFile
         );
     }
 
