@@ -426,6 +426,10 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
   );
   assert.equal(lock.releaseEvidence.piWorkerPublish.conclusion, "success");
   assert.equal(lock.releaseEvidence.piWorkerPublish.reference, expectedReference);
+  assert.equal(
+    lock.releaseEvidence.piWorkerPublish.amd64ChildDigest,
+    lock.images.piWorker.platformDigests["linux/amd64"],
+  );
   assert.equal(lock.releaseEvidence.agentlabComposeInstall.runtimeImage, lock.images.runtime.reference);
   assert.equal(lock.releaseEvidence.agentlabComposeInstall.runtimeImageArchitecture, "linux/arm64");
   assert.equal(lock.releaseEvidence.agentlabComposeInstall.piWorkerImage, lock.images.piWorker.reference);
