@@ -13,6 +13,6 @@ Download and extract [`rusty-fossil-compose-v1.0.5.tar.gz`](../releases/rusty-fo
   --credential-file /absolute/path/to/soyuz-worker-token
 ```
 
-The helper verifies the Docker Engine architecture, pulls the pinned runtime and worker images, checks the worker platform, and starts both services with Queue intake paused and supervisor execution disabled. The Docker socket is mounted only into the supervisor. Check service health and execution readiness separately with `./fossil-release.sh status`.
+The helper verifies the Docker Engine architecture, pulls the pinned runtime and worker images, checks the worker platform, and starts both services with Queue intake paused and supervisor execution disabled. It creates or secures the host state and supervisor socket directories with mode `0700`, which the runtime requires. The Docker socket is mounted only into the supervisor. Check service health and execution readiness separately with `./fossil-release.sh status`.
 
 This candidate preserves the `rusty-fossil-sqlite-v8` state format and rolls back to v1.0.4. A fresh Agentlab Compose installation must be verified against these exact image pins. Genuine Cloudflare Queue qualification and real Soyuz integration remain separate approval gates. No live Queue message or real Soyuz request is part of this candidate.

@@ -337,6 +337,17 @@ write_initial_env() {
   fi
 }
 
+ensure_private_directory() {
+  local path="$1" label="$2"
+  [[ "$path" == /* ]] || fail "$label directory must be an absolute path"
+  if [[ -e "$path" || -L "$path" ]]; then
+    [[ -d "$path" && ! -L "$path" ]] || fail "$label directory must be a real directory"
+  else
+    (umask 077; mkdir -p "$path")
+  fi
+  chmod 0700 "$path" || fail "could not secure $label directory permissions"
+}
+
 ensure_ipc_secret() {
   local path="$1" allow_create="$2" directory temporary
   directory="$(dirname -- "$path")"
@@ -452,8 +463,8 @@ install_bundle() {
   ipc_file="$(env_value FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE)"
   [[ -n "$ipc_file" ]] || ipc_file="$DEFAULT_IPC_SECRET"
   ensure_ipc_secret "$ipc_file" "$fresh_install"
-  [[ -d "$(env_value RUSTY_FOSSIL_HOST_STATE_DIR)" ]] || (umask 077; mkdir -p "$(env_value RUSTY_FOSSIL_HOST_STATE_DIR)")
-  [[ -d "$(env_value RUSTY_FOSSIL_RUNTIME_DIR)" ]] || (umask 077; mkdir -p "$(env_value RUSTY_FOSSIL_RUNTIME_DIR)")
+  ensure_private_directory "$(env_value RUSTY_FOSSIL_HOST_STATE_DIR)" "state"
+  ensure_private_directory "$(env_value RUSTY_FOSSIL_RUNTIME_DIR)" "runtime socket"
 
   preflight || return $?
   local bundle

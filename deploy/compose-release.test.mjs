@@ -559,6 +559,10 @@ test("install and upgrades round-trip quoted host paths", () => {
 test("install, rerun, status, restart, compatible upgrade, and rollback preserve host state", () => {
   const f = fixture();
   try {
+    mkdirSync(join(f.dataDirectory, "state"), { recursive: true, mode: 0o775 });
+    mkdirSync(join(f.dataDirectory, "run"), { recursive: true, mode: 0o775 });
+    chmodSync(join(f.dataDirectory, "state"), 0o775);
+    chmodSync(join(f.dataDirectory, "run"), 0o775);
     const install = runRelease(
       f,
       "install",
@@ -578,6 +582,8 @@ test("install, rerun, status, restart, compatible upgrade, and rollback preserve
     assert.equal(readEnv(envFile, "SOYUZ_WORKER_API_TOKEN_HOST_FILE"), f.credential);
     assert.equal(readEnv(envFile, "FOSSIL_SUPERVISOR_IPC_TOKEN_HOST_FILE"), ipcFile);
     assert.equal(statSync(ipcFile).mode & 0o777, 0o400);
+    assert.equal(statSync(join(f.dataDirectory, "state")).mode & 0o777, 0o700);
+    assert.equal(statSync(join(f.dataDirectory, "run")).mode & 0o777, 0o700);
     const firstIpcSecret = readFileSync(ipcFile, "utf8");
     assert.match(firstIpcSecret.trim(), /^[A-Za-z0-9+/=]{40,64}$/);
 
