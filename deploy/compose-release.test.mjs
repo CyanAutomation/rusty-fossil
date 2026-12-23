@@ -19,8 +19,8 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const bundleDirectory = join(repositoryRoot, "deploy/compose/v1.0.4");
-const bundleArchive = join(repositoryRoot, "deploy/compose/releases/rusty-fossil-compose-v1.0.4.tar.gz");
+const bundleDirectory = join(repositoryRoot, "deploy/compose/v1.0.5");
+const bundleArchive = join(repositoryRoot, "deploy/compose/releases/rusty-fossil-compose-v1.0.5.tar.gz");
 const releaseScript = join(bundleDirectory, "fossil-release.sh");
 
 function relativeFiles(root, prefix = "") {
@@ -337,11 +337,17 @@ test("bundle Compose pins both images, pauses Queue, disables execution, and con
   }
 });
 
+test("the published runtime image build uses default Cargo features", () => {
+  const dockerfile = readFileSync(join(repositoryRoot, "Dockerfile"), "utf8");
+  assert.match(dockerfile, /cargo build --locked --release --workspace/);
+  assert.doesNotMatch(dockerfile, /--features\s/);
+});
+
 test("the single-download release archive exactly matches the versioned bundle", () => {
   const extraction = mkdtempSync(join(tmpdir(), "rusty-fossil-bundle-"));
   try {
     execFileSync("tar", ["-xzf", bundleArchive, "-C", extraction]);
-    const extracted = join(extraction, "v1.0.4");
+    const extracted = join(extraction, "v1.0.5");
     const expected = relativeFiles(bundleDirectory);
     assert.deepEqual(relativeFiles(extracted), expected);
     for (const file of expected) {
@@ -380,32 +386,32 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
     "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
   );
   assert.equal(lock.images.runtime.trustedPiWorkerReference, expectedReference);
-  assert.equal(lock.bundleVersion, "1.0.4");
+  assert.equal(lock.bundleVersion, "1.0.5");
   assert.equal(
     lock.releaseStatus,
-    "candidate_native_arm64_worker_fixture_verified_runtime_dispatch_unverified",
+    "candidate_published_arm64_compose_install_pending",
   );
   assert.equal(
     lock.images.runtime.reference,
-    "cyanautomation/rusty-fossil@sha256:d6471fd605284beb4138ce914f7f4fef15438e4a6714530d9510c2bfdd22bf01",
+    "cyanautomation/rusty-fossil@sha256:ff4850ee37fd9807ca1ce71d54d9f9da6d7339170f8d2ae4157c783c1fe1b96c",
   );
-  assert.equal(lock.images.runtime.sourceCommit, "923ebebcd56431d8ab9116fb82149b503727d479");
+  assert.equal(lock.images.runtime.sourceCommit, "28d5f1dbc00670c94e9c944d2666bf9a62a83540");
   assert.deepEqual(lock.images.runtime.platformDigests, {
-    "linux/amd64": "sha256:02b80d4023dad93102dd94b2eff11de57f9b441c6e2840eea561bb39885ac252",
-    "linux/arm64": "sha256:43342c6359f74ec93a00c1496f242ce6746a29f967aa6b481b5029c06ba9027a",
+    "linux/amd64": "sha256:283629da2708da045f601749b7a5c5b680bae3bb17103c12acffa3d1345950dd",
+    "linux/arm64": "sha256:f6ee9a0303f5c397e54b838a5c4ef08c06d9e919e4e7c84736358a2a4ee29104",
   });
-  assert.equal(lock.releaseEvidence.sourceCommit, "923ebebcd56431d8ab9116fb82149b503727d479");
+  assert.equal(lock.releaseEvidence.sourceCommit, "28d5f1dbc00670c94e9c944d2666bf9a62a83540");
   assert.equal(lock.releaseEvidence.mainRustCi.conclusion, "success");
   assert.equal(lock.releaseEvidence.runtimePublish.conclusion, "success");
   assert.equal(lock.releaseEvidence.runtimePublish.reference, lock.images.runtime.reference);
   assert.equal(
     lock.releaseEvidence.runtimePublish.arm64ChildDigest,
-    "sha256:43342c6359f74ec93a00c1496f242ce6746a29f967aa6b481b5029c06ba9027a",
+    "sha256:f6ee9a0303f5c397e54b838a5c4ef08c06d9e919e4e7c84736358a2a4ee29104",
   );
   assert.equal(lock.releaseEvidence.piWorkerPublish.conclusion, "success");
   assert.equal(lock.releaseEvidence.piWorkerPublish.reference, expectedReference);
-  assert.equal(lock.rollbackBundle.version, "1.0.3");
-  assert.equal(lock.rollbackBundle.path, "../v1.0.3");
+  assert.equal(lock.rollbackBundle.version, "1.0.4");
+  assert.equal(lock.rollbackBundle.path, "../v1.0.4");
   const rollbackBundlePath = resolve(bundleDirectory, lock.rollbackBundle.path);
   assert.equal(existsSync(join(rollbackBundlePath, "compose.yaml")), true);
   assert.equal(existsSync(join(rollbackBundlePath, "release.version")), true);
