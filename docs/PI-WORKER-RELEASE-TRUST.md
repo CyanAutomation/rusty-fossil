@@ -23,3 +23,21 @@ The Pi worker publish [run #18, job 150367728206](https://github.com/CyanAutomat
 The source pin was updated in local commit `3c104f7bc7d90c7498149fc98ae4794192286004` to that exact Pi index. A two-platform runtime candidate was then built with Docker Buildx and pushed as `cyanautomation/rusty-fossil@sha256:85e366cf50b9f130fd6ece0501802d5b085fe960a9ce2c3226fdb4729421f5ae`. The registry index was read back and showed AMD64 and ARM64 manifests plus per-platform BuildKit SLSA provenance attestations; BuildKit metadata records the full source commit, build reference, base-image digests and SPDX 2.3 SBOM. The `deploy/compose/v1.0.2/bundle.lock.json` records this pair and the prior incompatible publish evidence. This runtime candidate was built locally; it has no GitHub Actions release run or GitHub review.
 
 The v1.0.2 candidate keeps Queue intake paused and supervisor execution disabled. Docker Hub publication and successful image checks establish provenance and byte identity, not approval to execute. One separately approved native Linux ARM64 Agentlab fixture run remains the next gate; only after it passes should a separately approved Testacoda workload be prepared from the Soyuz #175 checklist, with publication off. The v1 and v1.0.1 rollback bundle files remain unchanged.
+
+## 22 December 2026 · #81 release pair
+
+Main commit `923ebebcd56431d8ab9116fb82149b503727d479` published the current
+runtime and Pi worker through the main-only workflows. The runtime index is
+`cyanautomation/rusty-fossil@sha256:d6471fd605284beb4138ce914f7f4fef15438e4a6714530d9510c2bfdd22bf01`
+with ARM64 child `sha256:43342c6359f74ec93a00c1496f242ce6746a29f967aa6b481b5029c06ba9027a`.
+The worker index is
+`docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597`
+with ARM64 child `sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45`.
+The exact references are in the compiled source pin and Compose v1.0.4 lock.
+
+The local native ARM64 fixture suite passed with the exact worker index, fake
+Soyuz, mock inference and publication disabled in its acceptance case. Its
+task dispatch used the source-built coordinator and `DockerSupervisor`
+test-support harness; the published runtime/supervisor pair did not dispatch
+the task. Keep that distinction in release status. Queue intake and execution
+remain off in v1.0.4, and released-runtime task qualification remains open.

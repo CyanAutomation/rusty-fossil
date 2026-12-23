@@ -6,7 +6,7 @@
 
 The profile calls `fossil-workspace` to resolve and prepare the trusted repository, stages the fixed prompt and a run-fenced broker token before Docker side effects, attaches the worker to the broker-only network, and uses the existing Pi stream seal and terminal persistence. Trusted host validation permits only this same-line README change: replacing `docs/metrics.md` with `[docs/metrics.md](docs/metrics.md)`. Duplicate Queue delivery cannot start a second launch. The isolated integration uses normal runtime binaries, fake Soyuz and mock inference, and reports one terminal completion, zero publication, and cleanup scoped to its unique test. Commands and results are in the [pilot record](TESTACODA-NORMAL-RUNTIME-PILOT.md).
 
-This local test does not establish deployed host egress, a live Cloudflare request, an Agentlab run, or a published runtime release for the feature. Do not enable the profile on an operational host before the exact merged-runtime/trusted-worker pair passes the separately approved native ARM64 Agentlab exercise and host egress/security gates are reviewed.
+The local test does not establish released-runtime task dispatch, deployed host egress, a live Cloudflare request, or an Agentlab run. The #81 runtime and worker are published and their ARM64 images were pulled and inspected, but the successful local lifecycle suite dispatched through the source-built test-support coordinator and DockerSupervisor. Keep the profile off on operational hosts until released-runtime task execution and host egress/security gates have separate evidence and review.
 
 ## Running the Docker Compose stack as `pi`
 
@@ -93,7 +93,7 @@ The profile integration is complete for this one bounded task, but remains unqua
 
 Remaining gates before a real ARM64 exercise:
 
-1. Publish the runtime from the merged feature commit under the approved release workflow, record its multi-architecture manifest digest, and pair it with the unchanged worker `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86`. The prior v1.0.2 runtime predates this feature and is not the qualification runtime.
+1. The published #81 runtime `cyanautomation/rusty-fossil@sha256:d6471fd605284beb4138ce914f7f4fef15438e4a6714530d9510c2bfdd22bf01` and worker `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597` were pulled and inspected as ARM64. The native local Git fixture suite passed with the exact worker. It did not run the coding task through the published runtime/supervisor pair; keep that as an explicit blocker before calling the pair qualified or requesting an Agentlab run.
 2. Obtain separate approval for the ARM64 Agentlab run, then capture exact runtime/worker digests, source/release identity, startup, immutable checkout, recovery behavior and cleanup evidence.
 3. Verify the deployed Docker socket, service UID/GID, private files, broker CA and host service boundaries. Route intended outbound traffic through the approved Cloudflare One service/port mappings and demonstrate denial of direct, unmapped, private, metadata, host and IPv4/IPv6 bypass destinations.
 4. Review operational Cloudflare logging/retention policy, worker resource and runtime limits, and drain/maintenance behavior before any broader duration or workload is considered.

@@ -19,8 +19,17 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const bundleDirectory = join(repositoryRoot, "deploy/compose/v1.0.3");
+const bundleDirectory = join(repositoryRoot, "deploy/compose/v1.0.4");
+const bundleArchive = join(repositoryRoot, "deploy/compose/releases/rusty-fossil-compose-v1.0.4.tar.gz");
 const releaseScript = join(bundleDirectory, "fossil-release.sh");
+
+function relativeFiles(root, prefix = "") {
+  return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) return relativeFiles(join(root, entry.name), relative);
+    return [relative];
+  }).sort();
+}
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "rusty-fossil-release-"));
@@ -39,6 +48,8 @@ printf '%s\\n' "$*" >> "$DOCKER_CALL_LOG"
 case "$1:$2" in
   compose:version) printf 'Docker Compose version v2.35.1\\n' ;;
   info:--format) printf 'arm64\\n' ;;
+  pull:--platform) exit 0 ;;
+  image:inspect) printf 'linux/arm64\\n' ;;
   compose:*) exit 0 ;;
   *) exit 64 ;;
 esac
@@ -249,7 +260,7 @@ test("install accepts a token file at the runtime's 4096-byte limit", () => {
   }
 });
 
-test("bundle Compose pins the runtime, pauses Queue, disables execution, and confines Docker access", () => {
+test("bundle Compose pins both images, pauses Queue, disables execution, and confines Docker access", () => {
   const f = fixture();
   try {
     const ipc = join(f.root, "ipc-token");
@@ -318,8 +329,26 @@ test("bundle Compose pins the runtime, pauses Queue, disables execution, and con
     assert.match(lock.images.piWorker.reference, /^cyanautomation\/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}$/);
     assert.deepEqual(lock.images.piWorker.platforms, ["linux/amd64", "linux/arm64"]);
     assert.equal(lock.execution.enabled, false);
+    assert.equal(lock.execution.piWorkerPulledAtInstall, true);
+    assert.equal(lock.execution.queueIntake, "paused");
+    assert.equal(lock.execution.supervisorMode, "disabled");
   } finally {
     f.cleanup();
+  }
+});
+
+test("the single-download release archive exactly matches the versioned bundle", () => {
+  const extraction = mkdtempSync(join(tmpdir(), "rusty-fossil-bundle-"));
+  try {
+    execFileSync("tar", ["-xzf", bundleArchive, "-C", extraction]);
+    const extracted = join(extraction, "v1.0.4");
+    const expected = relativeFiles(bundleDirectory);
+    assert.deepEqual(relativeFiles(extracted), expected);
+    for (const file of expected) {
+      assert.deepEqual(readFileSync(join(extracted, file)), readFileSync(join(bundleDirectory, file)));
+    }
+  } finally {
+    rmSync(extraction, { recursive: true, force: true });
   }
 });
 
@@ -331,51 +360,52 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
   const lock = JSON.parse(readFileSync(join(bundleDirectory, "bundle.lock.json"), "utf8"));
   const worker = lock.images.piWorker;
   const expectedReference =
-    "cyanautomation/rusty-fossil-pi-worker@sha256:830ff8c9b552c953d852ca428eab5cc00c124e6d2d2ad95ce2b65dde603ccb86";
+    "cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597";
 
   assert.equal(trustedWorkerImage, `docker.io/${expectedReference}`);
   assert.equal(worker.reference, expectedReference);
-  assert.equal(worker.sourceCommit, "b9814fbf29f47cd1d42127472bab17a8e6f54f48");
+  assert.equal(worker.sourceCommit, "923ebebcd56431d8ab9116fb82149b503727d479");
   assert.equal(
     worker.workflowRun,
-    "https://github.com/CyanAutomation/rusty-fossil/actions/runs/48893963753",
+    "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
   );
   assert.equal(
     worker.workflowJob,
-    "https://github.com/CyanAutomation/rusty-fossil/runs/150367728206",
+    "https://github.com/CyanAutomation/rusty-fossil/runs/158110302537",
   );
-  assert.deepEqual(worker.gitVersions, {
-    "linux/amd64": "2.39.5",
-    "linux/arm64": "2.39.5",
-  });
-  assert.equal(worker.provenance.type, "BuildKit");
-  assert.equal(worker.provenance.mode, "max");
+  assert.equal(worker.provenance, "BuildKit mode=max");
   assert.equal(worker.sbom, true);
-  assert.match(worker.buildRecordArtifact.digest, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(
+    worker.platformDigests["linux/arm64"],
+    "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+  );
   assert.equal(lock.images.runtime.trustedPiWorkerReference, expectedReference);
-  assert.equal(lock.bundleVersion, "1.0.3");
-  assert.equal(lock.releaseStatus, "candidate_pending_agentlab_qualification");
+  assert.equal(lock.bundleVersion, "1.0.4");
+  assert.equal(
+    lock.releaseStatus,
+    "candidate_native_arm64_worker_fixture_verified_runtime_dispatch_unverified",
+  );
   assert.equal(
     lock.images.runtime.reference,
-    "cyanautomation/rusty-fossil@sha256:648fd61f4daa164d49588642b80709c68c458378229da97a9874791302488293",
+    "cyanautomation/rusty-fossil@sha256:d6471fd605284beb4138ce914f7f4fef15438e4a6714530d9510c2bfdd22bf01",
   );
-  assert.equal(lock.images.runtime.sourceCommit, "f00d3b7d12027083327b4aa9dd1cb2695d0a160d");
+  assert.equal(lock.images.runtime.sourceCommit, "923ebebcd56431d8ab9116fb82149b503727d479");
   assert.deepEqual(lock.images.runtime.platformDigests, {
-    "linux/amd64": "sha256:928a28ab1ec1dbd303575192cda4a5c634ece3e9a628e30c20276fa3a52c17e9",
-    "linux/arm64": "sha256:3721518abb29b672df830cd4e94eaa75dd5cca23581355bdb2583236659bb001",
+    "linux/amd64": "sha256:02b80d4023dad93102dd94b2eff11de57f9b441c6e2840eea561bb39885ac252",
+    "linux/arm64": "sha256:43342c6359f74ec93a00c1496f242ce6746a29f967aa6b481b5029c06ba9027a",
   });
-  assert.equal(lock.releaseEvidence.sourceCommit, "f00d3b7d12027083327b4aa9dd1cb2695d0a160d");
+  assert.equal(lock.releaseEvidence.sourceCommit, "923ebebcd56431d8ab9116fb82149b503727d479");
   assert.equal(lock.releaseEvidence.mainRustCi.conclusion, "success");
   assert.equal(lock.releaseEvidence.runtimePublish.conclusion, "success");
   assert.equal(lock.releaseEvidence.runtimePublish.reference, lock.images.runtime.reference);
   assert.equal(
     lock.releaseEvidence.runtimePublish.arm64ChildDigest,
-    "sha256:3721518abb29b672df830cd4e94eaa75dd5cca23581355bdb2583236659bb001",
+    "sha256:43342c6359f74ec93a00c1496f242ce6746a29f967aa6b481b5029c06ba9027a",
   );
   assert.equal(lock.releaseEvidence.piWorkerPublish.conclusion, "success");
   assert.equal(lock.releaseEvidence.piWorkerPublish.reference, expectedReference);
-  assert.equal(lock.rollbackBundle.version, "1.0.2");
-  assert.equal(lock.rollbackBundle.path, "../v1.0.2");
+  assert.equal(lock.rollbackBundle.version, "1.0.3");
+  assert.equal(lock.rollbackBundle.path, "../v1.0.3");
   const rollbackBundlePath = resolve(bundleDirectory, lock.rollbackBundle.path);
   assert.equal(existsSync(join(rollbackBundlePath, "compose.yaml")), true);
   assert.equal(existsSync(join(rollbackBundlePath, "release.version")), true);
@@ -383,19 +413,63 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
   assert.equal(lock.execution.queueIntake, "paused");
   assert.equal(lock.execution.supervisorMode, "disabled");
   assert.deepEqual(lock.images.runtime.platforms, ["linux/amd64", "linux/arm64"]);
-  assert.equal(lock.images.runtime.buildRecord.provenance.type, "BuildKit SLSA provenance");
-  assert.equal(lock.images.runtime.buildRecord.provenance.mode, "max");
-  assert.equal(lock.images.runtime.buildRecord.sbom.format, "SPDX-2.3");
-  assert.equal(worker.sourceCommit, "b9814fbf29f47cd1d42127472bab17a8e6f54f48");
-  assert.equal(lock.baselineEvidence.sourceCommit, "b9814fbf29f47cd1d42127472bab17a8e6f54f48");
-  assert.equal(lock.baselineEvidence.mainRustCi.conclusion, "success");
-  assert.equal(lock.baselineEvidence.runtimePublish.conclusion, "success");
-  assert.equal(lock.baselineEvidence.runtimePublish.compatibleWithSelectedWorker, false);
-  assert.equal(
-    lock.baselineEvidence.runtimePublish.reference,
-    "cyanautomation/rusty-fossil@sha256:9a03f87c60b3b2e42669096c479432d75a31572ac8acf59314dd633076b3573b",
-  );
-  assert.equal(lock.baselineEvidence.piWorkerPublish.reference, expectedReference);
+  assert.equal(lock.images.runtime.provenance, "BuildKit SLSA mode=max");
+  assert.equal(lock.images.runtime.sbom, "SPDX-2.3");
+});
+
+test("install pre-pulls the exact Pi worker for the Docker Engine architecture", () => {
+  const f = fixture();
+  try {
+    const result = runRelease(
+      f,
+      "install",
+      "--soyuz-endpoint",
+      "https://soyuz.example.test",
+      "--worker-id",
+      "test-worker-1",
+      "--credential-file",
+      f.credential,
+    );
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /pinned Pi worker is cached/);
+    const calls = readFileSync(f.log, "utf8");
+    assert.match(
+      calls,
+      /pull --platform linux\/arm64 docker\.io\/cyanautomation\/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597/,
+    );
+    assert.match(calls, /compose .*pull rusty-fossil fossil-supervisord/);
+    assert.match(calls, /compose .*up -d --no-build rusty-fossil fossil-supervisord/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("activation preflight stays read-only and names external gates", () => {
+  const f = fixture();
+  try {
+    const install = runRelease(
+      f,
+      "install",
+      "--soyuz-endpoint",
+      "https://soyuz.example.test",
+      "--worker-id",
+      "test-worker-1",
+      "--credential-file",
+      f.credential,
+    );
+    assert.equal(install.status, 0, install.stderr || install.stdout);
+    const logPath = f.log;
+    const before = readFileSync(logPath, "utf8");
+    const result = runRelease(f, "activation-preflight");
+    assert.equal(result.status, 2, result.stdout || result.stderr);
+    assert.match(result.stdout, /Pinned Pi worker: cached for linux\/arm64/);
+    assert.match(result.stdout, /Queue intake: paused; supervisor execution: disabled/);
+    assert.match(result.stdout, /dedicated Queue, empty backlog, single poller/);
+    const newCalls = readFileSync(logPath, "utf8").slice(before.length);
+    assert.doesNotMatch(newCalls, /compose .*\b(pull|up|restart|down|prune)\b|^pull /m);
+  } finally {
+    f.cleanup();
+  }
 });
 
 test("install rejects a Soyuz URL with an API path before writing host files", () => {
