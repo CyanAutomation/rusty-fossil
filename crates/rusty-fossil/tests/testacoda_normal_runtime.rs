@@ -3,10 +3,22 @@
 #[allow(dead_code)]
 mod support;
 
+#[cfg(feature = "offline-queue-fixture")]
+use axum::extract::State;
+#[cfg(feature = "offline-queue-fixture")]
+use axum::http::{HeaderMap, StatusCode};
+#[cfg(feature = "offline-queue-fixture")]
+use axum::routing::post;
+#[cfg(feature = "offline-queue-fixture")]
+use axum::{Json, Router};
 use base64::Engine as _;
 use fossil_core::contract::SoyuzRunStatus;
+#[cfg(feature = "offline-queue-fixture")]
+use fossil_core::ids::{QueueLeaseId, QueueMessageId};
 use fossil_core::ids::{RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
+#[cfg(feature = "offline-queue-fixture")]
+use fossil_core::queue::{CloudflareAckRequest, CloudflarePullRequest, CloudflarePullResult};
 use fossil_core::queue::{CloudflarePullResponse, CloudflareQueueMessage, PublishMode, TaskMode};
 use fossil_queue::QueueDisposition;
 use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
@@ -18,15 +30,23 @@ use fossil_workspace::{
 };
 use rusty_fossil::coordinator::AuthorizationCoordinator;
 use secrecy::SecretString;
+#[cfg(feature = "offline-queue-fixture")]
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+#[cfg(feature = "offline-queue-fixture")]
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use support::soyuz_simulator::{SoyuzSimulator, SoyuzSimulatorSnapshot};
 use tempfile::TempDir;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+#[cfg(feature = "offline-queue-fixture")]
+use tokio::net::TcpListener;
 use tokio::process::{Child, Command as TokioCommand};
+#[cfg(feature = "offline-queue-fixture")]
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use url::Url;
 use uuid::Uuid;
@@ -236,6 +256,215 @@ impl Harness {
             .unwrap();
         assert!(status.success(), "normal supervisor did not stop cleanly");
     }
+
+    #[cfg(feature = "offline-queue-fixture")]
+    async fn start_controller(&self, queue_origin: &str, queue_token_path: &Path) -> Child {
+        let directory = self._directory.path();
+        let binary = std::env::var_os("FOSSIL_CONTROLLER_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .join("target/debug/rusty-fossil")
+            });
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("rusty-fossil-controller.log"))
+            .unwrap();
+        let mut command = TokioCommand::new(binary);
+        command
+            .env_clear()
+            .env("RUSTY_FOSSIL_ENV", "development")
+            .env("RUSTY_FOSSIL_BIND", "127.0.0.1:0")
+            .env("RUSTY_FOSSIL_STATE_DIR", directory)
+            .env("RUSTY_FOSSIL_LOG_LEVEL", "info")
+            .env("RUSTY_FOSSIL_QUEUE_INTAKE", "controlled")
+            .env("RUSTY_FOSSIL_CONTROLLED_QUEUE_ID", "offline-queue")
+            .env("RUSTY_FOSSIL_TESTACODA_PILOT", "true")
+            .env("RUSTY_FOSSIL_POLL_INTERVAL_SECONDS", "1")
+            .env("RUSTY_FOSSIL_REQUEST_TIMEOUT_SECONDS", "5")
+            .env("RUSTY_FOSSIL_SUPERVISOR_SOCKET", &self.socket_path)
+            .env(
+                "RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE",
+                directory.join("supervisor-ipc-token"),
+            )
+            .env("RUSTY_FOSSIL_OFFLINE_QUEUE_FIXTURE_ORIGIN", queue_origin)
+            .env("CLOUDFLARE_ACCOUNT_ID", "offline-account")
+            .env("CLOUDFLARE_QUEUE_TOKEN_FILE", queue_token_path)
+            .env("CLOUDFLARE_QUEUE_VISIBILITY_TIMEOUT_MS", "10000")
+            .env("SOYUZ_API_ORIGIN", self.simulator.uri())
+            .env("SOYUZ_WORKER_ID", self.worker_id.as_str())
+            .env("SOYUZ_WORKER_API_TOKEN_FILE", directory.join("soyuz-token"))
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .kill_on_drop(true);
+        command
+            .spawn()
+            .expect("start feature-enabled controller process")
+    }
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+#[derive(Default)]
+struct QueueFixtureState {
+    token: String,
+    messages: VecDeque<CloudflareQueueMessage>,
+    pulls: usize,
+    pulled_message_ids: Vec<String>,
+    acknowledged_lease_ids: Vec<String>,
+    invalid_requests: usize,
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+#[derive(Debug, Clone)]
+struct QueueFixtureSnapshot {
+    pulls: usize,
+    pending_messages: usize,
+    pulled_message_ids: Vec<String>,
+    acknowledged_lease_ids: Vec<String>,
+    invalid_requests: usize,
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+struct OfflineQueueFixture {
+    origin: String,
+    state: Arc<StdMutex<QueueFixtureState>>,
+    server: JoinHandle<()>,
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+impl OfflineQueueFixture {
+    async fn start(token: impl Into<String>, message: CloudflareQueueMessage) -> Self {
+        let state = Arc::new(StdMutex::new(QueueFixtureState {
+            token: token.into(),
+            messages: VecDeque::from([message]),
+            ..QueueFixtureState::default()
+        }));
+        let app = Router::new()
+            .route(
+                "/client/v4/accounts/offline-account/queues/offline-queue/messages/pull",
+                post(offline_queue_pull),
+            )
+            .route(
+                "/client/v4/accounts/offline-account/queues/offline-queue/messages/ack",
+                post(offline_queue_ack),
+            )
+            .with_state(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            origin: format!("http://{address}/client/v4"),
+            state,
+            server,
+        }
+    }
+
+    fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    fn enqueue(&self, message: CloudflareQueueMessage) {
+        self.state.lock().unwrap().messages.push_back(message);
+    }
+
+    fn snapshot(&self) -> QueueFixtureSnapshot {
+        let state = self.state.lock().unwrap();
+        QueueFixtureSnapshot {
+            pulls: state.pulls,
+            pending_messages: state.messages.len(),
+            pulled_message_ids: state.pulled_message_ids.clone(),
+            acknowledged_lease_ids: state.acknowledged_lease_ids.clone(),
+            invalid_requests: state.invalid_requests,
+        }
+    }
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+impl Drop for OfflineQueueFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+async fn offline_queue_pull(
+    State(state): State<Arc<StdMutex<QueueFixtureState>>>,
+    headers: HeaderMap,
+    Json(request): Json<CloudflarePullRequest>,
+) -> (StatusCode, Json<CloudflarePullResponse>) {
+    let mut state = state.lock().unwrap();
+    if !offline_queue_authorized(&headers, &state.token)
+        || request.batch_size != 1
+        || request.visibility_timeout_ms != 10_000
+    {
+        state.invalid_requests += 1;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CloudflarePullResponse {
+                success: false,
+                result: None,
+            }),
+        );
+    }
+    state.pulls += 1;
+    let message = state.messages.pop_front();
+    if let Some(message) = message.as_ref() {
+        state.pulled_message_ids.push(message.id.to_string());
+    }
+    let backlog_count = state.messages.len() as u64;
+    (
+        StatusCode::OK,
+        Json(CloudflarePullResponse {
+            success: true,
+            result: Some(CloudflarePullResult {
+                message_backlog_count: Some(backlog_count),
+                messages: message.into_iter().collect(),
+            }),
+        }),
+    )
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+async fn offline_queue_ack(
+    State(state): State<Arc<StdMutex<QueueFixtureState>>>,
+    headers: HeaderMap,
+    Json(request): Json<CloudflareAckRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut state = state.lock().unwrap();
+    if !offline_queue_authorized(&headers, &state.token) {
+        state.invalid_requests += 1;
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"success": false})),
+        );
+    }
+    let ack_count = request.acks.len() as u64;
+    let retry_count = request.retries.len() as u64;
+    state
+        .acknowledged_lease_ids
+        .extend(request.acks.iter().map(|item| item.lease_id.to_string()));
+    if ack_count + retry_count == 0 {
+        state.invalid_requests += 1;
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "success": true,
+            "result": {"ackCount": ack_count, "retryCount": retry_count}
+        })),
+    )
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+fn offline_queue_authorized(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == format!("Bearer {token}"))
 }
 
 fn queue_message(repository: &str) -> CloudflareQueueMessage {
@@ -531,6 +760,232 @@ async fn normal_runtime_completes_one_exact_testacoda_edit_and_replay_cannot_dup
     );
 
     harness.stop_supervisor(&mut supervisor).await;
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+#[tokio::test]
+#[ignore = "requires a feature-enabled controller, Docker Engine, the published supervisor binary and pinned Pi worker image"]
+async fn offline_controller_restart_replay_acks_without_a_second_worker_launch() {
+    let message = queue_message(TESTACODA_REPOSITORY_URL);
+    let harness = Harness::new(message.clone(), true).await;
+    let mut supervisor = harness
+        .start_supervisor(
+            "testacoda_pilot",
+            Some(fossil_storage::trusted_pi_worker_image()),
+        )
+        .await;
+    let queue_token = format!("offline-queue-fixture-{}", Uuid::now_v7());
+    let queue_token_path = harness._directory.path().join("queue-token");
+    write_private_file(&queue_token_path, &queue_token);
+    let queue = OfflineQueueFixture::start(queue_token.clone(), message.clone()).await;
+    let mut controller = harness
+        .start_controller(queue.origin(), &queue_token_path)
+        .await;
+
+    wait_for_queue_fixture_pulls(&queue, 1).await;
+    let launch = harness
+        .wait_for_launch_state(ContainerLaunchState::ContainerRunning)
+        .await;
+    assert_eq!(launch.workload_kind, WorkloadKind::PiCodingV1);
+    assert_eq!(
+        launch.image_identity.as_deref(),
+        Some(fossil_storage::trusted_pi_worker_image())
+    );
+    assert_eq!(
+        launch.repository_url.as_deref(),
+        Some(TESTACODA_REPOSITORY_URL)
+    );
+    assert_eq!(launch.authorized_git_ref.as_deref(), Some("main"));
+    let resolved_commit = launch
+        .resolved_commit
+        .as_deref()
+        .expect("the published supervisor records the resolved Testacoda commit");
+    assert!(
+        resolved_commit.len() == 40 && resolved_commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    );
+
+    let descriptor = harness
+        .store
+        .execution_descriptor(harness.run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(descriptor.request.publish_mode, PublishMode::None);
+    assert_eq!(
+        descriptor.request.task_prompt.as_deref(),
+        Some(TESTACODA_TASK_PROMPT)
+    );
+
+    let workspace_root = harness._directory.path().join("workspaces");
+    let identity = WorkspaceIdentity::parse(launch.workspace_identity.as_deref().unwrap()).unwrap();
+    let policy = RepositoryPolicy::new(&workspace_root, [TESTACODA_REPOSITORY_URL]).unwrap();
+    let expected_readme = fs::read(required_env("FOSSIL_PI_PILOT_EXPECTED_README_FILE")).unwrap();
+    assert!(
+        std::str::from_utf8(&expected_readme)
+            .unwrap()
+            .contains(TESTACODA_README_NEW_LINE)
+    );
+    wait_for_exact_readme(
+        &policy,
+        &identity,
+        resolved_commit,
+        ExpectedReadme {
+            base_blob: &required_env("FOSSIL_PI_PILOT_BASE_README_BLOB"),
+            contents: &expected_readme,
+        },
+        &harness.store,
+        harness.run_id,
+        launch.container_id.as_deref().unwrap(),
+    )
+    .await;
+    wait_for_mock_provider_requests(2).await;
+    let completed = harness
+        .wait_for_launch_state(ContainerLaunchState::CleanupCompleted)
+        .await;
+    assert_eq!(completed.container_id, launch.container_id);
+    assert_eq!(harness.store.execution_slot_owner().unwrap(), None);
+    assert_eq!(
+        harness
+            .store
+            .get_run(harness.run_id)
+            .unwrap()
+            .lifecycle_state,
+        LocalLifecycleState::ExecutionTerminal
+    );
+    let first_queue_snapshot = wait_for_queue_fixture_acks(&queue, 1).await;
+    assert_eq!(first_queue_snapshot.acknowledged_lease_ids.len(), 1);
+    let first_canonical = snapshot(&harness).await;
+    assert_eq!(first_canonical.callback_count("claim"), 1);
+    assert_eq!(first_canonical.callback_count("started"), 1);
+    assert_eq!(first_canonical.callback_count("completed"), 1);
+    assert_eq!(first_canonical.callback_count("failed"), 0);
+    assert_eq!(first_canonical.callback_count("cancelled"), 0);
+    assert_eq!(first_canonical.request_count("publication-manifests"), 0);
+    assert_eq!(first_canonical.request_count("publication-intents"), 0);
+    assert_eq!(first_canonical.publication_evidence_count, 0);
+
+    stop_controller(&mut controller).await;
+    let mut duplicate = message;
+    duplicate.id = QueueMessageId::parse(format!("offline-duplicate-{}", Uuid::now_v7())).unwrap();
+    duplicate.lease_id = QueueLeaseId::parse(format!("offline-lease-{}", Uuid::now_v7())).unwrap();
+    queue.enqueue(duplicate);
+
+    let mut restarted_controller = harness
+        .start_controller(queue.origin(), &queue_token_path)
+        .await;
+    let final_queue_snapshot = wait_for_queue_fixture_acks(&queue, 2).await;
+    stop_controller(&mut restarted_controller).await;
+    assert!(final_queue_snapshot.pulls >= 2);
+    assert_eq!(final_queue_snapshot.pulled_message_ids.len(), 2);
+    assert_ne!(
+        final_queue_snapshot.pulled_message_ids[0],
+        final_queue_snapshot.pulled_message_ids[1]
+    );
+    assert_eq!(final_queue_snapshot.acknowledged_lease_ids.len(), 2);
+    assert_eq!(final_queue_snapshot.pending_messages, 0);
+    assert_eq!(final_queue_snapshot.invalid_requests, 0);
+
+    let replay_launch = harness
+        .store
+        .container_launch(harness.run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay_launch.container_id, launch.container_id);
+    assert_eq!(replay_launch.container_name, launch.container_name);
+    assert_eq!(replay_launch.state, ContainerLaunchState::CleanupCompleted);
+    let final_canonical = snapshot(&harness).await;
+    assert_eq!(final_canonical.callback_count("claim"), 1);
+    assert_eq!(final_canonical.callback_count("started"), 1);
+    assert_eq!(final_canonical.callback_count("completed"), 1);
+    assert_eq!(final_canonical.callback_count("failed"), 0);
+    assert_eq!(final_canonical.callback_count("cancelled"), 0);
+    assert_eq!(final_canonical.request_count("publication-manifests"), 0);
+    assert_eq!(final_canonical.request_count("publication-intents"), 0);
+    assert_eq!(final_canonical.publication_evidence_count, 0);
+    assert_eq!(final_canonical.eligible_publication_intent_count(), 0);
+
+    let controller_logs = fs::read_to_string(
+        harness
+            ._directory
+            .path()
+            .join("rusty-fossil-controller.log"),
+    )
+    .unwrap();
+    assert_eq!(controller_logs.matches("message_pulled").count(), 2);
+    assert_eq!(controller_logs.matches("processing_disposition").count(), 2);
+    assert_eq!(controller_logs.matches("message_acknowledged").count(), 2);
+    assert!(!controller_logs.contains(&queue_token));
+    assert!(!controller_logs.contains(TESTACODA_TASK_PROMPT));
+
+    let token_path = workspace_root.join(format!("{}.gateway-token", identity.as_str()));
+    assert!(!workspace_root.join(identity.as_str()).exists());
+    assert!(!policy.prompt_path(&identity).exists());
+    assert!(!token_path.exists());
+    assert!(
+        Command::new("docker")
+            .args([
+                "logs",
+                &required_env("FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID")
+            ])
+            .output()
+            .is_ok_and(|output| {
+                let logs = String::from_utf8_lossy(&output.stdout);
+                output.status.success() && logs.matches("mock-provider: accepted").count() == 2
+            }),
+        "the replay must not make another inference request"
+    );
+    harness.stop_supervisor(&mut supervisor).await;
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+async fn wait_for_queue_fixture_pulls(queue: &OfflineQueueFixture, expected: usize) {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let snapshot = queue.snapshot();
+            if snapshot.pulled_message_ids.len() >= expected {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("controller did not pull the offline Queue message");
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+async fn wait_for_queue_fixture_acks(
+    queue: &OfflineQueueFixture,
+    expected: usize,
+) -> QueueFixtureSnapshot {
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let snapshot = queue.snapshot();
+            if snapshot.acknowledged_lease_ids.len() >= expected {
+                return snapshot;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("controller did not confirm the expected offline Queue ACK count")
+}
+
+#[cfg(feature = "offline-queue-fixture")]
+async fn stop_controller(controller: &mut Child) {
+    if controller.try_wait().unwrap().is_some() {
+        panic!("controller exited before the fixture requested its restart");
+    }
+    let pid = controller.id().expect("controller process has a PID");
+    let status = TokioCommand::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await
+        .expect("send SIGTERM to the completed controller process");
+    assert!(status.success());
+    let status = timeout(Duration::from_secs(10), controller.wait())
+        .await
+        .expect("controller did not stop after SIGTERM")
+        .unwrap();
+    assert!(status.success(), "controller did not shut down cleanly");
 }
 
 #[tokio::test]

@@ -84,6 +84,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let queue_config = config
                     .cloudflare_queue_config()?
                     .expect("controlled mode validates complete Queue configuration");
+                #[cfg(feature = "offline-queue-fixture")]
+                let queue_config = match std::env::var("RUSTY_FOSSIL_OFFLINE_QUEUE_FIXTURE_ORIGIN")
+                {
+                    Ok(origin) => {
+                        tracing::warn!(
+                            queue_transport = "offline_fixture",
+                            "offline Queue transport fixture is enabled"
+                        );
+                        queue_config.with_offline_fixture_origin(origin)?
+                    }
+                    Err(std::env::VarError::NotPresent) => queue_config,
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        return Err(
+                            "RUSTY_FOSSIL_OFFLINE_QUEUE_FIXTURE_ORIGIN must be valid UTF-8".into(),
+                        );
+                    }
+                };
                 let queue = CloudflareQueueClient::new(queue_config)?;
                 runtime_status.queue_intake_active = true;
                 let queue_runtime = Arc::clone(&coordinator);

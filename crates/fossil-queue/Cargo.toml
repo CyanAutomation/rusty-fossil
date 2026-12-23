@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+offline-queue-fixture = []
+
 [dependencies]
 fossil-core.workspace = true
 reqwest.workspace = true
