@@ -400,7 +400,7 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
   assert.equal(lock.bundleVersion, "1.0.6");
   assert.equal(
     lock.releaseStatus,
-    "candidate_published_arm64_install_pending_execution_disabled",
+    "candidate_published_arm64_compose_install_verified_execution_disabled",
   );
   assert.equal(
     lock.images.runtime.reference,
@@ -442,8 +442,17 @@ test("the runtime trusts the exact Git-verified Pi image recorded by the release
     lock.releaseEvidence.piWorkerPublish.amd64ChildDigest,
     lock.images.piWorker.platformDigests["linux/amd64"],
   );
-  assert.equal(lock.releaseEvidence.agentlabComposeInstall, undefined);
-  assert.match(lock.knownExecutionBlockers.join("\n"), /fresh isolated Agentlab Compose installation using v1\.0\.6 is pending/);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.result, "passed");
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.platform, "linux/arm64");
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.runtimeReference, lock.images.runtime.reference);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.piWorkerReference, expectedReference);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.health, "ok");
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.ready, true);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.executionReady, false);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.queueIntakeActive, false);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.supervisorRestarts, 0);
+  assert.equal(lock.releaseEvidence.agentlabComposeInstall.workerLaunches, 0);
+  assert.match(lock.knownExecutionBlockers.join("\n"), /Cloudflare Queue qualification remains pending separate approval/);
   assert.equal(lock.rollbackBundle.version, "1.0.5");
   assert.equal(lock.rollbackBundle.path, "../v1.0.5");
   const rollbackBundlePath = resolve(bundleDirectory, lock.rollbackBundle.path);
