@@ -134,7 +134,7 @@ test("the compiled Pi approval matches the reviewed Docker Hub worker artifact",
     "utf8",
   );
   const inventory = JSON.parse(
-    readFileSync(new URL("../../deploy/compose/v1.0.2/bundle.lock.json", import.meta.url), "utf8"),
+    readFileSync(new URL("../../deploy/compose/v1.0.4/bundle.lock.json", import.meta.url), "utf8"),
   );
   const worker = inventory.images.piWorker;
   const publish = release.jobs["publish-worker"].steps.find(step => step.id === "meta");
@@ -142,10 +142,10 @@ test("the compiled Pi approval matches the reviewed Docker Hub worker artifact",
   assert.match(sourcePin, /^docker\.io\/cyanautomation\/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}\n$/);
   assert.equal(sourcePin, `docker.io/${worker.reference}\n`);
   assert.equal(worker.publishedRepository, repository);
-  assert.equal(worker.sourceCommit, "b9814fbf29f47cd1d42127472bab17a8e6f54f48");
-  assert.equal(inventory.images.runtime.sourceCommit, "3c104f7bc7d90c7498149fc98ae4794192286004");
+  assert.equal(worker.sourceCommit, "923ebebcd56431d8ab9116fb82149b503727d479");
+  assert.equal(inventory.images.runtime.sourceCommit, "923ebebcd56431d8ab9116fb82149b503727d479");
   assert.deepEqual(worker.platforms, ["linux/amd64", "linux/arm64"]);
-  assert.equal(worker.executionEnabled, false, "v1.0.2 remains a workerless, execution-gated candidate");
+  assert.equal(worker.executionEnabled, false, "v1.0.4 remains an execution-gated candidate");
 });
 
 

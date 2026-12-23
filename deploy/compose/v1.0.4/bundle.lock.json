@@ -26,6 +26,7 @@
     },
     "piWorker": {
       "reference": "cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "publishedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
       "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
       "platforms": ["linux/amd64", "linux/arm64"],
       "platformDigests": {
