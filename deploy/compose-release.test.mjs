@@ -337,6 +337,10 @@ test("bundle Compose pins both images, pauses Queue, disables execution, and con
   }
 });
 
+test("the versioned release helper is executable", () => {
+  assert.notEqual(statSync(releaseScript).mode & 0o111, 0, "the documented ./fossil-release.sh command must run after extraction");
+});
+
 test("the published runtime image build uses default Cargo features", () => {
   const dockerfile = readFileSync(join(repositoryRoot, "Dockerfile"), "utf8");
   assert.match(dockerfile, /cargo build --locked --release --workspace/);
