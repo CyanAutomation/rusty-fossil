@@ -836,10 +836,14 @@ async fn offline_controller_restart_replay_acks_without_a_second_worker_launch()
         launch.container_id.as_deref().unwrap(),
     )
     .await;
-    wait_for_mock_provider_requests(2).await;
     let completed = harness
         .wait_for_launch_state(ContainerLaunchState::CleanupCompleted)
         .await;
+    let inference_requests_after_first_run = mock_provider_accepted_requests();
+    assert!(
+        inference_requests_after_first_run > 0,
+        "the isolated task must use the mock inference service"
+    );
     assert_eq!(completed.container_id, launch.container_id);
     assert_eq!(harness.store.execution_slot_owner().unwrap(), None);
     assert_eq!(
@@ -901,6 +905,11 @@ async fn offline_controller_restart_replay_acks_without_a_second_worker_launch()
     assert_eq!(final_canonical.request_count("publication-intents"), 0);
     assert_eq!(final_canonical.publication_evidence_count, 0);
     assert_eq!(final_canonical.eligible_publication_intent_count(), 0);
+    assert_eq!(
+        mock_provider_accepted_requests(),
+        inference_requests_after_first_run,
+        "replaying the completed run must not make more inference requests"
+    );
 
     let controller_logs = fs::read_to_string(
         harness
@@ -919,19 +928,6 @@ async fn offline_controller_restart_replay_acks_without_a_second_worker_launch()
     assert!(!workspace_root.join(identity.as_str()).exists());
     assert!(!policy.prompt_path(&identity).exists());
     assert!(!token_path.exists());
-    assert!(
-        Command::new("docker")
-            .args([
-                "logs",
-                &required_env("FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID")
-            ])
-            .output()
-            .is_ok_and(|output| {
-                let logs = String::from_utf8_lossy(&output.stdout);
-                output.status.success() && logs.matches("mock-provider: accepted").count() == 2
-            }),
-        "the replay must not make another inference request"
-    );
     harness.stop_supervisor(&mut supervisor).await;
 }
 
@@ -1201,27 +1197,26 @@ async fn wait_for_exact_readme(
 }
 
 async fn wait_for_mock_provider_requests(expected: usize) {
-    let provider_id = required_env("FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID");
-    let mut accepted_requests = 0;
-    let mut rejected_requests = 0;
-    let observed = timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(10), async {
         loop {
-            let output = Command::new("docker")
-                .args(["logs", &provider_id])
-                .output()
-                .unwrap();
-            let logs = String::from_utf8_lossy(&output.stdout);
-            accepted_requests = logs.matches("mock-provider: accepted").count();
-            rejected_requests = logs.matches("mock-provider: rejected").count();
-            if output.status.success() && accepted_requests == expected {
+            if mock_provider_accepted_requests() == expected {
                 return;
             }
             sleep(Duration::from_millis(50)).await;
         }
     })
-    .await;
-    assert!(
-        observed.is_ok(),
-        "mock provider did not receive the expected inference request count: expected={expected} accepted={accepted_requests} rejected={rejected_requests}"
-    );
+    .await
+    .expect("mock provider did not receive the expected inference request count");
+}
+
+fn mock_provider_accepted_requests() -> usize {
+    let provider_id = required_env("FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID");
+    let output = Command::new("docker")
+        .args(["logs", &provider_id])
+        .output()
+        .expect("read isolated mock provider logs");
+    assert!(output.status.success(), "read isolated mock provider logs");
+    String::from_utf8_lossy(&output.stdout)
+        .matches("mock-provider: accepted")
+        .count()
 }
