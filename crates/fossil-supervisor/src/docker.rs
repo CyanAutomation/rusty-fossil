@@ -1046,6 +1046,37 @@ pub(crate) fn classify_status(
 mod tests {
     use super::*;
 
+    fn valid_testacoda_pilot() -> (tempfile::TempDir, TestacodaPilotRuntime) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let gateway_ca_certificate = directory.path().join("gateway-ca.pem");
+        std::fs::write(&gateway_ca_certificate, b"test gateway CA").unwrap();
+        std::fs::set_permissions(
+            &gateway_ca_certificate,
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        let pilot = TestacodaPilotRuntime {
+            workspace_root: directory.path().to_path_buf(),
+            worker_network: "rusty-fossil-pi-worker-internal".to_owned(),
+            gateway_ca_certificate,
+            gateway_signing_key: SecretString::from("a".repeat(64)),
+            model: "gateway/disposable-test-model".to_owned(),
+        };
+        (directory, pilot)
+    }
+
+    fn testacoda_pilot_error(pilot: TestacodaPilotRuntime) -> DockerConfigError {
+        DockerRuntimeConfig::with_testacoda_pilot(
+            fossil_storage::trusted_pi_worker_image().to_owned(),
+            "/var/run/docker.sock",
+            SupervisorLimits::default(),
+            pilot,
+        )
+        .unwrap_err()
+    }
+
     #[test]
     fn timeout_and_cancellation_require_a_durable_supervisor_stop_intent() {
         assert_eq!(
@@ -1169,6 +1200,50 @@ mod tests {
             )
             .unwrap_err(),
             DockerConfigError::InvalidTestacodaPilot
+        );
+    }
+
+    #[test]
+    fn normal_pilot_reports_invalid_worker_network_with_specific_code() {
+        let (_directory, mut pilot) = valid_testacoda_pilot();
+        pilot.worker_network = "invalid/network".to_owned();
+
+        assert_eq!(
+            testacoda_pilot_error(pilot),
+            DockerConfigError::InvalidTestacodaPilotWorkerNetwork
+        );
+    }
+
+    #[test]
+    fn normal_pilot_reports_invalid_model_with_specific_code() {
+        let (_directory, mut pilot) = valid_testacoda_pilot();
+        pilot.model = "model name with spaces".to_owned();
+
+        assert_eq!(
+            testacoda_pilot_error(pilot),
+            DockerConfigError::InvalidTestacodaPilotModel
+        );
+    }
+
+    #[test]
+    fn normal_pilot_reports_invalid_signing_key_with_specific_code() {
+        let (_directory, mut pilot) = valid_testacoda_pilot();
+        pilot.gateway_signing_key = SecretString::from("short".to_owned());
+
+        assert_eq!(
+            testacoda_pilot_error(pilot),
+            DockerConfigError::InvalidTestacodaPilotSigningKey
+        );
+    }
+
+    #[test]
+    fn normal_pilot_reports_invalid_workspace_with_specific_code() {
+        let (directory, mut pilot) = valid_testacoda_pilot();
+        pilot.workspace_root = directory.path().join("missing-workspaces");
+
+        assert_eq!(
+            testacoda_pilot_error(pilot),
+            DockerConfigError::InvalidTestacodaPilotWorkspace
         );
     }
 
