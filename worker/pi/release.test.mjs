@@ -134,7 +134,7 @@ test("the compiled Pi approval matches the reviewed Docker Hub worker artifact",
     "utf8",
   );
   const inventory = JSON.parse(
-    readFileSync(new URL("../../deploy/compose/v1.0.4/bundle.lock.json", import.meta.url), "utf8"),
+    readFileSync(new URL("../../deploy/compose/v1.0.5/bundle.lock.json", import.meta.url), "utf8"),
   );
   const worker = inventory.images.piWorker;
   const publish = release.jobs["publish-worker"].steps.find(step => step.id === "meta");
@@ -143,9 +143,9 @@ test("the compiled Pi approval matches the reviewed Docker Hub worker artifact",
   assert.equal(sourcePin, `docker.io/${worker.reference}\n`);
   assert.equal(worker.publishedRepository, repository);
   assert.equal(worker.sourceCommit, "923ebebcd56431d8ab9116fb82149b503727d479");
-  assert.equal(inventory.images.runtime.sourceCommit, "923ebebcd56431d8ab9116fb82149b503727d479");
+  assert.equal(inventory.images.runtime.sourceCommit, "28d5f1dbc00670c94e9c944d2666bf9a62a83540");
   assert.deepEqual(worker.platforms, ["linux/amd64", "linux/arm64"]);
-  assert.equal(worker.executionEnabled, false, "v1.0.4 remains an execution-gated candidate");
+  assert.equal(worker.executionEnabled, false, "v1.0.5 remains an execution-gated candidate");
 });
 
 
