@@ -55,7 +55,7 @@ The first harness attempt failed during linking because `/tmp` was a full 1.9 Gi
 
 ## Remaining qualification gaps
 
-The task-lifecycle test ran the coordinator integration harness built from the merged source; the published `rusty-fossil` controller binary received only the disabled diagnostics smoke above. No persistent deployment, controller/worker process-restart recovery, or live Queue/Soyuz intake was tested. No live inference/provider call, Testacoda GitHub write, publication, or deployment occurred. Cloudflare One egress enforcement and direct-route denial, deployed Docker socket and UID/GID boundaries, and production credential provisioning remain unverified. Do not enable this profile on a host or perform a real Testacoda task until those operational boundaries have separate review and approval.
+The task-lifecycle test ran the coordinator integration harness built from the merged source; the published `rusty-fossil` controller binary received only the disabled diagnostics smoke above. No persistent deployment, controller/worker process-restart recovery, or live Queue/Soyuz intake was tested. No live inference/provider call, Testacoda GitHub write, publication, or deployment occurred. At this historical test stage, target-host worker confinement/direct-route denial, deployed Docker socket and UID/GID boundaries, and production credential provisioning were unverified. The current network decision is [ADR 0015](DECISIONS/0015-cloudflared-egress-path.md). Do not enable this profile on a host or perform a real Testacoda task until those operational boundaries have separate review and approval.
 
 ## #81 release pair and native ARM64 local fixture · 22 December 2026
 

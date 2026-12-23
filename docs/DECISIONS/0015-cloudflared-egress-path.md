@@ -1,26 +1,25 @@
-# ADR 0015: Use a per-host Cloudflare connector for approved egress
+# ADR 0015: Trusted-LAN deployment and broker-only worker egress
 
-**Status:** Accepted intent; runtime routing and policy are not yet implemented or verified
+**Status:** Accepted — revised 23 December 2026; supersedes the former Cloudflare-managed egress decision. Runtime enforcement remains subject to target-host qualification.
 
 ## Context
 
-Rusty-Fossil controller, supervisor, repository preparation, and broker services need outbound access to a small set of approved services. The project should not implement or maintain host operating-system firewall rules. The deployment intent is to run one `cloudflared` container per host and control permitted egress with explicit service and port mappings in Cloudflare.
+Rusty-Fossil runs on a known, operator-managed Docker host on a trusted LAN behind standard LAN firewalls. The controller, supervisor, repository preparation and inference broker require outbound connectivity to perform their assigned duties. Disposable coding workers execute untrusted repository code and prompts, so they must have a different network boundary from trusted components.
 
-Cloudflare Tunnel's ordinary published-application routes map a public hostname to a local origin service. They do not automatically proxy server-initiated requests from that service. Cloudflare documents a separate egress-through-Tunnel path: connect the private network with `cloudflared`, add public hostname routes for approved destinations, route the initial-resolved IPs and private network through Cloudflare One, and apply Gateway network policies. See [Tunnel routing](https://developers.cloudflare.com/tunnel/concepts/routing/), [Egress through Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/traffic-controls/egress-policies/egress-cloudflared/), and [Gateway proxying](https://developers.cloudflare.com/cloudflare-one/traffic-controls/proxy/).
+The earlier proposal to route host traffic through Cloudflare One is withdrawn. The filename and ADR number are retained for stable links and Git history.
 
 ## Decision
 
-- The deployment provides one operator-managed `cloudflared` container per host as the Cloudflare connector.
-- Cloudflare configuration maps each approved destination service and port explicitly. Do not use catch-all or wildcard destinations for Rusty-Fossil runtime traffic.
-- The host's outbound service traffic must be routed through the configured Cloudflare One egress path and Gateway policy. A route that merely publishes a local application is not an egress policy.
-- The controller and supervisor may reach only their reviewed service/port mappings. Repository preparation may reach only the approved Git origin. A Pi worker may reach only the local broker; the broker uses its own approved upstream mapping.
-- Unmapped destinations, alternate IPv4/IPv6 routes, direct DNS resolution, metadata services, Docker Engine, SSH, supervisor IPC, and host administration must not become reachable through a direct fallback.
-- Rusty-Fossil does not implement a host firewall ruleset. The Cloudflare connector, routes, policies, and any host traffic-steering configuration are operator-managed infrastructure.
+- Use the host's ordinary LAN routing and existing operator-managed firewall. No WARP, Cloudflare One, Gateway egress policy, per-host `cloudflared` connector, or Tunnel traffic steering is required, provisioned, or part of Rusty-Fossil qualification.
+- No internet-initiated inbound access to Rusty-Fossil is required. Keep diagnostics on host loopback; use existing trusted administrative access. Do not expose Docker Engine, SSH, supervisor IPC, or administrative services to the internet or disposable worker network.
+- Trusted controller, supervisor, repository-preparation and broker components may make outbound HTTPS connections for their approved duties (Soyuz, the dedicated Queue, approved Git origin and configured inference upstream as applicable). Enforce application-level endpoint and credential restrictions; a normal Compose egress bridge is not a destination allowlist. Do not claim the LAN firewall provides per-component destination filtering unless independently evidenced.
+- The disposable Pi worker may reach only its run-scoped local broker on the isolated worker network. It must not join an egress network, have direct LAN/host/internet/metadata connectivity, or gain access to external DNS, Docker Engine, SSH, supervisor IPC, reusable credentials or other workloads as a bypass. Only the supervisor receives the Docker socket; the broker retains reusable inference credentials.
+- Rusty-Fossil does not install or manage host firewalls, routing agents, or network infrastructure. Existing operator-managed LAN controls and container isolation remain distinct responsibilities. Cloudflare Queues, Workers and AI Gateway used as application services are unaffected.
 
 ## Consequences and verification
 
-The current Compose egress bridges are scaffolding and allow direct outbound connectivity. They are not yet connected to or constrained by the per-host Cloudflare egress path. Keep Pi execution disabled until that path is configured and tested.
+Ordinary outbound access from trusted components is expected. A healthy controller or supervisor, or a Compose network marked internal, is not proof that the worker is confined. Keep Queue intake paused and coding execution disabled until the approved target-host checks pass.
 
-Before enabling coding execution, verify from each relevant service network that an explicitly mapped destination and port succeeds through Cloudflare, while unmapped destinations, direct public access, IPv4/IPv6 bypasses, metadata, Docker Engine, and administrative services fail. Confirm Gateway and Tunnel logs show the approved path. Repeat the checks after connector restart and host reboot. Do not treat a healthy Tunnel or a published hostname route as proof that runtime egress is filtered.
+Use an isolated test-only Compose project, exact reviewed image pins, fresh scoped state and dedicated Queue credentials mounted only into the controller. Verify the worker can reach its mock broker and cannot connect to host services (including the bridge gateway), LAN, internet, metadata, Docker or administrative endpoints. Check IPv4 and IPv6 where present, DNS and alternate routes for bypass; verify no worker port is published and no Docker socket or reusable credentials are mounted into it. Record positive and negative probes, and recheck after restart or relevant topology changes. Verify trusted component connectivity only to the extent needed by the approved test; no Cloudflare routing or Gateway logs are required.
 
-No host firewall changes, Cloudflare account changes, deployment, or production Queue activity are authorized by this decision. See [Phase 2C-A operations](../PHASE-2C-A-OPERATIONS.md) for the rollout gate.
+After those boundaries pass, a separately approved, dedicated Queue qualification may run one bounded workload with fake Soyuz, mocked inference, publication disabled and scoped cleanup. Real Soyuz/Senku and publication remain separate approval gates. Do not change existing projects, versioned release bundles, host networking or Cloudflare settings as part of this decision. See [Phase 2C-A operations](../PHASE-2C-A-OPERATIONS.md) for rollout context.
