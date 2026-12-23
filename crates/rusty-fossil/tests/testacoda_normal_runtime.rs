@@ -1202,21 +1202,26 @@ async fn wait_for_exact_readme(
 
 async fn wait_for_mock_provider_requests(expected: usize) {
     let provider_id = required_env("FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID");
-    timeout(Duration::from_secs(10), async {
+    let mut accepted_requests = 0;
+    let mut rejected_requests = 0;
+    let observed = timeout(Duration::from_secs(10), async {
         loop {
             let output = Command::new("docker")
                 .args(["logs", &provider_id])
                 .output()
                 .unwrap();
             let logs = String::from_utf8_lossy(&output.stdout);
-            if output.status.success()
-                && logs.matches("mock-provider: accepted").count() == expected
-            {
+            accepted_requests = logs.matches("mock-provider: accepted").count();
+            rejected_requests = logs.matches("mock-provider: rejected").count();
+            if output.status.success() && accepted_requests == expected {
                 return;
             }
             sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .expect("mock provider did not receive the expected inference request count");
+    .await;
+    assert!(
+        observed.is_ok(),
+        "mock provider did not receive the expected inference request count: expected={expected} accepted={accepted_requests} rejected={rejected_requests}"
+    );
 }
