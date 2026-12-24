@@ -63,7 +63,7 @@ services:
       FOSSIL_SUPERVISOR_PI_WORKER_NETWORK: ${FOSSIL_SUPERVISOR_PI_WORKER_NETWORK:-rusty-fossil-pi-worker-internal}
       FOSSIL_SUPERVISOR_PI_MODEL: ${FOSSIL_GATEWAY_MODEL:?Set the exact approved provider model ID}
       FOSSIL_SUPERVISOR_GATEWAY_SIGNING_KEY_FILE: /run/secrets/fossil_gateway_signing_key
-      FOSSIL_SUPERVISOR_GATEWAY_CA_FILE: /run/secrets/fossil_gateway_tls_certificate
+      FOSSIL_SUPERVISOR_GATEWAY_CA_FILE: ${FOSSIL_GATEWAY_TLS_CERT_HOST_FILE:?Create a TLS certificate for fossil-gateway}
     secrets:
       - fossil_gateway_signing_key
       - fossil_gateway_tls_certificate
@@ -71,6 +71,12 @@ services:
       - type: bind
         source: ${FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR:?Create a private workspace root owned by the supervisor service account}
         target: /var/lib/rusty-fossil/workspaces
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FOSSIL_GATEWAY_TLS_CERT_HOST_FILE:?Create a TLS certificate for fossil-gateway}
+        target: ${FOSSIL_GATEWAY_TLS_CERT_HOST_FILE:?Create a TLS certificate for fossil-gateway}
+        read_only: true
         bind:
           create_host_path: false
 
