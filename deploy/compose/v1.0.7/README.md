@@ -19,7 +19,7 @@ cd v1.0.7
 ./fossil-release.sh status
 ```
 
-Use a private token file and the intended endpoint and identity. The installer verifies the host architecture and pulls the pinned images. Service health and execution readiness are separate checks. The Docker socket is mounted only into the supervisor.
+Use a private token file and the intended endpoint and identity. The installer requires a Unix Docker socket with a non-root group and fails before saving configuration if it cannot determine that group. The installer verifies the host architecture and pulls the pinned images. Service health and execution readiness are separate checks. The Docker socket is mounted only into the supervisor.
 
 For a separately approved Pi configuration, render `compose.yaml` together with `compose.pi.yaml` using an isolated project and an explicit environment file. The overlay requires the gateway settings and host files named in that file. Set `FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR` and `FOSSIL_GATEWAY_TLS_CERT_HOST_FILE` to absolute host paths. The supervisor sees both at those same paths so the Docker daemon can bind them into the worker. Use a project-specific `FOSSIL_SUPERVISOR_PI_WORKER_NETWORK` and verify its internal, isolated bridge and broker membership. Loading the overlay alone leaves execution disabled. Do not enable intake or execution before the qualification gates are satisfied.
 

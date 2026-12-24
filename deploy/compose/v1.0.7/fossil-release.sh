@@ -311,7 +311,11 @@ write_initial_env() {
     socket="${DOCKER_HOST#unix://}"
   fi
   socket="${socket:-/var/run/docker.sock}"
-  docker_gid="$(stat -c '%g' "$socket" 2>/dev/null || stat -f '%g' "$socket" 2>/dev/null || printf '0')"
+  [[ -S "$socket" ]] || fail "Docker socket is unavailable or is not a Unix socket: $socket"
+  docker_gid="$(stat -L -c '%g' "$socket" 2>/dev/null || stat -L -f '%g' "$socket" 2>/dev/null)" ||
+    fail "could not determine the Docker socket group: $socket"
+  [[ "$docker_gid" =~ ^[0-9]+$ && "$docker_gid" != 0 ]] ||
+    fail "Docker socket must have a non-root group: $socket"
 
   (umask 077; mkdir -p "$DATA_DIR/state" "$DATA_DIR/run")
   path_tmp="$(mktemp "${DATA_DIR%/}/.env.XXXXXX")"

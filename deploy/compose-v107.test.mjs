@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +12,87 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const bundle = join(root, "deploy/compose/v1.0.7");
 const archive = join(root, "deploy/compose/releases/rusty-fossil-compose-v1.0.7.tar.gz");
 const lock = JSON.parse(readFileSync(join(bundle, "bundle.lock.json"), "utf8"));
+
+test("v1.0.7 refuses an unavailable Docker socket before persisting host configuration", () => {
+  const temp = mkdtempSync(join(tmpdir(), "rf-v107-socket-"));
+  try {
+    const token = join(temp, "soyuz-token");
+    writeFileSync(token, "synthetic-test-token", { mode: 0o600 });
+    for (const socket of [join(temp, "missing.sock"), token]) {
+      const data = join(temp, socket === token ? "regular-file" : "missing");
+      const result = spawnSync("bash", [
+        join(bundle, "fossil-release.sh"), "install", "--data-dir", data,
+        "--soyuz-endpoint", "https://example.invalid", "--worker-id", "fixture",
+        "--credential-file", token,
+      ], {
+        encoding: "utf8",
+        env: { ...process.env, HOME: temp, DOCKER_SOCKET_PATH: socket, DOCKER_BIN: join(temp, "no-docker") },
+      });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Docker socket/i);
+      assert.equal(existsSync(join(data, ".env")), false);
+      assert.equal(existsSync(join(data, "state")), false);
+      assert.equal(existsSync(join(temp, "secrets")), false);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("v1.0.7 requires a resolvable non-root socket group", async (t) => {
+  const temp = mkdtempSync("/tmp/rf-sock-");
+  const socket = join(temp, "docker.sock");
+  const server = createServer();
+  try {
+    try {
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socket, resolve);
+      });
+    } catch (error) {
+      if (["EPERM", "EACCES"].includes(error.code)) {
+        t.skip("Unix socket creation is unavailable in this environment");
+        return;
+      }
+      throw error;
+    }
+    const token = join(temp, "soyuz-token");
+    writeFileSync(token, "synthetic-test-token", { mode: 0o600 });
+    const bin = join(temp, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "stat"), `#!/bin/bash
+if [[ \"\${!#}\" == \"$TEST_SOCKET\" ]]; then
+  [[ \"$TEST_SOCKET_GROUP\" != fail ]] || exit 1
+  printf '%s\\n' \"$TEST_SOCKET_GROUP\"
+else
+  exec /usr/bin/stat \"$@\"
+fi
+`, { mode: 0o755 });
+    for (const group of ["fail", "0", "1234"]) {
+      const data = join(temp, `data-${group}`);
+      const result = spawnSync("bash", [
+        join(bundle, "fossil-release.sh"), "install", "--data-dir", data,
+        "--soyuz-endpoint", "https://example.invalid", "--worker-id", "fixture",
+        "--credential-file", token,
+      ], {
+        encoding: "utf8",
+        env: { ...process.env, HOME: temp, PATH: `${bin}:${process.env.PATH}`, DOCKER_SOCKET_PATH: socket,
+          DOCKER_BIN: join(temp, "no-docker"), TEST_SOCKET: socket, TEST_SOCKET_GROUP: group },
+      });
+      assert.notEqual(result.status, 0); // Docker is deliberately unavailable.
+      if (group === "1234") {
+        assert.match(readFileSync(join(data, ".env"), "utf8"), /DOCKER_GID='1234'/);
+      } else {
+        assert.match(result.stderr, /Docker socket group|Docker socket must have a non-root group/);
+        assert.equal(existsSync(join(data, ".env")), false);
+        assert.equal(existsSync(join(data, "state")), false);
+      }
+    }
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
 
 function files(dir, prefix = "") {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
