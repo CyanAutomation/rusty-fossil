@@ -578,16 +578,18 @@ async fn publication_artifact_and_validation_event_identity_survive_restart() {
         panic!("expected the validation evidence callback");
     };
     assert_eq!(*event_type, OperationalEventType::ValidationCompleted);
-    let (created_at_ms, updated_at_ms): (i64, i64) = Connection::open(&path)
+    let (created_at_ms, updated_at_ms, reserved_at_ms): (i64, i64, i64) = Connection::open(&path)
         .unwrap()
         .query_row(
-            "SELECT created_at_ms, updated_at_ms FROM callback_outbox WHERE event_id = ?1",
+            "SELECT c.created_at_ms, c.updated_at_ms, p.created_at_ms
+             FROM callback_outbox c JOIN publication_artifacts p ON c.run_id = p.run_id
+             WHERE c.event_id = ?1",
             [validation_event_id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(*timestamp_ms, created_at_ms);
-    assert_eq!(*timestamp_ms, updated_at_ms);
+    assert_eq!(*timestamp_ms, reserved_at_ms);
+    assert_eq!(created_at_ms, updated_at_ms);
     assert_eq!(
         payload["publicationEvidence"]["artifactId"],
         artifact_id.to_string()
@@ -617,6 +619,13 @@ async fn publication_artifact_and_validation_event_identity_survive_restart() {
         reopened.pending_callbacks().unwrap()[0].event_id,
         validation_event_id
     );
+    assert_eq!(
+        reopened
+            .enqueue_publication_validation_evidence(run_id(), worker_id(), claim_callback_id)
+            .unwrap(),
+        CallbackEnqueueResult::AlreadyPresent
+    );
+    assert_eq!(reopened.pending_callbacks().unwrap(), pending);
 }
 
 #[tokio::test]

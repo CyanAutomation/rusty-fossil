@@ -261,14 +261,24 @@ impl AuthorizationCoordinator {
 
     /// Enables only the fixed Testacoda README pilot. Queue values are
     /// checked against release-owned repository, task, and publication rules.
+    /// Panics if the PR profile was already enabled.
     pub fn with_testacoda_pilot(mut self) -> Self {
+        assert!(
+            !self.testacoda_pr_enabled,
+            "testacoda_pr and testacoda_pilot are mutually exclusive"
+        );
         self.workload_kind = WorkloadKind::PiCodingV1;
         self.testacoda_pilot_enabled = true;
         self
     }
 
     /// Enable the fixed, independently validated Testacoda PR profile.
+    /// Panics if the publication-off pilot was already enabled.
     pub fn with_testacoda_pr(mut self) -> Self {
+        assert!(
+            !self.testacoda_pilot_enabled,
+            "testacoda_pr and testacoda_pilot are mutually exclusive"
+        );
         self.workload_kind = WorkloadKind::PiCodingV1;
         self.testacoda_pr_enabled = true;
         self
@@ -1802,6 +1812,39 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
     use wiremock::matchers::{method, path};
+
+    fn coordinator_for_profile_test() -> (tempfile::TempDir, AuthorizationCoordinator) {
+        let directory = tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SqliteStore::open(directory.path().join("state.sqlite3")).unwrap();
+        let config = SoyuzClientConfig::new(
+            url::Url::parse("http://127.0.0.1:1").unwrap(),
+            SecretString::from("test-worker-token".to_owned()),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let coordinator = AuthorizationCoordinator::new(
+            Arc::new(SoyuzClient::new(config).unwrap()),
+            store,
+            WorkerId::parse("test-worker").unwrap(),
+        );
+        (directory, coordinator)
+    }
+
+    #[test]
+    #[should_panic(expected = "testacoda_pr and testacoda_pilot are mutually exclusive")]
+    fn pr_profile_rejects_an_enabled_pilot() {
+        let (_directory, coordinator) = coordinator_for_profile_test();
+        let _ = coordinator.with_testacoda_pilot().with_testacoda_pr();
+    }
+
+    #[test]
+    #[should_panic(expected = "testacoda_pr and testacoda_pilot are mutually exclusive")]
+    fn pilot_profile_rejects_an_enabled_pr_profile() {
+        let (_directory, coordinator) = coordinator_for_profile_test();
+        let _ = coordinator.with_testacoda_pr().with_testacoda_pilot();
+    }
 
     #[test]
     fn testacoda_pilot_request_is_fixed_to_the_operator_owned_task() {

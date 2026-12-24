@@ -213,11 +213,23 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     sim.fail_after_commit_once(run_id, "publication-intents")
         .await;
-    assert!(
-        handoff_validated_testacoda_pr(&store, &client, &gate, &policy, &workspace)
-            .await
-            .is_err()
+    // Hold the supervisor's replay response after Soyuz has committed it.
+    // A concurrent controller relay must respect the in-flight deadline.
+    let pause = sim.pause_next_event_response(run_id).await;
+    let relay =
+        AuthorizationCoordinator::new(Arc::new(client.clone()), store.clone(), worker_id.clone());
+    let (handoff, ()) = tokio::join!(
+        handoff_validated_testacoda_pr(&store, &client, &gate, &policy, &workspace),
+        async {
+            tokio::time::timeout(Duration::from_secs(2), pause.wait_committed())
+                .await
+                .expect("event response was not reached");
+            assert_eq!(relay.replay_pending_callbacks(100).await.attempted, 0);
+            pause.release();
+        }
     );
+    // The intent committed but its response was lost.
+    assert!(handoff.is_err());
     handoff_validated_testacoda_pr(&store, &client, &gate, &policy, &workspace)
         .await
         .unwrap();
@@ -230,6 +242,7 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
         .clone();
     assert_eq!(once.publication_evidence_count, 1);
     assert_eq!(once.callback_count("events"), 1);
+    assert_eq!(once.request_count("events"), 2);
     assert_eq!(once.eligible_publication_intent_count(), 1);
     assert_eq!(
         store

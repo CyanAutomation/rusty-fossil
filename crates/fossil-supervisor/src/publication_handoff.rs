@@ -10,6 +10,15 @@ use fossil_workspace::{PreparedWorkspace, RepositoryPolicy, testacoda_pr_request
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+fn now_ms() -> Result<i64, SupervisorError> {
+    (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| SupervisorError::StateUnavailable)?
+        .as_millis())
+    .try_into()
+    .map_err(|_| SupervisorError::StateUnavailable)
+}
+
 async fn verify_gate(
     soyuz: &dyn SoyuzApi,
     gate: &ExecutionGateAuthorization,
@@ -162,14 +171,9 @@ pub async fn handoff_validated_testacoda_pr(
         {
             return Err(SupervisorError::AuthorizationRejected);
         }
-        let now: i64 = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| SupervisorError::StateUnavailable)?
-            .as_millis())
-        .try_into()
-        .map_err(|_| SupervisorError::StateUnavailable)?;
-        // The controller may also replay the outbox. Only the holder of the
-        // persisted attempt may send; a later reconciliation can observe delivery.
+        let now = now_ms()?;
+        // Fence the outbox while this request is in flight. A controller relay
+        // may also replay it after the deadline if the sender crashes.
         store
             .begin_callback_attempt(validation_event_id, now, now.saturating_add(30_000))
             .map_err(|_| SupervisorError::StateUnavailable)?;
@@ -195,10 +199,13 @@ pub async fn handoff_validated_testacoda_pr(
                 .map_err(|_| SupervisorError::StateUnavailable)?,
             Err(error) => {
                 if error.is_retryable() {
+                    // The request has returned. Release the in-flight delay and
+                    // schedule a short retry from now. Both senders reuse the
+                    // same durable event ID and payload if Soyuz already committed.
                     let _ = store.defer_callback(
                         validation_event_id,
                         "publication_evidence_retry",
-                        now.saturating_add(1_000),
+                        now_ms()?.saturating_add(1_000),
                     );
                 } else {
                     let _ =
