@@ -98,14 +98,22 @@ fn runtime_config(
     docker_socket: PathBuf,
     limits: SupervisorLimits,
 ) -> Result<DockerRuntimeConfig, Box<dyn std::error::Error>> {
-    if execution_mode == SupervisorExecutionMode::TestacodaPilot {
+    if matches!(
+        execution_mode,
+        SupervisorExecutionMode::TestacodaPilot | SupervisorExecutionMode::TestacodaPr
+    ) {
         let workspace_root = required_path("FOSSIL_SUPERVISOR_PI_WORKSPACE_ROOT")?;
         let worker_network = required("FOSSIL_SUPERVISOR_PI_WORKER_NETWORK")?;
         let gateway_ca_certificate = required_path("FOSSIL_SUPERVISOR_GATEWAY_CA_FILE")?;
         let gateway_signing_key = read_secret_file("FOSSIL_SUPERVISOR_GATEWAY_SIGNING_KEY_FILE")?;
         let model = required("FOSSIL_SUPERVISOR_PI_MODEL")?;
         let image = image.ok_or("FOSSIL_SUPERVISOR_IMAGE must be the trusted Pi worker digest")?;
-        return Ok(DockerRuntimeConfig::with_testacoda_pilot(
+        let constructor = if execution_mode == SupervisorExecutionMode::TestacodaPr {
+            DockerRuntimeConfig::with_testacoda_pr
+        } else {
+            DockerRuntimeConfig::with_testacoda_pilot
+        };
+        return Ok(constructor(
             image,
             docker_socket,
             limits,

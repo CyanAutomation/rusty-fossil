@@ -175,6 +175,7 @@ pub struct AuthorizationCoordinator {
     supervisor_client: Option<SupervisorIpcClient>,
     workload_kind: WorkloadKind,
     testacoda_pilot_enabled: bool,
+    testacoda_pr_enabled: bool,
     #[cfg(feature = "test-support")]
     pi_fixture_pilot_repository_url: Option<String>,
     #[cfg(feature = "test-support")]
@@ -195,6 +196,7 @@ impl AuthorizationCoordinator {
             supervisor_client: None,
             workload_kind: WorkloadKind::PiCodingV1,
             testacoda_pilot_enabled: false,
+            testacoda_pr_enabled: false,
             #[cfg(feature = "test-support")]
             pi_fixture_pilot_repository_url: None,
             #[cfg(feature = "test-support")]
@@ -262,6 +264,13 @@ impl AuthorizationCoordinator {
     pub fn with_testacoda_pilot(mut self) -> Self {
         self.workload_kind = WorkloadKind::PiCodingV1;
         self.testacoda_pilot_enabled = true;
+        self
+    }
+
+    /// Enable the fixed, independently validated Testacoda PR profile.
+    pub fn with_testacoda_pr(mut self) -> Self {
+        self.workload_kind = WorkloadKind::PiCodingV1;
+        self.testacoda_pr_enabled = true;
         self
     }
 
@@ -644,6 +653,11 @@ impl AuthorizationCoordinator {
             let _ = self.store.purge_expired_records(current_time);
             return ProcessDecision::acknowledge("envelope_expired");
         }
+        if self.testacoda_pr_enabled
+            && !fossil_workspace::testacoda_pr_request_matches(&envelope.request)
+        {
+            return ProcessDecision::acknowledge("testacoda_pr_scope_mismatch");
+        }
         if self.testacoda_pilot_enabled && !testacoda_pilot_request_matches(&envelope.request) {
             return ProcessDecision::acknowledge("testacoda_pilot_scope_mismatch");
         }
@@ -661,10 +675,11 @@ impl AuthorizationCoordinator {
             }
         }
         #[cfg(feature = "test-support")]
-        let explicit_test_pilot =
-            self.testacoda_pilot_enabled || self.pi_fixture_pilot_prompt.is_some();
+        let explicit_test_pilot = self.testacoda_pilot_enabled
+            || self.testacoda_pr_enabled
+            || self.pi_fixture_pilot_prompt.is_some();
         #[cfg(not(feature = "test-support"))]
-        let explicit_test_pilot = self.testacoda_pilot_enabled;
+        let explicit_test_pilot = self.testacoda_pilot_enabled || self.testacoda_pr_enabled;
         if self.supervisor_client.is_some()
             && !fossil_supervisor::supports_workload(self.workload_kind)
             && !explicit_test_pilot

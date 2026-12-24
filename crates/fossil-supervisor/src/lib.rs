@@ -15,6 +15,10 @@ mod docker;
 mod docker_service;
 pub mod ipc;
 pub mod pi_events;
+#[cfg(not(feature = "test-support"))]
+mod publication_handoff;
+#[cfg(feature = "test-support")]
+pub mod publication_handoff;
 
 #[cfg(feature = "test-support")]
 pub use docker::PiFixtureRuntime;

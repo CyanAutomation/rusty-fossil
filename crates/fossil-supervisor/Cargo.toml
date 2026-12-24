@@ -19,6 +19,8 @@ futures-util.workspace = true
 fossil-core.workspace = true
 fossil-gateway.workspace = true
 fossil-soyuz.workspace = true
+fossil-publication = { path = "../fossil-publication" }
+uuid.workspace = true
 fossil-storage.workspace = true
 fossil-workspace.workspace = true
 libc.workspace = true

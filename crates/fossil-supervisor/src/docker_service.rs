@@ -24,6 +24,7 @@ use fossil_storage::{
 };
 use fossil_workspace::{
     RepositoryPolicy, TESTACODA_REPOSITORY_URL, TESTACODA_TASK_PROMPT, WorkspaceIdentity,
+    testacoda_pr_request_matches,
 };
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -364,15 +365,22 @@ impl DockerSupervisor {
             .config
             .testacoda_pilot()
             .ok_or(SupervisorError::UnsupportedWorkload)?;
-        if image_identity != fossil_storage::trusted_pi_worker_image()
-            || !testacoda_request_matches(request)
-        {
+        let request_matches = if self.config.testacoda_pr_enabled() {
+            testacoda_pr_request_matches(request)
+        } else {
+            testacoda_request_matches(request)
+        };
+        if image_identity != fossil_storage::trusted_pi_worker_image() || !request_matches {
             return Err(SupervisorError::AuthorizationRejected);
         }
         let policy = RepositoryPolicy::new(&pilot.workspace_root, [TESTACODA_REPOSITORY_URL])
             .map_err(|_| SupervisorError::StateUnavailable)?;
+        // Preparation is read-only. The PR authorization was checked above and
+        // remains unchanged in the durable descriptor.
+        let mut preparation_request = request.clone();
+        preparation_request.publish_mode = PublishMode::None;
         let approved = policy
-            .authorize_request(request)
+            .authorize_request(&preparation_request)
             .map_err(|_| SupervisorError::AuthorizationRejected)?;
         let resolved = policy
             .resolve_ref(approved)
@@ -430,7 +438,12 @@ impl DockerSupervisor {
             workload_kind: WorkloadKind::PiCodingV1,
             workload_version: 1,
             image_identity,
-            profile_version: "pi-coding-v1".to_owned(),
+            profile_version: if self.config.testacoda_pr_enabled() {
+                "testacoda-pr-v1"
+            } else {
+                "pi-coding-v1"
+            }
+            .to_owned(),
             effective_policy_json: self.config.effective_policy_json(),
             runtime_limit_ms: self.config.limits().max_runtime.as_millis() as i64,
             repository_url: Some(workspace.repository_url().to_owned()),
@@ -540,7 +553,12 @@ impl DockerSupervisor {
                 }
                 WorkloadKind::PiCodingV1 => {
                     if self.config.testacoda_pilot().is_some() {
-                        launch.profile_version == "pi-coding-v1"
+                        launch.profile_version
+                            == if self.config.testacoda_pr_enabled() {
+                                "testacoda-pr-v1"
+                            } else {
+                                "pi-coding-v1"
+                            }
                             && launch.repository_url.as_deref() == Some(TESTACODA_REPOSITORY_URL)
                             && launch.authorized_git_ref.as_deref() == Some("main")
                             && launch.resolved_commit.as_deref().is_some_and(is_git_commit)
@@ -1317,10 +1335,15 @@ impl DockerSupervisor {
                 WorkloadKind::PiCodingV1 => {
                     let stream = self.read_pi_event_stream(&launch).await?;
                     let classified = classify_pi_execution(stream, Some(exit_code), None);
-                    let class = if classified == crate::pi_events::PiExecutionClass::Completed
-                        && !self.verify_pi_pilot_diff(&launch).await
-                    {
-                        crate::pi_events::PiExecutionClass::ExecutionUncertain
+                    let class = if classified == crate::pi_events::PiExecutionClass::Completed {
+                        if !self.verify_pi_pilot_diff(&launch).await {
+                            crate::pi_events::PiExecutionClass::ExecutionUncertain
+                        } else {
+                            if self.config.testacoda_pr_enabled() {
+                                self.handoff_testacoda_pr(&launch).await?;
+                            }
+                            classified
+                        }
                     } else {
                         classified
                     };
@@ -1643,6 +1666,67 @@ impl DockerSupervisor {
         }
         #[cfg(not(feature = "test-support"))]
         false
+    }
+
+    /// Publish only a trusted, exact Testacoda artifact to Soyuz. All external
+    /// operations reuse the durable artifact and event identities after a crash.
+    async fn handoff_testacoda_pr(
+        &self,
+        launch: &ContainerLaunchRecord,
+    ) -> Result<(), SupervisorError> {
+        let gate = self.refresh_gate(launch.run_id).await?;
+        if !same_gate(&gate, &self.refresh_gate(launch.run_id).await?)
+            || gate.worker_id() != &launch.worker_id
+            || gate.claim_callback_id() != launch.claim_callback_id
+            || gate.start_callback_id() != launch.start_callback_id
+        {
+            return Err(SupervisorError::AuthorizationRejected);
+        }
+        let descriptor = self
+            .store
+            .execution_descriptor(launch.run_id)
+            .map_err(|_| SupervisorError::StateUnavailable)?
+            .ok_or(SupervisorError::AuthorizationRejected)?;
+        if !self.config.testacoda_pr_enabled()
+            || !testacoda_pr_request_matches(&descriptor.request)
+            || launch.repository_url.as_deref() != Some(TESTACODA_REPOSITORY_URL)
+            || launch.authorized_git_ref.as_deref() != Some("main")
+            || launch.image_identity.as_deref() != Some(fossil_storage::trusted_pi_worker_image())
+        {
+            return Err(SupervisorError::AuthorizationRejected);
+        }
+        let identity = launch
+            .workspace_identity
+            .as_deref()
+            .and_then(|value| WorkspaceIdentity::parse(value).ok())
+            .ok_or(SupervisorError::AuthorizationRejected)?;
+        let commit = launch
+            .resolved_commit
+            .as_deref()
+            .filter(|commit| is_git_commit(commit))
+            .ok_or(SupervisorError::AuthorizationRejected)?;
+        let pilot = self
+            .config
+            .testacoda_pilot()
+            .ok_or(SupervisorError::AuthorizationRejected)?;
+        let policy = RepositoryPolicy::new(&pilot.workspace_root, [TESTACODA_REPOSITORY_URL])
+            .map_err(|_| SupervisorError::StateUnavailable)?;
+        let workspace = policy
+            .restore_prepared_workspace(identity, TESTACODA_REPOSITORY_URL, "main", commit)
+            .await
+            .map_err(|_| SupervisorError::AuthorizationRejected)?;
+        policy
+            .validate_testacoda_readme_change(&workspace)
+            .await
+            .map_err(|_| SupervisorError::AuthorizationRejected)?;
+        crate::publication_handoff::handoff_validated_testacoda_pr(
+            &self.store,
+            self.soyuz.as_ref(),
+            &gate,
+            &policy,
+            &workspace,
+        )
+        .await
     }
 
     async fn verify_testacoda_pilot_diff(&self, launch: &ContainerLaunchRecord) -> bool {

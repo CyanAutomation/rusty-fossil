@@ -37,6 +37,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --locked
+      - name: Test trusted Testacoda PR handoff offline
+        run: cargo test -p rusty-fossil --features test-support --test testacoda_pr_handoff --locked
       - name: Build release binaries
         run: cargo build --workspace --release --locked
 
