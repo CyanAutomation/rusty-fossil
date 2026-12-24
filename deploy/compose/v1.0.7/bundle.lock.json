@@ -1,7 +1,7 @@
 {
   "formatVersion": 1,
   "bundleVersion": "1.0.7",
-  "releaseStatus": "candidate_published_offline_verification_pending",
+  "releaseStatus": "candidate_published_arm64_offline_verified_execution_disabled",
   "stateFormat": "rusty-fossil-sqlite-v8",
   "sourceCommit": "3fbd7a4d698a330c82a833d9c12089cd22d0613b",
   "images": {
@@ -84,6 +84,34 @@
       "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
       "arm64ChildDigest": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
       "amd64ChildDigest": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f"
+    },
+    "agentlabOffline": {
+      "date": "2026-12-24",
+      "platform": "linux/arm64",
+      "result": "pass",
+      "archiveVerifiedBeforeInstall": true,
+      "runtimeAndWorkerPinsVerified": true,
+      "installation": "fresh isolated Compose project; explicit non-overlapping subnets after default Docker address pools were exhausted",
+      "health": "ok",
+      "ready": true,
+      "executionReady": false,
+      "queueIntake": "paused",
+      "supervisorMode": "disabled",
+      "dockerSocketMountedBy": [
+        "fossil-supervisord"
+      ],
+      "serviceRestartCounts": [
+        0,
+        0
+      ],
+      "piOverlayHostPathsVerified": true,
+      "brokerTlsHealthStatus": 204,
+      "workerExternalTcpBlocked": true,
+      "brokerProbeEgressDisabled": true,
+      "liveQueueMessagesSent": 0,
+      "inferenceRequestsSent": 0,
+      "publicationEnabled": false,
+      "scope": "Service startup and network probe only; no coding task or live qualification"
     }
   },
   "rollbackBundle": {

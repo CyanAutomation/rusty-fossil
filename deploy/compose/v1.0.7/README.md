@@ -23,4 +23,12 @@ Use a private token file and the intended endpoint and identity. The installer v
 
 For a separately approved Pi configuration, render `compose.yaml` together with `compose.pi.yaml` using an isolated project and an explicit environment file. The overlay requires the gateway settings and host files named in that file. Set `FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR` and `FOSSIL_GATEWAY_TLS_CERT_HOST_FILE` to absolute host paths. The supervisor sees both at those same paths so the Docker daemon can bind them into the worker. Use a project-specific `FOSSIL_SUPERVISOR_PI_WORKER_NETWORK` and verify its internal, isolated bridge and broker membership. Loading the overlay alone leaves execution disabled. Do not enable intake or execution before the qualification gates are satisfied.
 
+## Offline verification
+
+On Agentlab ARM64, a fresh isolated Compose project started with the pinned images. The controller returned healthy and ready, with execution readiness false and Queue intake paused. The supervisor remained disabled and was the only service with Docker socket access. Both services had zero restarts.
+
+The Pi overlay rendered the CA and workspace host paths correctly. A separate offline probe used the published broker and worker images, with the broker attached only to the internal network. The worker verified the broker TLS health response and could not connect to an external TCP endpoint. No inference or task was submitted.
+
+The host's default Docker address pools were exhausted. The installer generated its isolated configuration, and the services were started using a test-only Compose override with checked, non-overlapping subnets. No existing Docker networks were removed. This verifies startup and network isolation only. Live task execution and callback delivery remain unqualified.
+
 State format is `rusty-fossil-sqlite-v8`. The rollback bundle is v1.0.6, which remains unchanged. Offline checks and live qualification evidence are recorded separately in the lock file.
