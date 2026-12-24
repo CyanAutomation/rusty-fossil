@@ -11,6 +11,7 @@ test-support = []
 [dependencies]
 fossil-core.workspace = true
 fossil-soyuz.workspace = true
+fossil-workspace = { path = "../fossil-workspace" }
 ring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

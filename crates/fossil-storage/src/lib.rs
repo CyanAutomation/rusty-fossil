@@ -1764,6 +1764,9 @@ impl SqliteStore {
             let canonical_timeout_ms = i64::from(request.timeout_seconds.unwrap_or(7_200)) * 1_000;
             let publication_mode_allowed = match request.publish_mode {
                 PublishMode::None => true,
+                PublishMode::Pr if profile.profile_version == "testacoda-pr-v1" => {
+                    fossil_workspace::testacoda_pr_request_matches(request)
+                }
                 #[cfg(feature = "test-support")]
                 PublishMode::Pr => true,
                 _ => false,
@@ -2820,6 +2823,12 @@ impl SqliteStore {
                 "baseSha": manifest.get("baseSha").and_then(serde_json::Value::as_str).ok_or(StoreError::InvalidPublicationArtifact)?,
             }
         });
+        // Preserve the exact event payload across retries and restarts.
+        let validation_at_ms: i64 = transaction.query_row(
+            "SELECT created_at_ms FROM publication_artifacts WHERE run_id = ?1",
+            [run_id.to_string()],
+            |row| row.get(0),
+        )?;
         let callback = CallbackOutboxRecord::new(
             record.validation_event_id,
             run_id,
@@ -2829,13 +2838,25 @@ impl SqliteStore {
                 claim_callback_id,
                 stage: Some("validation".to_owned()),
                 step: Some("publication_manifest".to_owned()),
-                timestamp_ms: now,
+                timestamp_ms: validation_at_ms,
                 payload,
             },
         );
         let result = insert_callback(&transaction, &callback, now)?;
         transaction.commit()?;
         Ok(result)
+    }
+
+    /// Check the durable delivery of the exact validation event reserved for this run.
+    pub fn publication_validation_delivered(&self, run_id: RunId) -> Result<bool, StoreError> {
+        let connection = self.lock()?;
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM publication_artifacts p JOIN callback_outbox c
+             ON c.event_id = p.validation_event_id AND c.run_id = p.run_id
+             WHERE p.run_id = ?1 AND c.delivery_state = 'delivered')",
+            [run_id.to_string()],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn mark_publication_intent_registered(

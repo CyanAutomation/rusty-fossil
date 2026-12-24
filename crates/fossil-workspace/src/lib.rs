@@ -32,6 +32,29 @@ use uuid::Uuid;
 pub const TESTACODA_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/testacoda";
 pub const PILOT_REPOSITORY_URL: &str = TESTACODA_REPOSITORY_URL;
 pub const TESTACODA_TASK_PROMPT: &str = "Edit README.md only. On the existing line beginning `These source counts are estimates.`, replace the plain `docs/metrics.md` reference with `[docs/metrics.md](docs/metrics.md)`. Preserve every other byte and do not edit any other file.";
+/// Upper bound for the separately enabled, fixed Testacoda PR profile.
+pub const TESTACODA_PR_MAX_DIFF_BYTES: u64 = 8_192;
+
+/// Queue data cannot widen the operator-owned PR profile or supply validation commands.
+pub fn testacoda_pr_request_matches(request: &SoyuzRunRequest) -> bool {
+    request.repo_url.as_str() == TESTACODA_REPOSITORY_URL
+        && request.git_ref == "main"
+        && request.task_mode == TaskMode::Patch
+        && request.publish_mode == PublishMode::Pr
+        && request.task_prompt.as_deref() == Some(TESTACODA_TASK_PROMPT)
+        && request
+            .changed_files_allowlist
+            .as_deref()
+            .is_some_and(|paths| paths.len() == 1 && paths[0] == "README.md")
+        && request.allowlist.is_none()
+        && request.validation_commands.is_none()
+        && request.validation.is_none()
+        && request.auto_lint_cleanup.is_none()
+        && request
+            .max_diff_bytes
+            .is_some_and(|limit| limit > 0 && limit <= TESTACODA_PR_MAX_DIFF_BYTES)
+}
+
 pub const TESTACODA_README_OLD_LINE: &str =
     "These source counts are estimates. See docs/metrics.md for the scan limits and methodology.";
 pub const TESTACODA_README_NEW_LINE: &str = "These source counts are estimates. See [docs/metrics.md](docs/metrics.md) for the scan limits and methodology.";
@@ -612,6 +635,33 @@ impl RepositoryPolicy {
         {
             return Err(WorkspaceError::UnsupportedWorkspaceChange);
         }
+        let expected = self.expected_testacoda_readme(workspace).await?;
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let mut actual = Vec::new();
+        options
+            .open(workspace.path.join("README.md"))?
+            .take(MAX_WORKSPACE_FILE_BYTES + 1)
+            .read_to_end(&mut actual)?;
+        if actual != expected {
+            return Err(WorkspaceError::UnsupportedWorkspaceChange);
+        }
+        Ok(changes)
+    }
+
+    /// Compute the exact permitted bytes from the immutable base, independently of
+    /// the worker's worktree. This also binds a publication manifest to validation.
+    pub async fn expected_testacoda_readme(
+        &self,
+        workspace: &PreparedWorkspace,
+    ) -> Result<Vec<u8>, WorkspaceError> {
+        if workspace.repository_url != TESTACODA_REPOSITORY_URL
+            || workspace.authorized_git_ref != "main"
+        {
+            return Err(WorkspaceError::RepositoryNotApproved);
+        }
         let base = self
             .run_git_output(
                 &workspace.path,
@@ -627,20 +677,9 @@ impl RepositoryPolicy {
         if base.matches(TESTACODA_README_OLD_LINE).count() != 1 {
             return Err(WorkspaceError::UnsupportedWorkspaceChange);
         }
-        let expected = base.replacen(TESTACODA_README_OLD_LINE, TESTACODA_README_NEW_LINE, 1);
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        let mut actual = Vec::new();
-        options
-            .open(workspace.path.join("README.md"))?
-            .take(MAX_WORKSPACE_FILE_BYTES + 1)
-            .read_to_end(&mut actual)?;
-        if actual != expected.as_bytes() {
-            return Err(WorkspaceError::UnsupportedWorkspaceChange);
-        }
-        Ok(changes)
+        Ok(base
+            .replacen(TESTACODA_README_OLD_LINE, TESTACODA_README_NEW_LINE, 1)
+            .into_bytes())
     }
 
     /// Reopen an existing per-run checkout from persisted host metadata after

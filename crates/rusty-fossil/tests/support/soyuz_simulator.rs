@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use url::Url;
 use uuid::Uuid;
@@ -38,6 +38,24 @@ pub struct SoyuzSimulator {
     origin: Url,
     token: Arc<str>,
     _server: Arc<ServerTask>,
+}
+
+/// Hold one successful event response after its durable simulator commit.
+#[derive(Clone)]
+pub struct EventResponsePause {
+    committed: Arc<Notify>,
+    resume: Arc<Notify>,
+}
+
+#[allow(dead_code)] // The handoff integration test uses this shared fixture.
+impl EventResponsePause {
+    pub async fn wait_committed(&self) {
+        self.committed.notified().await;
+    }
+
+    pub fn release(&self) {
+        self.resume.notify_one();
+    }
 }
 
 struct ServerTask(JoinHandle<()>);
@@ -275,6 +293,20 @@ impl SoyuzSimulator {
             .insert((run_id.to_string(), operation.to_owned()));
     }
 
+    #[allow(dead_code)] // Other integration-test binaries do not pause responses.
+    pub async fn pause_next_event_response(&self, run_id: RunId) -> EventResponsePause {
+        let pause = EventResponsePause {
+            committed: Arc::new(Notify::new()),
+            resume: Arc::new(Notify::new()),
+        };
+        self.inner
+            .lock()
+            .await
+            .pause_event_response
+            .insert(run_id.to_string(), pause.clone());
+        pause
+    }
+
     /// Runs cancellation after Soyuz commits `/started` but before returning
     /// its response, making the coordinator's final canonical gate observable.
     pub async fn cancel_after_started_once(&self, run_id: RunId) {
@@ -358,6 +390,7 @@ struct SimulatorState {
     runs: HashMap<String, SimRun>,
     publication_route_attempts: HashMap<String, usize>,
     fail_after_commit: HashSet<(String, String)>,
+    pause_event_response: HashMap<String, EventResponsePause>,
     cancel_after_started: HashSet<String>,
 }
 
@@ -373,6 +406,7 @@ impl SimulatorState {
             runs: HashMap::new(),
             publication_route_attempts: HashMap::new(),
             fail_after_commit: HashSet::new(),
+            pause_event_response: HashMap::new(),
             cancel_after_started: HashSet::new(),
         }
     }
@@ -1218,6 +1252,16 @@ async fn post_operation(
             "CALLBACK_UNAVAILABLE",
             "Soyuz committed the operation but its response was lost.",
         );
+    }
+    let pause = if operation == "events" {
+        state.pause_event_response.remove(&run_id)
+    } else {
+        None
+    };
+    drop(state);
+    if let Some(pause) = pause {
+        pause.committed.notify_one();
+        pause.resume.notified().await;
     }
     if operation == "events" {
         success_with_status(StatusCode::ACCEPTED, data)
