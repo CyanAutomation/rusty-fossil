@@ -1,0 +1,93 @@
+{
+  "formatVersion": 1,
+  "bundleVersion": "1.0.8",
+  "releaseStatus": "candidate_published_qualification_pending",
+  "stateFormat": "rusty-fossil-sqlite-v8",
+  "sourceCommit": "8d2a0aca1f7fa6b7549f35731d20a4f420f2e93f",
+  "images": {
+    "runtime": {
+      "reference": "cyanautomation/rusty-fossil@sha256:5b4920148befba1e691f9aae1f055af3cf26728385842bc7ae827dc91386125f",
+      "sourceCommit": "8d2a0aca1f7fa6b7549f35731d20a4f420f2e93f",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "digestKind": "multi-platform OCI index",
+      "platformDigests": {
+        "linux/amd64": "sha256:d7d6aa17ae8d481221b195e7cc261b6a046378f1f2aefdf15cfc62b43f83ef63",
+        "linux/arm64": "sha256:82f0f5805f9d4470fe7cc2b8a53d463fadd38f58b2395fa09df2aece7a9f0d44"
+      },
+      "trustedPiWorkerReference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51646645380",
+      "provenance": "BuildKit SLSA mode=max",
+      "sbom": "SPDX-2.3"
+    },
+    "piWorker": {
+      "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "publishedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
+      "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "platformDigests": {
+        "linux/amd64": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+        "linux/arm64": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45"
+      },
+      "gitVersions": {
+        "linux/amd64": "2.39.5",
+        "linux/arm64": "2.39.5"
+      },
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+      "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/158110302537",
+      "provenance": "BuildKit mode=max",
+      "sbom": true,
+      "executionEnabled": false
+    }
+  },
+  "execution": {
+    "enabled": false,
+    "queueIntake": "paused",
+    "supervisorMode": "disabled",
+    "optionalCredentialsIncluded": false,
+    "piWorkerPulledAtInstall": true,
+    "dockerSocketMountedBy": [
+      "fossil-supervisord"
+    ]
+  },
+  "knownExecutionBlockers": [
+    "Queue intake is paused and supervisor execution is disabled by default.",
+    "Agentlab offline PR-mode qualification and fresh canary preflight remain separate gates."
+  ],
+  "releaseEvidence": {
+    "sourceCommit": "8d2a0aca1f7fa6b7549f35731d20a4f420f2e93f",
+    "mainRustCi": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51646645371",
+      "conclusion": "success"
+    },
+    "runtimePublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51646645380",
+      "conclusion": "success",
+      "reference": "cyanautomation/rusty-fossil@sha256:5b4920148befba1e691f9aae1f055af3cf26728385842bc7ae827dc91386125f",
+      "arm64ChildDigest": "sha256:82f0f5805f9d4470fe7cc2b8a53d463fadd38f58b2395fa09df2aece7a9f0d44",
+      "amd64ChildDigest": "sha256:d7d6aa17ae8d481221b195e7cc261b6a046378f1f2aefdf15cfc62b43f83ef63"
+    },
+    "trustedWorkerPublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+      "conclusion": "success",
+      "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "arm64ChildDigest": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+      "amd64ChildDigest": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f"
+    },
+    "registryVerification": "Exact index, platform manifests and OCI revision labels inspected; worker matches the compiled-in reference. Post-merge worker index is not used.",
+    "agentlabOffline": {
+      "result": "pending",
+      "scope": "Fresh isolated startup and strictly offline PR-mode qualification; no live activation."
+    }
+  },
+  "rollbackBundle": {
+    "version": "1.0.7",
+    "path": "../v1.0.7",
+    "stateFormat": "rusty-fossil-sqlite-v8"
+  }
+}

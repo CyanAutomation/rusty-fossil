@@ -12,6 +12,24 @@ expected_readme_file="$expected_dir/README.md"
 testacoda_source_dir=""
 summary_file="$(mktemp "${TMPDIR:-/tmp}/rusty-fossil-pi-summary.XXXXXX")"
 compose=(docker compose --project-name "$project" --project-directory "$root" -f "$root/docker-compose.pi-pilot-test.yml")
+if [[ -n "${FOSSIL_PI_PILOT_WORKER_SUBNET:-}" || -n "${FOSSIL_PI_PILOT_MOCK_SUBNET:-}" ]]; then
+  [[ "${FOSSIL_PI_PILOT_WORKER_SUBNET:-}" =~ ^[0-9.]+/24$ &&
+     "${FOSSIL_PI_PILOT_MOCK_SUBNET:-}" =~ ^[0-9.]+/24$ &&
+     "$FOSSIL_PI_PILOT_WORKER_SUBNET" != "$FOSSIL_PI_PILOT_MOCK_SUBNET" ]] || {
+    printf 'Both distinct fixture /24 subnets must be supplied\n' >&2
+    exit 2
+  }
+  cat > "$secret_dir/ipam.yaml" <<EOF
+networks:
+  pi_worker_internal:
+    ipam:
+      config: [{subnet: $FOSSIL_PI_PILOT_WORKER_SUBNET}]
+  pi_mock_internal:
+    ipam:
+      config: [{subnet: $FOSSIL_PI_PILOT_MOCK_SUBNET}]
+EOF
+  compose+=(-f "$secret_dir/ipam.yaml")
+fi
 worker_image_tag="rusty-fossil/pi-worker:pilot-${image_suffix}"
 worker_image_ref="${FOSSIL_PI_PILOT_WORKER_IMAGE:-$worker_image_tag}"
 worker_image_is_remote=0
@@ -178,7 +196,8 @@ chmod 0444 "$secret_dir/auth-token" "$secret_dir/signing-key" \
 printf 'Fixture instance ID: %s\n' "$fixture_instance_id"
 printf 'Temporary fixture credential directory: %s\n' "$secret_dir"
 
-if [[ "${PI_PILOT_TEST_CASE:-all}" == testacoda_readme_link_is_validated_with_publication_off ]]; then
+if [[ "${PI_PILOT_TEST_CASE:-all}" == testacoda_readme_link_is_validated_with_publication_off ||
+      "${PI_PILOT_TEST_CASE:-all}" == testacoda_pr_fixture_handoff_replays_without_another_launch ]]; then
   source_bundle="${FOSSIL_TESTACODA_SOURCE_BUNDLE:-}"
   if [[ -z "$source_bundle" || ! -e "$source_bundle" || -L "$source_bundle" ]]; then
     printf 'FOSSIL_TESTACODA_SOURCE_BUNDLE must name the exact local Testacoda checkout or Git bundle\n' >&2
@@ -189,12 +208,12 @@ if [[ "${PI_PILOT_TEST_CASE:-all}" == testacoda_readme_link_is_validated_with_pu
     printf 'Could not clone the staged local Testacoda source\n' >&2
     exit 2
   fi
-  git -C "$testacoda_source_dir" checkout --quiet --detach 4b744aa54afb1d5acfc9436b8b9865febcb48127
+  git -C "$testacoda_source_dir" checkout --quiet --detach f08cd57ae0fb3a92bc7c539ede83e8babd750504
   source_commit="$(git -C "$testacoda_source_dir" rev-parse HEAD)"
   source_readme_blob="$(git -C "$testacoda_source_dir" hash-object README.md)"
   source_clean="$(git -C "$testacoda_source_dir" status --porcelain --untracked-files=all)"
   old_line_count="$(grep -Fxc -- 'These source counts are estimates. See docs/metrics.md for the scan limits and methodology.' "$testacoda_source_dir/README.md")"
-  if [[ "$source_commit" != 4b744aa54afb1d5acfc9436b8b9865febcb48127 \
+  if [[ "$source_commit" != f08cd57ae0fb3a92bc7c539ede83e8babd750504 \
     || "$source_readme_blob" != 98b66347ab5b709095e62e5d827e3ae9b901f7ac \
     || -n "$source_clean" || "$old_line_count" != 1 ]]; then
     printf 'Staged Testacoda source did not match the pinned commit, README blob, and clean-checkout requirements\n' >&2
@@ -206,6 +225,8 @@ if [[ "${PI_PILOT_TEST_CASE:-all}" == testacoda_readme_link_is_validated_with_pu
 else
   printf '# Pi fixture\n\nChanged by the real Pi tool call.\n' > "$expected_readme_file"
 fi
+# The mock runs as an unprivileged UID, including with a restrictive umask.
+chmod 0444 "$expected_readme_file"
 
 worker_platform_args=()
 if [[ "${PI_PILOT_REQUIRE_NATIVE_ARM64:-0}" == 1 ]]; then
@@ -279,7 +300,8 @@ elif [[ "${PI_PILOT_TEST_CASE}" == approved_pi_fixture_edit_is_validated_and_cle
     outcomes+=("Publication-off fixture test binary compiled: FAIL")
     exit "$code"
   fi
-elif [[ "${PI_PILOT_TEST_CASE}" == testacoda_readme_link_is_validated_with_publication_off ]]; then
+elif [[ "${PI_PILOT_TEST_CASE}" == testacoda_readme_link_is_validated_with_publication_off ||
+        "${PI_PILOT_TEST_CASE}" == testacoda_pr_fixture_handoff_replays_without_another_launch ]]; then
   if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker --locked --no-run; then
     outcomes+=("Testacoda publication-off workload test binary compiled: PASS")
   else
@@ -331,7 +353,9 @@ run_case() {
   export FOSSIL_PI_PILOT_GATEWAY_CA="$secret_dir/ca.pem"
   export FOSSIL_PI_PILOT_SIGNING_KEY_FILE="$secret_dir/signing-key"
   export FOSSIL_PI_PILOT_AUTH_TOKEN_FILE="$secret_dir/auth-token"
-  if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker "$test_name" -- --ignored --nocapture; then
+  # The worker reads staged prompts as an unprivileged UID. Keep the fixture
+  # secrets private while giving read-only prompt files their intended mode.
+  if (umask 022; "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker "$test_name" -- --ignored --nocapture); then
     outcomes+=("\`${outcome}\`: PASS")
   else
     local code=$?

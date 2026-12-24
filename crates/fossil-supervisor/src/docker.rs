@@ -28,7 +28,7 @@ const TRUSTED_WORKER_IMAGE: &str = "ghcr.io/cyanautomation/rusty-fossil-syntheti
 #[cfg(feature = "test-support")]
 const TEST_PI_FIXTURE_COMMIT: &str = "13af0760607eb9a898ea4951515df3c10b93d138";
 #[cfg(feature = "test-support")]
-const TESTACODA_FIXTURE_COMMIT: &str = "4b744aa54afb1d5acfc9436b8b9865febcb48127";
+const TESTACODA_FIXTURE_COMMIT: &str = "f08cd57ae0fb3a92bc7c539ede83e8babd750504";
 
 #[cfg(feature = "test-support")]
 fn is_pinned_test_fixture_revision(repository_url: &str, git_ref: &str, commit: &str) -> bool {

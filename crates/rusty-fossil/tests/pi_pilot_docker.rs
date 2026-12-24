@@ -8,7 +8,7 @@ use bollard::errors::Error as BollardError;
 use bollard::query_parameters::InspectContainerOptions;
 use bollard::{API_DEFAULT_VERSION, Docker};
 use fossil_core::contract::SoyuzRunStatus;
-use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
+use fossil_core::ids::{ClaimCallbackId, EventId, QueueLeaseId, QueueMessageId, RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
 use fossil_core::queue::{
     CloudflarePullResponse, CloudflareQueueMessage, PublishMode, SoyuzRunRequest,
@@ -20,12 +20,14 @@ use fossil_soyuz::{
     SoyuzClient, SoyuzClientConfig, StartedRequest, WorkerClaimRequest,
 };
 use fossil_storage::{ContainerLaunchState, SqliteStore};
+use fossil_supervisor::publication_handoff::handoff_validated_testacoda_pr;
 use fossil_supervisor::{
     DockerRuntimeConfig, DockerSupervisor, PiFixtureRuntime, SupervisorIpcClient,
     SupervisorIpcServer, SupervisorLimits, SyntheticScenario,
 };
 use fossil_workspace::{
-    RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, WorkspaceChange, WorkspaceIdentity,
+    RepositoryPolicy, TEST_PI_FIXTURE_REPOSITORY_URL, TESTACODA_TASK_PROMPT, WorkspaceChange,
+    WorkspaceIdentity, testacoda_pr_request_matches,
 };
 use ring::digest::{SHA256, digest};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
@@ -52,7 +54,7 @@ const TASK_PROMPT: &str = "Read README.md and use the write tool once to replace
 const FIXTURE_CONTENT: &[u8] = b"# Pi fixture\n\nChanged by the real Pi tool call.\n";
 const BASE_CONTENT: &[u8] = b"# Pi fixture\n\nOriginal text.\n";
 const TESTACODA_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/testacoda";
-const TESTACODA_BASE_COMMIT: &str = "4b744aa54afb1d5acfc9436b8b9865febcb48127";
+const TESTACODA_BASE_COMMIT: &str = "f08cd57ae0fb3a92bc7c539ede83e8babd750504";
 const TESTACODA_README_BASE_BLOB: &str = "98b66347ab5b709095e62e5d827e3ae9b901f7ac";
 const TESTACODA_DIFF_SHA256: &str =
     "0a1d68de3ae5a97f67bcfe5d45877cd27934fe09daf001358038789295ff2bfc";
@@ -60,7 +62,6 @@ const TESTACODA_README_OLD_LINE: &str =
     "These source counts are estimates. See docs/metrics.md for the scan limits and methodology.";
 const TESTACODA_README_NEW_LINE: &str = "These source counts are estimates. See [docs/metrics.md](docs/metrics.md) for the scan limits and methodology.";
 const TESTACODA_VALIDATION: &str = "testacoda:metrics-link-v1";
-const TESTACODA_TASK_PROMPT: &str = "Edit README.md only. In the sentence beginning `These source counts are estimates.`, change the `docs/metrics.md` path into the Markdown link `[docs/metrics.md](docs/metrics.md)`. Preserve all other README bytes and do not edit any other file.";
 
 #[derive(Clone)]
 struct CaptureWriter(Arc<StdMutex<Vec<u8>>>);
@@ -353,8 +354,13 @@ impl Harness {
                 scenario.task_prompt(),
             )
         } else {
-            coordinator
-                .with_pi_fixture_pilot_for_test(scenario.repository_url(), scenario.task_prompt())
+            let coordinator = coordinator
+                .with_pi_fixture_pilot_for_test(scenario.repository_url(), scenario.task_prompt());
+            if scenario == PilotScenario::Testacoda {
+                coordinator.with_testacoda_pr()
+            } else {
+                coordinator
+            }
         }
         .with_supervisor_client(client);
         let coordinator = Arc::new(coordinator);
@@ -1230,6 +1236,287 @@ async fn pi_fixture_coordinator_reconstruction_and_duplicate_complete_once_with_
     assert_container_absent(&docker, &completed.container_name).await;
     harness.cleanup_workspace(&completed).await;
     harness.stop_ipc().await;
+}
+
+fn mock_provider_accepted_requests() -> usize {
+    let provider = required("FOSSIL_PI_PILOT_MOCK_PROVIDER_CONTAINER_ID");
+    let output = Command::new("docker")
+        .args(["logs", &provider])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout)
+        .matches("mock-provider: accepted")
+        .count()
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated mock broker, pinned Pi image, and staged Testacoda source"]
+async fn testacoda_pr_fixture_handoff_replays_without_another_launch() {
+    // The fixture uses the real pinned worker and mock inference. The test
+    // drives the production trusted handoff while the exit barrier is held.
+    let mut harness = Harness::build(true, PublishMode::Pr, PilotScenario::Testacoda).await;
+    let request = harness.message.decode_envelope().unwrap().request;
+    assert!(testacoda_pr_request_matches(&request));
+    let mut denied = request.clone();
+    denied.changed_files_allowlist = Some(vec!["README.md".into(), "other".into()]);
+    assert!(!testacoda_pr_request_matches(&denied));
+    let mut denied_message = harness.message.clone();
+    let mut denied_envelope = denied_message.decode_envelope().unwrap();
+    denied_envelope.request = denied;
+    denied_message.body = base64::engine::general_purpose::STANDARD
+        .encode(serde_json::to_vec(&denied_envelope).unwrap());
+    assert_eq!(
+        harness.coordinator.process(denied_message).await,
+        QueueDisposition::Acknowledge
+    );
+    assert!(harness.store.get_run(harness.run_id).is_err());
+    let rejected_scope = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(rejected_scope.request_count("publication-intents"), 0);
+    assert_eq!(harness.deliver().await, QueueDisposition::Acknowledge);
+    harness.wait_for_publication_barrier().await;
+    let launch = harness
+        .store
+        .container_launch(harness.run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        launch.resolved_commit.as_deref(),
+        Some(TESTACODA_BASE_COMMIT)
+    );
+    let identity = WorkspaceIdentity::parse(launch.workspace_identity.as_deref().unwrap()).unwrap();
+    let policy =
+        RepositoryPolicy::new(&harness.workspace_root, [TESTACODA_REPOSITORY_URL]).unwrap();
+    let workspace = policy
+        .restore_prepared_workspace(
+            identity,
+            TESTACODA_REPOSITORY_URL,
+            "main",
+            TESTACODA_BASE_COMMIT,
+        )
+        .await
+        .unwrap();
+    let run = harness.store.get_run(harness.run_id).unwrap();
+    let started = harness
+        .soyuz_client
+        .reconcile_started(
+            harness.run_id,
+            run.start_callback_id.unwrap(),
+            harness.worker_id.clone(),
+            run.claim_callback_id.unwrap(),
+        )
+        .await
+        .unwrap();
+    let gate = harness
+        .soyuz_client
+        .verify_execution_gate(&started)
+        .await
+        .unwrap();
+    let readme = workspace.path().join("README.md");
+    let approved = std::fs::read(&readme).unwrap();
+    assert_eq!(
+        approved,
+        std::fs::read(required_path("FOSSIL_PI_PILOT_EXPECTED_README_FILE")).unwrap()
+    );
+    assert!(mock_provider_accepted_requests() > 0);
+    let inference_count = mock_provider_accepted_requests();
+
+    // A corrupted result must leave no manifest, validation event or intent.
+    std::fs::write(&readme, [approved.as_slice(), b"unexpected\n"].concat()).unwrap();
+    assert!(
+        handoff_validated_testacoda_pr(
+            &harness.store,
+            &harness.soyuz_client,
+            &gate,
+            &policy,
+            &workspace
+        )
+        .await
+        .is_err()
+    );
+    let rejected = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(rejected.request_count("publication-manifests"), 0);
+    assert_eq!(rejected.publication_evidence_count, 0);
+    assert_eq!(rejected.eligible_publication_intent_count(), 0);
+    assert!(
+        harness
+            .store
+            .publication_artifact(harness.run_id)
+            .unwrap()
+            .is_none()
+    );
+    std::fs::write(&readme, &approved).unwrap();
+
+    harness
+        .simulator
+        .fail_after_commit_once(harness.run_id, "publication-manifests")
+        .await;
+    assert!(
+        handoff_validated_testacoda_pr(
+            &harness.store,
+            &harness.soyuz_client,
+            &gate,
+            &policy,
+            &workspace
+        )
+        .await
+        .is_err()
+    );
+    let reserved = harness
+        .store
+        .publication_artifact(harness.run_id)
+        .unwrap()
+        .unwrap();
+    harness
+        .simulator
+        .fail_after_commit_once(harness.run_id, "events")
+        .await;
+    assert!(
+        handoff_validated_testacoda_pr(
+            &harness.store,
+            &harness.soyuz_client,
+            &gate,
+            &policy,
+            &workspace
+        )
+        .await
+        .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    harness
+        .simulator
+        .fail_after_commit_once(harness.run_id, "publication-intents")
+        .await;
+    assert!(
+        handoff_validated_testacoda_pr(
+            &harness.store,
+            &harness.soyuz_client,
+            &gate,
+            &policy,
+            &workspace
+        )
+        .await
+        .is_err()
+    );
+    let reopened =
+        SqliteStore::open(harness._directory.path().join("state/fossil.sqlite3")).unwrap();
+    handoff_validated_testacoda_pr(&reopened, &harness.soyuz_client, &gate, &policy, &workspace)
+        .await
+        .unwrap();
+    let once = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(once.publication_evidence_count, 1);
+    assert_eq!(once.eligible_publication_intent_count(), 1);
+    assert_eq!(once.callback_count("events"), 1);
+    let publication_id = once
+        .publication_intent
+        .as_ref()
+        .unwrap()
+        .publication_id
+        .clone();
+    let restored = reopened
+        .publication_artifact(harness.run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.artifact_id, reserved.artifact_id);
+    assert_eq!(restored.validation_event_id, reserved.validation_event_id);
+    handoff_validated_testacoda_pr(&reopened, &harness.soyuz_client, &gate, &policy, &workspace)
+        .await
+        .unwrap();
+    let repeated = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(
+        repeated.publication_intent.as_ref().unwrap().publication_id,
+        publication_id
+    );
+    assert_eq!(
+        repeated.request_count("publication-intents"),
+        once.request_count("publication-intents")
+    );
+    assert_eq!(repeated.callback_count("events"), 1);
+
+    harness
+        .simulator
+        .fail_after_commit_once(harness.run_id, "completed")
+        .await;
+    harness.release_publication_barrier();
+    let completed = harness
+        .wait_for_state(ContainerLaunchState::CleanupCompleted)
+        .await;
+    assert_eq!(completed.outcome_class.as_deref(), Some("pi_completed"));
+    let terminal_id = completed.terminal_callback_id.unwrap();
+    let first_completion = harness.coordinator.replay_pending_callbacks(100).await;
+    assert_eq!(first_completion.retried, 1);
+    assert_eq!(
+        harness
+            .simulator
+            .snapshot(harness.run_id)
+            .await
+            .unwrap()
+            .status,
+        SoyuzRunStatus::Completed
+    );
+    harness.stop_ipc().await;
+    let ipc =
+        SupervisorIpcClient::new(harness._directory.path().join("unused.sock"), IPC_TOKEN).unwrap();
+    let controller = AuthorizationCoordinator::new(
+        Arc::new(harness.soyuz_client.clone()),
+        reopened,
+        harness.worker_id.clone(),
+    )
+    .with_pi_fixture_pilot_for_test(
+        TESTACODA_REPOSITORY_URL,
+        fossil_workspace::TESTACODA_TASK_PROMPT,
+    )
+    .with_testacoda_pr()
+    .with_supervisor_client(ipc.clone());
+    let mut delivered = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if controller.replay_pending_callbacks(100).await.delivered == 1 {
+            delivered = true;
+            break;
+        }
+    }
+    assert!(delivered);
+    assert_eq!(
+        harness
+            .store
+            .container_launch(harness.run_id)
+            .unwrap()
+            .unwrap()
+            .terminal_callback_id,
+        Some(terminal_id)
+    );
+    let mut duplicate = harness.message.clone();
+    duplicate.id = QueueMessageId::parse(format!("duplicate-{}", uuid::Uuid::now_v7())).unwrap();
+    duplicate.lease_id = QueueLeaseId::parse(format!("lease-{}", uuid::Uuid::now_v7())).unwrap();
+    assert_eq!(
+        controller.process(duplicate).await,
+        QueueDisposition::Acknowledge
+    );
+    assert_eq!(ipc.metrics().requests, 0);
+    assert_eq!(mock_provider_accepted_requests(), inference_count);
+    let final_state = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(final_state.callback_count("completed"), 1);
+    assert_eq!(final_state.request_count("completed"), 2);
+    assert_eq!(final_state.publication_evidence_count, 1);
+    assert_eq!(final_state.eligible_publication_intent_count(), 1);
+    assert_eq!(
+        final_state
+            .publication_intent
+            .as_ref()
+            .unwrap()
+            .publication_id,
+        publication_id
+    );
+    harness.cleanup_workspace(&completed).await;
+    println!(
+        "Offline PR fixture: run={} artifact={} validation_event={} publication={} terminal_event={} completion=1 duplicate_launches=0",
+        harness.run_id,
+        reserved.artifact_id,
+        reserved.validation_event_id,
+        publication_id,
+        terminal_id
+    );
 }
 
 #[tokio::test]
@@ -2551,7 +2838,20 @@ fn queue_message_with_scenario(
     envelope.request.task_prompt = Some(scenario.task_prompt().to_owned());
     envelope.request.changed_files_allowlist = Some(vec!["README.md".to_owned()]);
     envelope.request.max_diff_bytes = Some(scenario.max_diff_bytes());
-    envelope.request.validation_commands = Some(vec![scenario.validation().to_owned()]);
+    if matches!(scenario, PilotScenario::Testacoda)
+        && envelope.request.publish_mode == PublishMode::Pr
+    {
+        envelope.request.allowlist = None;
+        envelope.request.validation = None;
+        envelope.request.auto_lint_cleanup = None;
+    }
+    envelope.request.validation_commands = if matches!(scenario, PilotScenario::Testacoda)
+        && envelope.request.publish_mode == PublishMode::Pr
+    {
+        None
+    } else {
+        Some(vec![scenario.validation().to_owned()])
+    };
     message.body =
         base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&envelope).unwrap());
     message
