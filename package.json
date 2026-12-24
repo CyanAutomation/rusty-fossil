@@ -1,0 +1,14 @@
+{
+  "name": "rusty-fossil-js-quality",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Development-only JavaScript and TypeScript audit tooling for Rusty Fossil",
+  "scripts": {
+    "fallow:audit": "fallow audit",
+    "fallow:staged": "fallow audit --staged --gate new-only",
+    "test:fallow": "node --test scripts/fallow-ci-report.test.mjs"
+  },
+  "devDependencies": {
+    "fallow": "3.59.1"
+  }
+}
