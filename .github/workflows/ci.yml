@@ -104,9 +104,11 @@ jobs:
       - name: Check Compose configuration and socket isolation
         run: node --test deploy/compose.test.mjs
       - name: Test versioned workerless release bundle
-        run: node --test deploy/compose-release.test.mjs
+        run: node --test deploy/compose-release.test.mjs deploy/compose-v107.test.mjs
       - name: Check release helper syntax
-        run: bash -n deploy/compose/v1/fossil-release.sh
+        run: |
+          bash -n deploy/compose/v1/fossil-release.sh
+          bash -n deploy/compose/v1.0.7/fossil-release.sh
 
   api-docs:
     name: Type-check the API docs renderer and verify its bundle
