@@ -699,3 +699,12 @@ test("rerun refuses to replace a missing IPC secret after installation", () => {
     f.cleanup();
   }
 });
+
+test("Pi supervisor uses the host workspace path for worker bind mounts", () => {
+  const compose = readFileSync(join(repositoryRoot, "docker-compose.pi.yml"), "utf8");
+  const supervisor = compose.split("\n  fossil-supervisord:\n")[1]?.split("\nsecrets:\n")[0];
+  assert.ok(supervisor, "Pi supervisor configuration must exist");
+  const hostPath = "${FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR}";
+  assert.ok(supervisor.includes(`      FOSSIL_SUPERVISOR_PI_WORKSPACE_ROOT: ${hostPath}\n`));
+  assert.match(supervisor, /source: \$\{FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR:\?[^}\n]+\}\n        target: \$\{FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR\}\n        bind:\n          create_host_path: false/);
+});

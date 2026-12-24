@@ -59,7 +59,8 @@ services:
     environment:
       FOSSIL_SUPERVISOR_EXECUTION_MODE: ${FOSSIL_SUPERVISOR_EXECUTION_MODE:-disabled}
       FOSSIL_SUPERVISOR_IMAGE: ${FOSSIL_SUPERVISOR_IMAGE:-}
-      FOSSIL_SUPERVISOR_PI_WORKSPACE_ROOT: /var/lib/rusty-fossil/workspaces
+      # Worker bind sources are resolved by the Docker host.
+      FOSSIL_SUPERVISOR_PI_WORKSPACE_ROOT: ${FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR}
       FOSSIL_SUPERVISOR_PI_WORKER_NETWORK: ${FOSSIL_SUPERVISOR_PI_WORKER_NETWORK:-rusty-fossil-pi-worker-internal}
       FOSSIL_SUPERVISOR_PI_MODEL: ${FOSSIL_GATEWAY_MODEL:?Set the exact approved provider model ID}
       FOSSIL_SUPERVISOR_GATEWAY_SIGNING_KEY_FILE: /run/secrets/fossil_gateway_signing_key
@@ -70,7 +71,7 @@ services:
     volumes:
       - type: bind
         source: ${FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR:?Create a private workspace root owned by the supervisor service account}
-        target: /var/lib/rusty-fossil/workspaces
+        target: ${FOSSIL_SUPERVISOR_WORKSPACES_HOST_DIR}
         bind:
           create_host_path: false
       - type: bind
