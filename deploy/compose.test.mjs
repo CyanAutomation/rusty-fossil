@@ -299,6 +299,22 @@ test("Compose keeps Docker Engine access inside fossil-supervisord", () => {
     );
     const piOverlay = JSON.parse(piOverlayRendered);
     const broker = piOverlay.services["fossil-gateway-broker"];
+    const piSupervisor = piOverlay.services["fossil-supervisord"];
+    assert.equal(
+      piSupervisor.environment.FOSSIL_SUPERVISOR_GATEWAY_CA_FILE,
+      gatewayTlsCertificate,
+      "supervisor must use the host CA path as the Docker worker bind source",
+    );
+    assert.ok(
+      piSupervisor.volumes.some(
+        (volume) =>
+          volume.type === "bind" &&
+          volume.source === gatewayTlsCertificate &&
+          volume.target === gatewayTlsCertificate &&
+          volume.read_only === true,
+      ),
+      "supervisor must mount the host CA read-only at the Docker-visible source path",
+    );
     assert.deepEqual(broker.profiles, ["pi-pilot"]);
     assert.equal(broker.image, "cyanautomation/rusty-fossil:latest");
     assert.equal(broker.build, undefined, "the broker overlay uses the published runtime image");
