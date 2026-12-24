@@ -179,7 +179,7 @@ test('structured artifact and examples are bounded, attributed, and command-safe
   assert.equal(artifact.findings[0].path, 'src/a.js');
   assert.doesNotMatch(JSON.stringify(artifact), /SECRET_FRAGMENT|::error::|src\/inherited/);
   const summary = summarize(result);
-  assert.equal(summary.match(/^- (?:Worsened|Introduced) complexity:/gm).length, 10);
+  assert.equal((summary.match(/^- (?:Worsened|Introduced) complexity:/gm) ?? []).length, 10);
   assert.doesNotMatch(summary, /SECRET_FRAGMENT|::error::|src\/inherited/);
 });
 
