@@ -6,6 +6,15 @@ Soyuz remains the sole run-control authority through every phase. Rusty-Fossil n
 
 **Status: DEFAULT-OFF PILOT IMPLEMENTED; commissioning not ready.** The durable execution descriptor has a code-selected workload kind; Queue-derived work remains governed by trusted local policy. The normal runtime now supports one explicit operator-owned Testacoda-only Pi profile with repository preparation, fixed prompt staging, a run-fenced broker token, trusted exact-diff validation, completion persistence and scoped cleanup. Queue input cannot choose the repository, image, prompt, model or publication mode. The capability requires separate controller and supervisor opt-ins and is disabled by default. An isolated Docker integration with normal runtime binaries, fake Soyuz and mock inference passes, including authorization failures and duplicate delivery. No production deployment, live provider request, Testacoda write or native ARM64 Agentlab run was performed. See [the pilot record](TESTACODA-NORMAL-RUNTIME-PILOT.md).
 
+## Deployment usability — versioned convenience installer (planned)
+
+The deployment target is a single download/install entry point for a known Linux AMD64/ARM64 Docker host. See [ADR 0016](DECISIONS/0016-versioned-convenience-installer.md) for the design and acceptance tests.
+
+- First complete the current versioned candidate and live qualification gates. Do not alter existing bundle pins in place.
+- Add a small, inspectable, versioned bootstrap script and authenticated release metadata. Select an explicitly reviewed version, verify its archive, and invoke the existing `fossil-release.sh` preflight/install/status functions; avoid duplicating installer logic.
+- Verify a clean ARM64 installation, idempotent reruns, failure-before-mutation, readable diagnostics, compatible upgrade/rollback, file-based secrets, preserved state and default-off execution and Queue intake. A successful install is not live worker qualification.
+- Publish the script only with a verified release and document the exact download and verification steps in the README. No automatic installation of Docker, privileged account changes, live Queue traffic, or firewall/network changes.
+
 ## Phase 0 — Contract and architecture baseline
 
 Completed: Soyuz contract and requirement IDs, Kaseki operation index, OpenAPI, compatibility inventory and trust boundary are recorded.

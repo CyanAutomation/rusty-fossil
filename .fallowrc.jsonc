@@ -1,0 +1,8 @@
+{
+  "$schema": "./node_modules/fallow/schema.json",
+  // Entrypoints are invoked from the served page, the Pi image, and the mock-provider container.
+  "entry": ["docs-ui/src/docs.ts", "worker/pi/worker.mjs", "worker/pi/test/mock-provider.mjs", "scripts/fallow-ci-report.mjs"],
+  "supportEntry": ["docs-ui/test/docs.test.mjs", "worker/pi/worker.test.mjs", "worker/pi/release.test.mjs", "worker/pi/test/mock-provider.test.mjs", "deploy/compose.test.mjs", "deploy/compose-release.test.mjs", "scripts/fallow-ci-report.test.mjs"],
+  // The renderer's TypeScript source is audited above; this exact generated asset is not.
+  "ignorePatterns": ["crates/rusty-fossil/static/docs.js"]
+}
