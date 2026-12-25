@@ -11,10 +11,12 @@ const archive = "deploy/compose/releases/rusty-fossil-compose-v1.0.11.tar.gz";
 const read = (path) => readFileSync(path, "utf8");
 const lock = JSON.parse(read(`${bundle}/bundle.lock.json`));
 
-test("local candidate binds the reviewed worker and cannot claim a published runtime", () => {
+test("published candidate binds the reviewed worker and immutable runtime", () => {
   const worker = read("crates/fossil-storage/src/pi-worker-release-image.txt").trim();
-  assert.equal(lock.releaseStatus, "candidate_local_arm64");
-  assert.match(lock.images.runtime.reference, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(lock.releaseStatus, "candidate_published_qualification_pending");
+  assert.match(lock.images.runtime.reference, /^cyanautomation\/rusty-fossil@sha256:[a-f0-9]{64}$/);
+  assert.equal(lock.sourceCommit, "c1ab8266e44b69f28ecd3c411d598deb23bfabdb");
+  assert.deepEqual(lock.images.runtime.embeddedWorkerVerifiedOn, ["linux/amd64", "linux/arm64"]);
   assert.equal(lock.images.runtime.trustedPiWorkerReference, worker);
   assert.equal(lock.images.piWorker.reference, worker);
   assert.equal(read(`${bundle}/pi-worker-image`).trim(), worker);
@@ -34,7 +36,7 @@ test("Pi overlay uses separate signing key files and explicit project network", 
   assert.match(read(`${bundle}/compose.networks.yaml`), /RUSTY_FOSSIL_PI_WORKER_SUBNET/);
 });
 
-test("local candidate archive and bootstrap manifest bind the exact files", () => {
+test("published candidate archive and bootstrap manifest bind the exact files", () => {
   const digest = createHash("sha256").update(readFileSync(archive)).digest("hex");
   const manifest = JSON.parse(read("deploy/bootstrap/manifests/v1.0.11.json"));
   assert.equal(manifest.archiveSha256, digest);

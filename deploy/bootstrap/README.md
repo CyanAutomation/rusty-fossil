@@ -1,9 +1,8 @@
 # ADR 0016 bootstrap
 
-**Implementation under review.** This bootstrap and the v1.0.9 manifest are
-local release tooling. No qualified bootstrap or release assets have been
-published. v1.0.9 remains a candidate. Its archive and earlier releases are
-unchanged.
+**Implementation under review.** The v1.0.11 published-image bundle remains
+an unqualified candidate. No release assets or signed installer attestation
+are published by this change alone. Earlier frozen releases remain unchanged.
 
 The single downloaded shell file uses Python 3's standard library for bounded
 archive parsing. Linux, Python 3, curl, Docker Engine and Compose are required.
@@ -20,6 +19,25 @@ A checksum fetched beside an untrusted download does not establish
 provenance. Do not run the installer if that record is unavailable. This
 repository's candidate manifest is a test input and is not an independently
 authenticated release record.
+
+For v1.0.11, the `Attest v1.0.11 installer manifest` workflow signs the
+installer and manifest on a reviewed push to main. After that workflow succeeds,
+obtain its exact source commit through the approved release review channel.
+Verify both downloaded files against the expected workflow and commit before
+running the installer. The manifest digest may then be calculated from the
+verified file. A failed or unavailable attestation blocks installation.
+
+    gh attestation verify install-rusty-fossil.sh --repo CyanAutomation/rusty-fossil \
+      --signer-workflow CyanAutomation/rusty-fossil/.github/workflows/attest-v1011-installer.yml \
+      --source-ref refs/heads/main --source-digest "$APPROVED_RELEASE_COMMIT" --deny-self-hosted-runners
+    gh attestation verify v1.0.11.json --repo CyanAutomation/rusty-fossil \
+      --signer-workflow CyanAutomation/rusty-fossil/.github/workflows/attest-v1011-installer.yml \
+      --source-ref refs/heads/main --source-digest "$APPROVED_RELEASE_COMMIT" --deny-self-hosted-runners
+    sha256sum v1.0.11.json
+
+The workflow attests the repository files. It does not publish GitHub Release
+assets or qualify the candidate. An authorized release operator must publish
+the identical bytes at the documented locations or use the offline file flags.
 
 Download the installer to a new local file, check the independently supplied
 digest, and inspect the file before running it.
