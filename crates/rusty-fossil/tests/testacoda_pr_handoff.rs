@@ -56,6 +56,11 @@ async fn trusted_api_pr_handoff_replays_once_and_rejects_failed_validation() {
     exercise_handoff(TestacodaPrPolicy::ApiV2).await;
 }
 
+#[tokio::test]
+async fn trusted_task_approved_api_pr_handoff_replays_once_and_rejects_failed_validation() {
+    exercise_handoff(TestacodaPrPolicy::ApiV3).await;
+}
+
 async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
     let temp = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -77,7 +82,7 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
             TESTACODA_README_NEW_LINE,
             TESTACODA_TASK_PROMPT,
         ),
-        TestacodaPrPolicy::ApiV2 => (
+        TestacodaPrPolicy::ApiV2 | TestacodaPrPolicy::ApiV3 => (
             "See docs/api.md for response details.",
             "See [docs/api.md](docs/api.md) for response details.",
             TESTACODA_API_TASK_PROMPT,
@@ -323,6 +328,20 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
     let coordinator = match pr_policy {
         TestacodaPrPolicy::MetricsV1 => coordinator.with_testacoda_pr(),
         TestacodaPrPolicy::ApiV2 => coordinator.with_testacoda_pr_v2(),
+        TestacodaPrPolicy::ApiV3 => {
+            let approval = temp.path().join("task-approval.json");
+            let blob = git(&source, &["rev-parse", "HEAD:README.md"]);
+            fs::write(
+                &approval,
+                serde_json::to_vec(&serde_json::json!({
+                    "schemaVersion": 1, "runId": run_id, "commit": base, "readmeBlob": blob
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(&approval, fs::Permissions::from_mode(0o600)).unwrap();
+            coordinator.with_testacoda_pr_v3(approval)
+        }
     }
     .with_supervisor_client(ipc.clone());
     let mut message = raw.result.unwrap().messages.remove(0);
@@ -342,4 +361,74 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
         once.request_count("publication-intents")
     );
     assert_eq!(replay.publication_evidence_count, 1);
+
+    if pr_policy == TestacodaPrPolicy::ApiV3 {
+        // A valid v2-shaped request for a different run must never reach Soyuz claim/start.
+        let other_run = RunId::parse(&Uuid::now_v7().to_string()).unwrap();
+        sim.seed_queued_run_with_request(
+            other_run,
+            "testacoda-pr-fixture",
+            envelope.request.clone(),
+        )
+        .await;
+        envelope.run_id = other_run;
+        let mut message = serde_json::from_slice::<CloudflarePullResponse>(include_bytes!(
+            "../../fossil-core/tests/fixtures/cloudflare-pull-v1.json"
+        ))
+        .unwrap()
+        .result
+        .unwrap()
+        .messages
+        .remove(0);
+        message.body = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&envelope).unwrap());
+        let disposition = coordinator.process(message.clone()).await;
+        let rejected = sim.snapshot(other_run).await.unwrap();
+        assert_eq!(
+            rejected.request_count("claim"),
+            0,
+            "unapproved run reached claim"
+        );
+        assert_eq!(
+            rejected.request_count("started"),
+            0,
+            "unapproved run reached start"
+        );
+        assert_eq!(disposition, QueueDisposition::Acknowledge);
+
+        // Loss of the approval must retry without claiming the run.
+        fs::remove_file(temp.path().join("task-approval.json")).unwrap();
+        assert!(matches!(
+            coordinator.process(message.clone()).await,
+            QueueDisposition::Retry { .. }
+        ));
+        let unavailable = sim.snapshot(other_run).await.unwrap();
+        assert_eq!(unavailable.request_count("claim"), 0);
+        assert_eq!(unavailable.request_count("started"), 0);
+
+        // A new operator approval permits the matching run to reach claim/start.
+        let approval = temp.path().join("task-approval.json");
+        let blob = git(&source, &["rev-parse", "HEAD:README.md"]);
+        fs::write(
+            &approval,
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1, "runId": other_run, "commit": base, "readmeBlob": blob
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&approval, fs::Permissions::from_mode(0o600)).unwrap();
+        sim.configure_publication_policy_for_test(
+            other_run,
+            TESTACODA_REPOSITORY_URL,
+            "main",
+            &base,
+            &["pr"],
+        )
+        .await;
+        let _ = coordinator.process(message).await;
+        let approved = sim.snapshot(other_run).await.unwrap();
+        assert_eq!(approved.request_count("claim"), 1);
+        assert_eq!(approved.request_count("started"), 1);
+    }
 }

@@ -79,11 +79,12 @@ pub enum SupervisorExecutionMode {
     TestacodaPilot,
     TestacodaPr,
     TestacodaPrV2,
+    TestacodaPrV3,
 }
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[error(
-    "supervisor execution mode must be 'disabled', 'synthetic', 'testacoda_pilot', 'testacoda_pr', or 'testacoda_pr_v2'"
+    "supervisor execution mode must be 'disabled', 'synthetic', 'testacoda_pilot', 'testacoda_pr', 'testacoda_pr_v2', or 'testacoda_pr_v3'"
 )]
 pub struct SupervisorExecutionModeParseError;
 
@@ -97,6 +98,7 @@ impl FromStr for SupervisorExecutionMode {
             "testacoda_pilot" => Ok(Self::TestacodaPilot),
             "testacoda_pr" => Ok(Self::TestacodaPr),
             "testacoda_pr_v2" => Ok(Self::TestacodaPrV2),
+            "testacoda_pr_v3" => Ok(Self::TestacodaPrV3),
             _ => Err(SupervisorExecutionModeParseError),
         }
     }
@@ -106,7 +108,11 @@ impl SupervisorExecutionMode {
     pub const fn execution_enabled(self) -> bool {
         matches!(
             self,
-            Self::Synthetic | Self::TestacodaPilot | Self::TestacodaPr | Self::TestacodaPrV2
+            Self::Synthetic
+                | Self::TestacodaPilot
+                | Self::TestacodaPr
+                | Self::TestacodaPrV2
+                | Self::TestacodaPrV3
         )
     }
 }
@@ -209,6 +215,7 @@ pub struct DockerRuntimeConfig {
     socket_path: PathBuf,
     limits: SupervisorLimits,
     testacoda_pilot: Option<TestacodaPilotRuntime>,
+    testacoda_approval_file: Option<PathBuf>,
     #[cfg(feature = "test-support")]
     pi_fixture: Option<PiFixtureRuntime>,
     #[cfg(feature = "test-support")]
@@ -320,7 +327,8 @@ impl DockerRuntimeConfig {
             }
             SupervisorExecutionMode::TestacodaPilot
             | SupervisorExecutionMode::TestacodaPr
-            | SupervisorExecutionMode::TestacodaPrV2 => {
+            | SupervisorExecutionMode::TestacodaPrV2
+            | SupervisorExecutionMode::TestacodaPrV3 => {
                 return Err(DockerConfigError::InvalidTestacodaPilot);
             }
         };
@@ -489,6 +497,7 @@ impl DockerRuntimeConfig {
             socket_path,
             limits,
             testacoda_pilot: None,
+            testacoda_approval_file: None,
             #[cfg(feature = "test-support")]
             pi_fixture: None,
             #[cfg(feature = "test-support")]
@@ -524,6 +533,7 @@ impl DockerRuntimeConfig {
         match self.execution_mode {
             SupervisorExecutionMode::TestacodaPr => Some(TestacodaPrPolicy::MetricsV1),
             SupervisorExecutionMode::TestacodaPrV2 => Some(TestacodaPrPolicy::ApiV2),
+            SupervisorExecutionMode::TestacodaPrV3 => Some(TestacodaPrPolicy::ApiV3),
             _ => None,
         }
     }
@@ -571,6 +581,40 @@ impl DockerRuntimeConfig {
         Ok(config)
     }
 
+    /// The operator file is independent of the Queue and is re-read when
+    /// checking a launch or publication. A removed approval fails closed.
+    pub(crate) fn approved_testacoda_task(
+        &self,
+        run_id: fossil_core::ids::RunId,
+        commit: &str,
+    ) -> Result<crate::testacoda_approval::TaskApproval, DockerConfigError> {
+        let path = self
+            .testacoda_approval_file
+            .as_deref()
+            .ok_or(DockerConfigError::InvalidTestacodaPilot)?;
+        let approval = crate::testacoda_approval::TaskApproval::read(path)
+            .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
+        if !approval.matches(run_id, commit) {
+            return Err(DockerConfigError::InvalidTestacodaPilot);
+        }
+        Ok(approval)
+    }
+
+    pub fn with_testacoda_pr_v3(
+        image: impl Into<String>,
+        socket_path: impl Into<PathBuf>,
+        limits: SupervisorLimits,
+        pilot: TestacodaPilotRuntime,
+        approval_file: PathBuf,
+    ) -> Result<Self, DockerConfigError> {
+        crate::testacoda_approval::TaskApproval::read(&approval_file)
+            .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
+        let mut config = Self::with_testacoda_pilot(image, socket_path, limits, pilot)?;
+        config.execution_mode = SupervisorExecutionMode::TestacodaPrV3;
+        config.testacoda_approval_file = Some(approval_file);
+        Ok(config)
+    }
+
     pub(crate) fn effective_policy_json(&self) -> String {
         if let Some(pilot) = &self.testacoda_pilot {
             return serde_json::json!({
@@ -587,6 +631,7 @@ impl DockerRuntimeConfig {
                 "workload": match self.testacoda_pr_policy() {
                     Some(TestacodaPrPolicy::MetricsV1) => "testacoda-readme-pr-v1",
                     Some(TestacodaPrPolicy::ApiV2) => "testacoda-readme-pr-v2",
+                    Some(TestacodaPrPolicy::ApiV3) => "testacoda-readme-pr-v3",
                     None => "testacoda-readme-pilot-v1",
                 },
                 "workspace_group_id": unsafe { libc::getegid() },

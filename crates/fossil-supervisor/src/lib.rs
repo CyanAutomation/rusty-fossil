@@ -349,3 +349,6 @@ fn container_name(authorization: &ExecutionGateAuthorization) -> String {
     });
     format!("rusty-fossil-synth-{}-{hash:016x}", authorization.run_id())
 }
+
+mod testacoda_approval;
+pub use testacoda_approval::{InvalidTaskApproval, TaskApproval};

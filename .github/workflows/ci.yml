@@ -106,13 +106,14 @@ jobs:
       - name: Check Compose configuration and socket isolation
         run: node --test deploy/compose.test.mjs
       - name: Test versioned workerless release bundle
-        run: node --test deploy/compose-release.test.mjs deploy/compose-v107.test.mjs deploy/compose-v108.test.mjs deploy/compose-v109.test.mjs deploy/compose-v110.test.mjs
+        run: node --test deploy/compose-release.test.mjs deploy/compose-v107.test.mjs deploy/compose-v108.test.mjs deploy/compose-v109.test.mjs deploy/compose-v110.test.mjs deploy/compose-v111.test.mjs
       - name: Check release helper syntax
         run: |
           bash -n deploy/compose/v1/fossil-release.sh
           bash -n deploy/compose/v1.0.7/fossil-release.sh
           bash -n deploy/compose/v1.0.9/fossil-release.sh
           bash -n deploy/compose/v1.0.10/fossil-release.sh
+          bash -n deploy/compose/v1.0.11/fossil-release.sh
           bash -n deploy/bootstrap/install-rusty-fossil.sh
       - name: Test the offline release bootstrap
         run: python3 -m unittest discover -s deploy/bootstrap -p 'test_*.py' -v

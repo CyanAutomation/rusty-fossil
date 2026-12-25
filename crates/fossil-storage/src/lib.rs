@@ -1650,7 +1650,7 @@ impl SqliteStore {
                 // The PR profile is checked against the exact request below.
                 matches!(
                     profile.profile_version.as_str(),
-                    "pi-coding-v1" | "testacoda-pr-v1" | "testacoda-pr-v2"
+                    "pi-coding-v1" | "testacoda-pr-v1" | "testacoda-pr-v2" | "testacoda-pr-v3"
                 ) && scenario == fossil_core::execution::SyntheticScenario::Success
                     && is_allowed_pi_worker_image(&profile.image_identity)
                     && profile
@@ -1772,6 +1772,11 @@ impl SqliteStore {
                     fossil_workspace::testacoda_pr_v2_request_matches(request)
                         && profile.resolved_commit.as_deref()
                             == Some(fossil_workspace::TESTACODA_API_BASE)
+                }
+                // The supervisor independently verifies the operator approval
+                // against this run and resolved commit before execution and handoff.
+                PublishMode::Pr if profile.profile_version == "testacoda-pr-v3" => {
+                    fossil_workspace::testacoda_pr_v2_request_matches(request)
                 }
                 #[cfg(feature = "test-support")]
                 PublishMode::Pr => true,

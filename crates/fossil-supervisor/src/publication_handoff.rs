@@ -251,7 +251,9 @@ pub async fn handoff_validated_testacoda_pr_for(
                 title: Some(
                     match pr_policy {
                         TestacodaPrPolicy::MetricsV1 => "Link source count methodology",
-                        TestacodaPrPolicy::ApiV2 => "Link API response documentation",
+                        TestacodaPrPolicy::ApiV2 | TestacodaPrPolicy::ApiV3 => {
+                            "Link API response documentation"
+                        }
                     }
                     .to_owned(),
                 ),
@@ -260,7 +262,7 @@ pub async fn handoff_validated_testacoda_pr_for(
                         TestacodaPrPolicy::MetricsV1 => {
                             "The trusted validator verified the README-only methodology link."
                         }
-                        TestacodaPrPolicy::ApiV2 => {
+                        TestacodaPrPolicy::ApiV2 | TestacodaPrPolicy::ApiV3 => {
                             "The trusted validator verified the README-only API response link."
                         }
                     }

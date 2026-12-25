@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "bundleVersion": "1.0.11",
+  "archive": "rusty-fossil-compose-v1.0.11.tar.gz",
+  "archiveSha256": "79b01d21c5f10efca30d3358201a923e8a25ca6329f303ec605ee4e31e8807e9",
+  "stateFormat": "rusty-fossil-sqlite-v8",
+  "runtime": "sha256:39cffada3b352d9dd3c2643e72ddb5f899263d04d9133cab4c9d8397ffd0fa85",
+  "piWorker": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+  "releaseStatus": "candidate_local_arm64"
+}

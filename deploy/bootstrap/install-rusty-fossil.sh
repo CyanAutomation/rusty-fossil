@@ -83,7 +83,7 @@ def validate_manifest(path, version, expected):
         fail("invalid archive digest")
     if not re.fullmatch(r"rusty-fossil-sqlite-v[0-9]+", manifest["stateFormat"]):
         fail("invalid state format")
-    local_candidate = version == "1.0.10" and manifest["releaseStatus"] == "candidate_local_arm64"
+    local_candidate = version in ("1.0.10", "1.0.11") and manifest["releaseStatus"] == "candidate_local_arm64"
     runtime_pattern = r"sha256:[a-f0-9]{64}" if local_candidate else r"cyanautomation/rusty-fossil@sha256:[a-f0-9]{64}"
     if not re.fullmatch(runtime_pattern, manifest["runtime"]):
         fail("invalid runtime pin")
@@ -217,7 +217,7 @@ def existing_installation(data, identity, staged):
     destination = data / "bundles" / ("v" + identity["version"])
     if not destination.is_dir() or destination.is_symlink() or (data / "bundles").is_symlink():
         fail("installed bundle is missing or unsafe")
-    files = FILES | LOCAL_CANDIDATE_FILES if identity["version"] == "1.0.10" else FILES
+    files = FILES | LOCAL_CANDIDATE_FILES if identity["version"] in ("1.0.10", "1.0.11") else FILES
     for name in files:
         path = destination / name
         regular(path, MAX_FILE)
@@ -338,7 +338,7 @@ def main():
         fail("manifest SHA-256 must be 64 lowercase hexadecimal characters")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", args.project_name):
         fail("invalid Compose project name")
-    if args.version == "1.0.10" and args.project_name == "rusty-fossil":
+    if args.version in ("1.0.10", "1.0.11") and args.project_name == "rusty-fossil":
         fail("local candidate requires a unique project name")
     if not 1024 <= args.host_port <= 65535:
         fail("host port must be between 1024 and 65535")
@@ -348,8 +348,8 @@ def main():
         fail("offline mode requires both manifest and archive files")
     subnets = None
     if args.network_subnets_file:
-        if args.version != "1.0.10":
-            fail("network overrides require the v1.0.10 candidate")
+        if args.version not in ("1.0.10", "1.0.11"):
+            fail("network overrides require a supported local candidate")
         regular(args.network_subnets_file, MAX_MANIFEST)
         subnets = json.loads(args.network_subnets_file.read_text(encoding="utf-8"))
         if not isinstance(subnets, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in subnets.items()):
