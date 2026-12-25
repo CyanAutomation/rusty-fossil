@@ -151,3 +151,7 @@ other result. Never substitute a client, worker, Kaseki or Kirisame caller
 credential. Keep dispatch off.
 
 The one-PR canary brief remains deferred until the preceding gates pass.
+
+See [the test Queue plan](TEST-QUEUE-PLAN.md) for the proposed Cloudflare
+custom-provider mock route and [credential recovery](KIRISAME-OPERATOR-ROTATION.md)
+for the conditional operator rotation plan. Neither has been executed.
