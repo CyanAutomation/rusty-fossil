@@ -245,6 +245,25 @@ fn test_repository_execution_descriptor() -> ExecutionDescriptor {
     descriptor
 }
 
+fn testacoda_pr_execution_descriptor() -> ExecutionDescriptor {
+    let mut descriptor = execution_descriptor();
+    descriptor.request.repo_url =
+        url::Url::parse(fossil_workspace::TESTACODA_REPOSITORY_URL).unwrap();
+    descriptor.request.git_ref = "main".to_owned();
+    descriptor.request.task_prompt = Some(fossil_workspace::TESTACODA_TASK_PROMPT.to_owned());
+    descriptor.request.changed_files_allowlist = Some(vec!["README.md".to_owned()]);
+    descriptor.request.max_diff_bytes = Some(fossil_workspace::TESTACODA_PR_MAX_DIFF_BYTES);
+    descriptor.request.publish_mode = PublishMode::Pr;
+    descriptor
+}
+
+fn testacoda_pr_launch_profile() -> ContainerLaunchProfile {
+    let mut profile = pi_launch_profile(900_000);
+    profile.profile_version = "testacoda-pr-v1".to_owned();
+    profile.repository_url = Some(fossil_workspace::TESTACODA_REPOSITORY_URL.to_owned());
+    profile
+}
+
 async fn authorization_for(
     run_id: RunId,
     worker_id: WorkerId,
@@ -796,6 +815,76 @@ async fn pi_launch_persists_exact_repository_and_workspace_identity() {
     assert_eq!(recovered.authorized_git_ref, launch.authorized_git_ref);
     assert_eq!(recovered.resolved_commit, launch.resolved_commit);
     assert_eq!(recovered.workspace_identity, launch.workspace_identity);
+}
+
+#[tokio::test]
+async fn testacoda_pr_launch_persists_and_replays_the_authorized_profile() {
+    let directory = tempdir().unwrap();
+    let path = state_path(directory.path());
+    let (store, started) =
+        authorized_store_with_descriptor(&path, testacoda_pr_execution_descriptor()).await;
+    let gate = execution_gate_authorization_for(&started).await;
+    store.reserve_execution_slot(run_id()).unwrap();
+
+    let profile = testacoda_pr_launch_profile();
+    let launch = store
+        .begin_container_launch(
+            run_id(),
+            SyntheticScenario::Success,
+            profile.clone(),
+            gate.clone(),
+        )
+        .unwrap();
+    assert_eq!(launch.profile_version, "testacoda-pr-v1");
+    assert_eq!(launch.state, ContainerLaunchState::LaunchIntentPersisted);
+    assert_eq!(
+        launch.repository_url.as_deref(),
+        Some(fossil_workspace::TESTACODA_REPOSITORY_URL)
+    );
+    assert_eq!(
+        launch,
+        store
+            .begin_container_launch(run_id(), SyntheticScenario::Success, profile, gate)
+            .unwrap()
+    );
+    drop(store);
+    assert_eq!(
+        SqliteStore::open(path)
+            .unwrap()
+            .container_launch(run_id())
+            .unwrap(),
+        Some(launch)
+    );
+}
+
+#[tokio::test]
+async fn testacoda_pr_profile_rejects_unapproved_requests() {
+    let mut wrong_prompt = testacoda_pr_execution_descriptor();
+    wrong_prompt.request.task_prompt = Some("Change another file".to_owned());
+    let mut wrong_files = testacoda_pr_execution_descriptor();
+    wrong_files.request.changed_files_allowlist = Some(vec!["other.md".to_owned()]);
+    let mut wrong_repo = testacoda_pr_execution_descriptor();
+    wrong_repo.request.repo_url = url::Url::parse(TEST_REPOSITORY_URL).unwrap();
+    let mut no_publication = testacoda_pr_execution_descriptor();
+    no_publication.request.publish_mode = PublishMode::None;
+
+    for descriptor in [wrong_prompt, wrong_files, wrong_repo, no_publication] {
+        let directory = tempdir().unwrap();
+        let (store, started) =
+            authorized_store_with_descriptor(&state_path(directory.path()), descriptor).await;
+        let gate = execution_gate_authorization_for(&started).await;
+        store.reserve_execution_slot(run_id()).unwrap();
+        assert!(matches!(
+            store.begin_container_launch(
+                run_id(),
+                SyntheticScenario::Success,
+                testacoda_pr_launch_profile(),
+                gate
+            ),
+            Err(StoreError::InvalidContainerLaunchResult)
+        ));
+        assert!(store.container_launch(run_id()).unwrap().is_none());
+    }
 }
 
 #[tokio::test]
