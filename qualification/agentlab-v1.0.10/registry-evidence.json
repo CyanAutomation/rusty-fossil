@@ -1,0 +1,66 @@
+{
+  "runtime": {
+    "repository": "cyanautomation/rusty-fossil",
+    "index": "sha256:d1c087f505edb865c4fc53d47e1df3a3cab50ba2d355c2b2b6f81aba29cfb3ac",
+    "platforms": {
+      "linux/amd64": {
+        "manifest": "sha256:a310d02caf4946aba8e2117cdb9a9950e6ee286e4146a2f92e31b7136c024bf4",
+        "revision": "2c29c5ff535a98e13ac00cffe6f5bee476123a4d",
+        "supervisorSha256": "sha256:edd6b15cb522a928e1318a5a2c92563854a00b914197a103660767c8db0fea07",
+        "embeddedWorker": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597"
+      },
+      "linux/arm64": {
+        "manifest": "sha256:c9143778bfde4579a5975284123e2622ed49acc0122d51d16a9f74769f576ed5",
+        "revision": "2c29c5ff535a98e13ac00cffe6f5bee476123a4d",
+        "supervisorSha256": "sha256:1945d81d9b80cdf0d109b7dba0517aea0fc5e05533909ef21b4f261e2dff5d11",
+        "embeddedWorker": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597"
+      }
+    }
+  },
+  "rollback": {
+    "repository": "cyanautomation/rusty-fossil",
+    "index": "sha256:cfb39bcf1306e92e24380f1298ef971087fe2be506661a80549a07e2262be6ea",
+    "platforms": {
+      "linux/amd64": {
+        "manifest": "sha256:7a1f8befb978c5cdc4805d506954990a9d5f4317b3c6bd590f0dc94fb7a88791",
+        "revision": "3fbd7a4d698a330c82a833d9c12089cd22d0613b",
+        "supervisorSha256": "sha256:b09797f67d6094e12b0bf6d955a8d9d0a93f1818e33282a1e5e93f42f0cbb084",
+        "embeddedWorker": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597"
+      },
+      "linux/arm64": {
+        "manifest": "sha256:aed9fae078337d9404cb0bde3eb2f4a84dabe0f0a24713ca17e6dd0aaf7b72a8",
+        "revision": "3fbd7a4d698a330c82a833d9c12089cd22d0613b",
+        "supervisorSha256": "sha256:4dc8046c7093b20dffa721cf2943f3c7d48ef8a1038eeefb7d5d1cfde0009109",
+        "embeddedWorker": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597"
+      }
+    }
+  },
+  "embeddedWorker": {
+    "repository": "cyanautomation/rusty-fossil-pi-worker",
+    "index": "sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+    "platforms": {
+      "linux/amd64": {
+        "manifest": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+        "revision": "923ebebcd56431d8ab9116fb82149b503727d479"
+      },
+      "linux/arm64": {
+        "manifest": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+        "revision": "923ebebcd56431d8ab9116fb82149b503727d479"
+      }
+    }
+  },
+  "newerWorker": {
+    "repository": "cyanautomation/rusty-fossil-pi-worker",
+    "index": "sha256:3368e5c85e4b72a374e667fc7420b4f7a4900f03f32b26d74a0a81896149ef76",
+    "platforms": {
+      "linux/amd64": {
+        "manifest": "sha256:bbd9524ead13cfb4b32fe6a9231324c4b3e80d53b2594b7f6fed9bbd356ab8f3",
+        "revision": "2c29c5ff535a98e13ac00cffe6f5bee476123a4d"
+      },
+      "linux/arm64": {
+        "manifest": "sha256:6cca7ad5b33e6d46e838b669479d09ea9cd90dbd549b2b383f3b569b441acff6",
+        "revision": "2c29c5ff535a98e13ac00cffe6f5bee476123a4d"
+      }
+    }
+  }
+}
