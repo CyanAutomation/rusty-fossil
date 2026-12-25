@@ -12,7 +12,7 @@ from test_bootstrap import ROOT, bootstrap
 
 
 class CandidateBootstrapTests(unittest.TestCase):
-    def test_local_candidate_requires_offline_opt_in_and_checks_real_archive(self):
+    def test_published_candidate_requires_opt_in_and_checks_real_archive(self):
         manifest = ROOT / "deploy/bootstrap/manifests/v1.0.11.json"
         archive = ROOT / "deploy/compose/releases/rusty-fossil-compose-v1.0.11.tar.gz"
         sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
@@ -26,7 +26,7 @@ class CandidateBootstrapTests(unittest.TestCase):
                     "--project-name", "rf-offline-test", "--data-dir", str(root / "data"),
                     "--soyuz-endpoint", "https://example.invalid", "--worker-id", "fixture",
                     "--credential-file", str(credential), "--dry-run"]
-            with patch.object(sys, "argv", args), self.assertRaisesRegex(ValueError, "explicit --allow-candidate"):
+            with patch.object(sys, "argv", args), self.assertRaisesRegex(ValueError, "candidate use requires explicit --allow-candidate"):
                 bootstrap["main"]()
             with patch.object(sys, "argv", args + ["--allow-candidate"]), \
                  patch.dict(bootstrap, {"host_check": lambda project: {}, "project_exists": lambda env, project: False,

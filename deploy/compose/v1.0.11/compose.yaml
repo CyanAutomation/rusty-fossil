@@ -1,7 +1,7 @@
 name: rusty-fossil
 
 x-runtime-image: &runtime-image
-    image: sha256:39cffada3b352d9dd3c2643e72ddb5f899263d04d9133cab4c9d8397ffd0fa85
+    image: cyanautomation/rusty-fossil@sha256:bf8e4d97b95eedc21536fd34af349d03c7b35f72cc5130e55eb1375a51bd217d
 
 services:
   rusty-fossil:

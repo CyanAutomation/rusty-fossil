@@ -486,8 +486,8 @@ install_bundle() {
 
   if ((local_candidate)); then
     check_local_candidate "$BUNDLE_DIR"
-  else
-    [[ "$(cat "$BUNDLE_DIR/release.version")" != 1.0.11 ]] || fail "v1.0.11 requires explicit --local-candidate"
+  elif [[ "$(cat "$BUNDLE_DIR/release.version")" == 1.0.11 ]]; then
+    python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["releaseStatus"] == "candidate_published_qualification_pending" else 1)' "$BUNDLE_DIR/bundle.lock.json" || fail "local candidate requires explicit --local-candidate"
   fi
 
   if [[ -f "$ENV_FILE" ]]; then
@@ -496,7 +496,7 @@ install_bundle() {
     check_existing_values "$endpoint" "$worker" "$token_file"
   else
     fresh_install=1
-    if ((local_candidate)); then
+    if ((local_candidate)) || [[ "$(cat "$BUNDLE_DIR/release.version")" == 1.0.11 ]]; then
       check_fresh_candidate_project
     fi
     if [[ -n "$subnets" ]]; then

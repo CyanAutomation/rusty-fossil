@@ -26,7 +26,7 @@ FILES = {
     "README.md", "bundle.lock.json", "compose.pi.yaml", "compose.yaml",
     "fossil-release.sh", "pi-worker-image", "release.version", "state-format",
 }
-LOCAL_CANDIDATE_FILES = {"compose.networks.yaml", "network-preflight.py"}
+NETWORK_FILES = {"compose.networks.yaml", "network-preflight.py"}
 MAX_ARCHIVE = 16 * 1024 * 1024
 MAX_FILE = 4 * 1024 * 1024
 MAX_MANIFEST = 64 * 1024
@@ -98,7 +98,7 @@ def extract(archive, directory, manifest):
     if digest(archive) != manifest["archiveSha256"]:
         fail("archive SHA-256 mismatch")
     prefix = "v" + manifest["bundleVersion"]
-    files = FILES | LOCAL_CANDIDATE_FILES if manifest["releaseStatus"] == "candidate_local_arm64" else FILES
+    files = FILES | NETWORK_FILES if (manifest["bundleVersion"] in ("1.0.10", "1.0.11")) else FILES
     target = directory / prefix
     target.mkdir(mode=0o700)
     seen = set()
@@ -217,7 +217,7 @@ def existing_installation(data, identity, staged):
     destination = data / "bundles" / ("v" + identity["version"])
     if not destination.is_dir() or destination.is_symlink() or (data / "bundles").is_symlink():
         fail("installed bundle is missing or unsafe")
-    files = FILES | LOCAL_CANDIDATE_FILES if identity["version"] in ("1.0.10", "1.0.11") else FILES
+    files = FILES | NETWORK_FILES if identity["version"] in ("1.0.10", "1.0.11") else FILES
     for name in files:
         path = destination / name
         regular(path, MAX_FILE)

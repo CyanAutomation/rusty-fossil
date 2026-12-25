@@ -1,0 +1,29 @@
+name: Attest v1.0.11 installer manifest
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - deploy/bootstrap/manifests/v1.0.11.json
+      - deploy/bootstrap/install-rusty-fossil.sh
+
+permissions:
+  contents: read
+
+jobs:
+  attest:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Attest reviewed installer and manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            deploy/bootstrap/install-rusty-fossil.sh
+            deploy/bootstrap/manifests/v1.0.11.json
