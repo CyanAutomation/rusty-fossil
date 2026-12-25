@@ -73,7 +73,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Anchor the expected README to an immutable fixture, independent of main.
-source_commit='36f46e6c19852314a57d58c747c9376d353606f4'
+source_commit='f08cd57ae0fb3a92bc7c539ede83e8babd750504'
 source_readme_blob='98b66347ab5b709095e62e5d827e3ae9b901f7ac'
 old_line='These source counts are estimates. See docs/metrics.md for the scan limits and methodology.'
 new_line='These source counts are estimates. See [docs/metrics.md](docs/metrics.md) for the scan limits and methodology.'
@@ -163,11 +163,24 @@ export FOSSIL_PI_PILOT_GATEWAY_CONTAINER_ID="$("${compose[@]}" ps --quiet fossil
 ~/.cargo/bin/cargo build --locked -p fossil-supervisor --bin fossil-supervisord
 ~/.cargo/bin/cargo build --locked -p rusty-fossil --bin rusty-fossil
 ~/.cargo/bin/cargo test --locked -p rusty-fossil --test testacoda_normal_runtime -- --test-threads=1
-~/.cargo/bin/cargo test --locked -p rusty-fossil --test testacoda_normal_runtime -- --ignored --test-threads=1
+~/.cargo/bin/cargo test --locked -p rusty-fossil --test testacoda_normal_runtime -- \
+  --ignored --skip normal_runtime_completes_one_exact_testacoda_edit_and_replay_cannot_duplicate_work --test-threads=1
 
-# The offline Queue lifecycle uses a test-only controller process and the
-# supervisor executable copied from the exact published v1.0.4 runtime image.
-# Linux is required because that supervisor binary is not executable on macOS.
+# The fixed README edit may already be on main. Exercise the normal pilot
+# policy and supervisor lifecycle against the pinned local checkout using a
+# separately built test-support binary. Production builds cannot use this hook.
+~/.cargo/bin/cargo build --locked -p fossil-supervisor --features test-support --bin fossil-supervisord
+fixture_supervisor="$test_root/fixture-fossil-supervisord"
+cp "$root/target/debug/fossil-supervisord" "$fixture_supervisor"
+export FOSSIL_SUPERVISORD_BIN="$fixture_supervisor"
+export FOSSIL_TESTACODA_PINNED_FIXTURE="$source_dir"
+~/.cargo/bin/cargo test --locked -p rusty-fossil --test testacoda_normal_runtime \
+  normal_runtime_completes_one_exact_testacoda_edit_and_replay_cannot_duplicate_work \
+  -- --ignored --exact --test-threads=1
+
+# The published supervisor can exercise the positive lifecycle only while
+# main still has the pinned README. Otherwise use the pinned fixture for
+# restart coverage and report the published positive check as unverified.
 if [[ "$(uname -s)" == Linux ]]; then
   published_supervisor="$test_root/published-fossil-supervisord"
   extractor_id="$(docker create --platform "$worker_platform" "$runtime_image")"
@@ -202,13 +215,22 @@ if [[ "$(uname -s)" == Linux ]]; then
     exit 2
   fi
 
-  ~/.cargo/bin/cargo build --locked -p rusty-fossil --features offline-queue-fixture --bin rusty-fossil
-  export FOSSIL_CONTROLLER_BIN="$root/target/debug/rusty-fossil"
-  export FOSSIL_SUPERVISORD_BIN="$published_supervisor"
-  export FOSSIL_PUBLISHED_SUPERVISOR_WORKER_IMAGE="$published_worker_image"
-  ~/.cargo/bin/cargo test --locked -p rusty-fossil --features offline-queue-fixture \
-    --test testacoda_normal_runtime offline_controller_restart_replay_acks_without_a_second_worker_launch \
-    -- --ignored --exact --test-threads=1
+  live_main="$(git ls-remote --exit-code https://github.com/CyanAutomation/testacoda.git refs/heads/main | cut -f1)"
+  if [[ "$live_main" == "$source_commit" ]]; then
+    unset FOSSIL_TESTACODA_PINNED_FIXTURE
+    export FOSSIL_SUPERVISORD_BIN="$published_supervisor"
+    export FOSSIL_PUBLISHED_SUPERVISOR_WORKER_IMAGE="$published_worker_image"
+  else
+    printf 'Published positive lifecycle unverified: Testacoda main differs from the pinned fixture; testing restart with the test-support supervisor.\n'
+    export FOSSIL_SUPERVISORD_BIN="$fixture_supervisor"
+    unset FOSSIL_PUBLISHED_SUPERVISOR_WORKER_IMAGE
+  fi
 else
-  printf 'Skipped the published-supervisor offline restart test; it requires a Linux host\n'
+  printf 'Published positive lifecycle unverified on this host; testing restart with the test-support supervisor.\n'
 fi
+
+~/.cargo/bin/cargo build --locked -p rusty-fossil --features offline-queue-fixture --bin rusty-fossil
+export FOSSIL_CONTROLLER_BIN="$root/target/debug/rusty-fossil"
+~/.cargo/bin/cargo test --locked -p rusty-fossil --features offline-queue-fixture \
+  --test testacoda_normal_runtime offline_controller_restart_replay_acks_without_a_second_worker_launch \
+  -- --ignored --exact --test-threads=1

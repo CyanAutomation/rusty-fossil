@@ -642,6 +642,12 @@ async fn normal_runtime_completes_one_exact_testacoda_edit_and_replay_cannot_dup
         .resolved_commit
         .as_deref()
         .expect("the supervisor records the resolved Testacoda commit");
+    if std::env::var_os("FOSSIL_TESTACODA_PINNED_FIXTURE").is_some() {
+        assert_eq!(
+            resolved_commit, "f08cd57ae0fb3a92bc7c539ede83e8babd750504",
+            "the offline fixture must use the pinned Testacoda commit"
+        );
+    }
     assert!(
         resolved_commit.len() == 40 && resolved_commit.bytes().all(|byte| byte.is_ascii_hexdigit())
     );
@@ -799,6 +805,9 @@ async fn offline_controller_restart_replay_acks_without_a_second_worker_launch()
         .resolved_commit
         .as_deref()
         .expect("the published supervisor records the resolved Testacoda commit");
+    if std::env::var_os("FOSSIL_TESTACODA_PINNED_FIXTURE").is_some() {
+        assert_eq!(resolved_commit, "f08cd57ae0fb3a92bc7c539ede83e8babd750504");
+    }
     assert!(
         resolved_commit.len() == 40 && resolved_commit.bytes().all(|byte| byte.is_ascii_hexdigit())
     );

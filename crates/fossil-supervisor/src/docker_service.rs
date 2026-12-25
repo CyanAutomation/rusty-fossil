@@ -382,15 +382,47 @@ impl DockerSupervisor {
         let approved = policy
             .authorize_request(&preparation_request)
             .map_err(|_| SupervisorError::AuthorizationRejected)?;
-        let resolved = policy
-            .resolve_ref(approved)
-            .await
-            .map_err(|_| SupervisorError::AuthorizationRejected)?;
         let identity = WorkspaceIdentity::new();
-        let workspace = policy
-            .prepare_checkout(&resolved, identity.clone())
-            .await
-            .map_err(|_| SupervisorError::AuthorizationRejected)?;
+        // Test-support builds can use the immutable local fixture when main
+        // has already received the exact edit. Production builds always
+        // resolve and fetch the authorized remote ref.
+        #[cfg(feature = "test-support")]
+        let fixture = std::env::var_os("FOSSIL_TESTACODA_PINNED_FIXTURE");
+        #[cfg(feature = "test-support")]
+        let workspace = if let Some(source) = fixture {
+            if self.config.testacoda_pr_enabled() || !std::path::Path::new(&source).is_absolute() {
+                return Err(SupervisorError::AuthorizationRejected);
+            }
+            policy
+                .prepare_local_fixture_for_test(
+                    &preparation_request,
+                    source,
+                    crate::docker::TESTACODA_FIXTURE_COMMIT,
+                    identity.clone(),
+                )
+                .await
+                .map_err(|_| SupervisorError::AuthorizationRejected)?
+        } else {
+            let resolved = policy
+                .resolve_ref(approved)
+                .await
+                .map_err(|_| SupervisorError::AuthorizationRejected)?;
+            policy
+                .prepare_checkout(&resolved, identity.clone())
+                .await
+                .map_err(|_| SupervisorError::AuthorizationRejected)?
+        };
+        #[cfg(not(feature = "test-support"))]
+        let workspace = {
+            let resolved = policy
+                .resolve_ref(approved)
+                .await
+                .map_err(|_| SupervisorError::AuthorizationRejected)?;
+            policy
+                .prepare_checkout(&resolved, identity.clone())
+                .await
+                .map_err(|_| SupervisorError::AuthorizationRejected)?
+        };
         if policy
             .stage_prompt(&identity, TESTACODA_TASK_PROMPT)
             .is_err()
