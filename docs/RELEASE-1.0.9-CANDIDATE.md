@@ -4,10 +4,11 @@ The [bundle lock](../deploy/compose/v1.0.9/bundle.lock.json) pins the runtime
 published from `ecd1727a5b4da2da6c13e0932fc306a4092f829a` and its
 compiled-in worker. [Rust CI](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51763554702),
 [runtime publication](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51763554675)
-and [worker publication](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51763554677)
+and [newer worker publication](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51763554677)
 succeeded. The runtime publication and registry inspection identify the
-index and ARM64 child below. The worker retains the earlier verified source
-and publication recorded in the lock.
+index and ARM64 child below. The [pinned worker publication](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261)
+was built from `923ebebcd56431d8ab9116fb82149b503727d479`. Its index and
+platform digests remain recorded in the lock.
 
 | Image | Index | ARM64 child |
 | --- | --- | --- |
