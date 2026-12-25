@@ -6,7 +6,7 @@ use fossil_soyuz::{
     SoyuzApi,
 };
 use fossil_storage::{CallbackPayload, SqliteStore};
-use fossil_workspace::{PreparedWorkspace, RepositoryPolicy, testacoda_pr_request_matches};
+use fossil_workspace::{PreparedWorkspace, RepositoryPolicy, TestacodaPrPolicy};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -44,12 +44,32 @@ async fn verify_gate(
 
 /// Construct and deliver a trusted artifact and intent under a fresh Soyuz gate.
 /// The caller must first verify the durable supervisor launch and operator profile.
+#[cfg(feature = "test-support")]
 pub async fn handoff_validated_testacoda_pr(
     store: &SqliteStore,
     soyuz: &dyn SoyuzApi,
     gate: &ExecutionGateAuthorization,
     policy: &RepositoryPolicy,
     workspace: &PreparedWorkspace,
+) -> Result<(), SupervisorError> {
+    handoff_validated_testacoda_pr_for(
+        store,
+        soyuz,
+        gate,
+        policy,
+        workspace,
+        TestacodaPrPolicy::MetricsV1,
+    )
+    .await
+}
+
+pub async fn handoff_validated_testacoda_pr_for(
+    store: &SqliteStore,
+    soyuz: &dyn SoyuzApi,
+    gate: &ExecutionGateAuthorization,
+    policy: &RepositoryPolicy,
+    workspace: &PreparedWorkspace,
+    pr_policy: TestacodaPrPolicy,
 ) -> Result<(), SupervisorError> {
     verify_gate(soyuz, gate).await?;
     let run_id = gate.run_id();
@@ -59,15 +79,15 @@ pub async fn handoff_validated_testacoda_pr(
         .execution_descriptor(run_id)
         .map_err(|_| SupervisorError::StateUnavailable)?
         .ok_or(SupervisorError::AuthorizationRejected)?;
-    if !testacoda_pr_request_matches(&descriptor.request) {
+    if !pr_policy.matches(&descriptor.request) {
         return Err(SupervisorError::AuthorizationRejected);
     }
     policy
-        .validate_testacoda_readme_change(workspace)
+        .validate_testacoda_readme_change_for(workspace, pr_policy)
         .await
         .map_err(|_| SupervisorError::AuthorizationRejected)?;
     let expected = policy
-        .expected_testacoda_readme(workspace)
+        .expected_testacoda_readme_for(workspace, pr_policy)
         .await
         .map_err(|_| SupervisorError::AuthorizationRejected)?;
     let expected_digest = ring::digest::digest(&ring::digest::SHA256, &expected)
@@ -228,9 +248,23 @@ pub async fn handoff_validated_testacoda_pr(
                 artifact_id,
                 artifact_digest: reserved.artifact_digest,
                 mode: PublicationMode::Pr,
-                title: Some("Link source count methodology".to_owned()),
+                title: Some(
+                    match pr_policy {
+                        TestacodaPrPolicy::MetricsV1 => "Link source count methodology",
+                        TestacodaPrPolicy::ApiV2 => "Link API response documentation",
+                    }
+                    .to_owned(),
+                ),
                 body: Some(
-                    "The trusted validator verified the README-only methodology link.".to_owned(),
+                    match pr_policy {
+                        TestacodaPrPolicy::MetricsV1 => {
+                            "The trusted validator verified the README-only methodology link."
+                        }
+                        TestacodaPrPolicy::ApiV2 => {
+                            "The trusted validator verified the README-only API response link."
+                        }
+                    }
+                    .to_owned(),
                 ),
             },
         )

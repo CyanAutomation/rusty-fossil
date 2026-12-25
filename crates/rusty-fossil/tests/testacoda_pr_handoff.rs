@@ -11,11 +11,11 @@ use fossil_queue::QueueDisposition;
 use fossil_soyuz::{SoyuzApi, SoyuzClient, SoyuzClientConfig, StartedRequest, WorkerClaimRequest};
 use fossil_storage::{CallbackOutboxRecord, CallbackPayload, ExecutionDescriptor, SqliteStore};
 use fossil_supervisor::SupervisorIpcClient;
-use fossil_supervisor::publication_handoff::handoff_validated_testacoda_pr;
+use fossil_supervisor::publication_handoff::handoff_validated_testacoda_pr_for;
 use fossil_workspace::{
-    RepositoryPolicy, TESTACODA_README_NEW_LINE, TESTACODA_README_OLD_LINE,
-    TESTACODA_REPOSITORY_URL, TESTACODA_TASK_PROMPT, WorkspaceIdentity,
-    testacoda_pr_request_matches,
+    RepositoryPolicy, TESTACODA_API_TASK_PROMPT, TESTACODA_README_NEW_LINE,
+    TESTACODA_README_OLD_LINE, TESTACODA_REPOSITORY_URL, TESTACODA_TASK_PROMPT, TestacodaPrPolicy,
+    WorkspaceIdentity,
 };
 use rusty_fossil::coordinator::AuthorizationCoordinator;
 use secrecy::SecretString;
@@ -47,7 +47,16 @@ fn git(path: &Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
-async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
+async fn trusted_metrics_pr_handoff_replays_once_and_rejects_failed_validation() {
+    exercise_handoff(TestacodaPrPolicy::MetricsV1).await;
+}
+
+#[tokio::test]
+async fn trusted_api_pr_handoff_replays_once_and_rejects_failed_validation() {
+    exercise_handoff(TestacodaPrPolicy::ApiV2).await;
+}
+
+async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
     let temp = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -62,7 +71,19 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
         &source,
         &["config", "user.email", "fixture@example.invalid"],
     );
-    let original = format!("# Testacoda\n\n{TESTACODA_README_OLD_LINE}\n");
+    let (old_line, new_line, prompt) = match pr_policy {
+        TestacodaPrPolicy::MetricsV1 => (
+            TESTACODA_README_OLD_LINE,
+            TESTACODA_README_NEW_LINE,
+            TESTACODA_TASK_PROMPT,
+        ),
+        TestacodaPrPolicy::ApiV2 => (
+            "See docs/api.md for response details.",
+            "See [docs/api.md](docs/api.md) for response details.",
+            TESTACODA_API_TASK_PROMPT,
+        ),
+    };
+    let original = format!("# Testacoda\n\n{old_line}\n");
     fs::write(source.join("README.md"), &original).unwrap();
     git(&source, &["add", "README.md"]);
     git(&source, &["commit", "--quiet", "-m", "fixture"]);
@@ -87,14 +108,14 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
     envelope.request.git_ref = "main".to_owned();
     envelope.request.task_mode = TaskMode::Patch;
     envelope.request.publish_mode = PublishMode::Pr;
-    envelope.request.task_prompt = Some(TESTACODA_TASK_PROMPT.to_owned());
+    envelope.request.task_prompt = Some(prompt.to_owned());
     envelope.request.changed_files_allowlist = Some(vec!["README.md".to_owned()]);
     envelope.request.allowlist = None;
     envelope.request.validation_commands = None;
     envelope.request.validation = None;
     envelope.request.auto_lint_cleanup = None;
     envelope.request.max_diff_bytes = Some(8192);
-    assert!(testacoda_pr_request_matches(&envelope.request));
+    assert!(pr_policy.matches(&envelope.request));
     for change in 0..5 {
         let mut denied = envelope.request.clone();
         match change {
@@ -104,7 +125,7 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
             3 => denied.validation_commands = Some(vec!["arbitrary".into()]),
             _ => denied.max_diff_bytes = Some(8193),
         }
-        assert!(!testacoda_pr_request_matches(&denied));
+        assert!(!pr_policy.matches(&denied));
     }
     let mut preparation = envelope.request.clone();
     preparation.publish_mode = PublishMode::None;
@@ -180,7 +201,7 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
     // A wrong or additional edit must produce no upload, evidence or intent.
     fs::write(&readme, format!("{original}unexpected\n")).unwrap();
     assert!(
-        handoff_validated_testacoda_pr(&store, &client, &gate, &policy, &workspace)
+        handoff_validated_testacoda_pr_for(&store, &client, &gate, &policy, &workspace, pr_policy)
             .await
             .is_err()
     );
@@ -190,23 +211,19 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
     assert_eq!(rejected.eligible_publication_intent_count(), 0);
     assert!(store.publication_artifact(run_id).unwrap().is_none());
 
-    fs::write(
-        &readme,
-        format!("# Testacoda\n\n{TESTACODA_README_NEW_LINE}\n"),
-    )
-    .unwrap();
+    fs::write(&readme, format!("# Testacoda\n\n{new_line}\n")).unwrap();
     // Each lost response occurs after the simulator committed the side effect.
     sim.fail_after_commit_once(run_id, "publication-manifests")
         .await;
     assert!(
-        handoff_validated_testacoda_pr(&store, &client, &gate, &policy, &workspace)
+        handoff_validated_testacoda_pr_for(&store, &client, &gate, &policy, &workspace, pr_policy)
             .await
             .is_err()
     );
     let artifact = store.publication_artifact(run_id).unwrap().unwrap();
     sim.fail_after_commit_once(run_id, "events").await;
     assert!(
-        handoff_validated_testacoda_pr(&store, &client, &gate, &policy, &workspace)
+        handoff_validated_testacoda_pr_for(&store, &client, &gate, &policy, &workspace, pr_policy)
             .await
             .is_err()
     );
@@ -219,7 +236,7 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
     let relay =
         AuthorizationCoordinator::new(Arc::new(client.clone()), store.clone(), worker_id.clone());
     let (handoff, ()) = tokio::join!(
-        handoff_validated_testacoda_pr(&store, &client, &gate, &policy, &workspace),
+        handoff_validated_testacoda_pr_for(&store, &client, &gate, &policy, &workspace, pr_policy),
         async {
             tokio::time::timeout(Duration::from_secs(2), pause.wait_committed())
                 .await
@@ -230,7 +247,7 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
     );
     // The intent committed but its response was lost.
     assert!(handoff.is_err());
-    handoff_validated_testacoda_pr(&store, &client, &gate, &policy, &workspace)
+    handoff_validated_testacoda_pr_for(&store, &client, &gate, &policy, &workspace, pr_policy)
         .await
         .unwrap();
     let once = sim.snapshot(run_id).await.unwrap();
@@ -255,7 +272,7 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
 
     // A duplicate handoff after restart/re-delivery reuses the durable identity.
     let reopened = SqliteStore::open(temp.path().join("state.sqlite3")).unwrap();
-    handoff_validated_testacoda_pr(&reopened, &client, &gate, &policy, &workspace)
+    handoff_validated_testacoda_pr_for(&reopened, &client, &gate, &policy, &workspace, pr_policy)
         .await
         .unwrap();
     let duplicate = sim.snapshot(run_id).await.unwrap();
@@ -302,9 +319,12 @@ async fn trusted_pr_handoff_replays_once_and_rejects_failed_validation() {
         )
         .unwrap();
     let ipc = SupervisorIpcClient::new(temp.path().join("unused.sock"), "x".repeat(32)).unwrap();
-    let coordinator = AuthorizationCoordinator::new(Arc::new(client), reopened, worker_id)
-        .with_testacoda_pr()
-        .with_supervisor_client(ipc.clone());
+    let coordinator = AuthorizationCoordinator::new(Arc::new(client), reopened, worker_id);
+    let coordinator = match pr_policy {
+        TestacodaPrPolicy::MetricsV1 => coordinator.with_testacoda_pr(),
+        TestacodaPrPolicy::ApiV2 => coordinator.with_testacoda_pr_v2(),
+    }
+    .with_supervisor_client(ipc.clone());
     let mut message = raw.result.unwrap().messages.remove(0);
     message.id = QueueMessageId::parse(format!("duplicate-{}", Uuid::now_v7())).unwrap();
     message.lease_id = QueueLeaseId::parse(format!("lease-{}", Uuid::now_v7())).unwrap();

@@ -2,7 +2,9 @@ use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use fossil_core::execution::SyntheticScenario;
 use fossil_gateway::GatewayTokenSigner;
 use fossil_storage::{ContainerLaunchRecord, WorkloadKind};
-use fossil_workspace::{RepositoryPolicy, TESTACODA_REPOSITORY_URL, WorkspaceIdentity};
+use fossil_workspace::{
+    RepositoryPolicy, TESTACODA_REPOSITORY_URL, TestacodaPrPolicy, WorkspaceIdentity,
+};
 #[cfg(feature = "test-support")]
 use fossil_workspace::{TEST_PI_FIXTURE_REPOSITORY_URL, TESTACODA_FIXTURE_REPOSITORY_URL};
 #[cfg(feature = "test-support")]
@@ -76,11 +78,12 @@ pub enum SupervisorExecutionMode {
     Synthetic,
     TestacodaPilot,
     TestacodaPr,
+    TestacodaPrV2,
 }
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[error(
-    "supervisor execution mode must be 'disabled', 'synthetic', 'testacoda_pilot', or 'testacoda_pr'"
+    "supervisor execution mode must be 'disabled', 'synthetic', 'testacoda_pilot', 'testacoda_pr', or 'testacoda_pr_v2'"
 )]
 pub struct SupervisorExecutionModeParseError;
 
@@ -93,6 +96,7 @@ impl FromStr for SupervisorExecutionMode {
             "synthetic" => Ok(Self::Synthetic),
             "testacoda_pilot" => Ok(Self::TestacodaPilot),
             "testacoda_pr" => Ok(Self::TestacodaPr),
+            "testacoda_pr_v2" => Ok(Self::TestacodaPrV2),
             _ => Err(SupervisorExecutionModeParseError),
         }
     }
@@ -102,7 +106,7 @@ impl SupervisorExecutionMode {
     pub const fn execution_enabled(self) -> bool {
         matches!(
             self,
-            Self::Synthetic | Self::TestacodaPilot | Self::TestacodaPr
+            Self::Synthetic | Self::TestacodaPilot | Self::TestacodaPr | Self::TestacodaPrV2
         )
     }
 }
@@ -314,7 +318,9 @@ impl DockerRuntimeConfig {
                 }
                 Some(image)
             }
-            SupervisorExecutionMode::TestacodaPilot | SupervisorExecutionMode::TestacodaPr => {
+            SupervisorExecutionMode::TestacodaPilot
+            | SupervisorExecutionMode::TestacodaPr
+            | SupervisorExecutionMode::TestacodaPrV2 => {
                 return Err(DockerConfigError::InvalidTestacodaPilot);
             }
         };
@@ -511,7 +517,20 @@ impl DockerRuntimeConfig {
     }
 
     pub(crate) fn testacoda_pr_enabled(&self) -> bool {
-        self.execution_mode == SupervisorExecutionMode::TestacodaPr
+        self.testacoda_pr_policy().is_some()
+    }
+
+    pub(crate) fn testacoda_pr_policy(&self) -> Option<TestacodaPrPolicy> {
+        match self.execution_mode {
+            SupervisorExecutionMode::TestacodaPr => Some(TestacodaPrPolicy::MetricsV1),
+            SupervisorExecutionMode::TestacodaPrV2 => Some(TestacodaPrPolicy::ApiV2),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn testacoda_profile_version(&self) -> &'static str {
+        self.testacoda_pr_policy()
+            .map_or("pi-coding-v1", TestacodaPrPolicy::version)
     }
 
     pub(crate) fn testacoda_pilot(&self) -> Option<&TestacodaPilotRuntime> {
@@ -541,6 +560,17 @@ impl DockerRuntimeConfig {
         Ok(config)
     }
 
+    pub fn with_testacoda_pr_v2(
+        image: impl Into<String>,
+        socket_path: impl Into<PathBuf>,
+        limits: SupervisorLimits,
+        pilot: TestacodaPilotRuntime,
+    ) -> Result<Self, DockerConfigError> {
+        let mut config = Self::with_testacoda_pilot(image, socket_path, limits, pilot)?;
+        config.execution_mode = SupervisorExecutionMode::TestacodaPrV2;
+        Ok(config)
+    }
+
     pub(crate) fn effective_policy_json(&self) -> String {
         if let Some(pilot) = &self.testacoda_pilot {
             return serde_json::json!({
@@ -554,7 +584,11 @@ impl DockerRuntimeConfig {
                 "runtime_limit_ms": self.limits.max_runtime.as_millis(),
                 "temporary_storage_mib": self.limits.temporary_storage_mib,
                 "user": "65532:65532",
-                "workload": if self.testacoda_pr_enabled() { "testacoda-readme-pr-v1" } else { "testacoda-readme-pilot-v1" },
+                "workload": match self.testacoda_pr_policy() {
+                    Some(TestacodaPrPolicy::MetricsV1) => "testacoda-readme-pr-v1",
+                    Some(TestacodaPrPolicy::ApiV2) => "testacoda-readme-pr-v2",
+                    None => "testacoda-readme-pilot-v1",
+                },
                 "workspace_group_id": unsafe { libc::getegid() },
                 "workspace_mount": "run-scoped-read-write",
                 "prompt_mount": "read-only",
@@ -725,11 +759,7 @@ impl DockerRuntimeConfig {
                 .ok_or(DockerConfigError::UnsupportedWorkload)?,
         )
         .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
-        let expected_profile = if self.testacoda_pr_enabled() {
-            "testacoda-pr-v1"
-        } else {
-            "pi-coding-v1"
-        };
+        let expected_profile = self.testacoda_profile_version();
         if launch.workload_version != 1
             || launch.profile_version != expected_profile
             || image != fossil_storage::trusted_pi_worker_image()
@@ -1447,6 +1477,28 @@ mod tests {
         );
         launch.profile_version = "pi-coding-v1".to_owned();
         assert!(config.container_config(&launch).is_err());
+        let v2_config = DockerRuntimeConfig::with_testacoda_pr_v2(
+            fossil_storage::trusted_pi_worker_image().to_owned(),
+            "/var/run/docker.sock",
+            SupervisorLimits::default(),
+            pilot.clone(),
+        )
+        .unwrap();
+        launch.profile_version = "testacoda-pr-v1".to_owned();
+        assert!(v2_config.container_config(&launch).is_err());
+        launch.profile_version = "testacoda-pr-v2".to_owned();
+        assert!(config.container_config(&launch).is_err());
+        assert_eq!(
+            v2_config
+                .container_config(&launch)
+                .unwrap()
+                .labels
+                .unwrap()
+                .get("io.rusty-fossil.workload-version")
+                .map(String::as_str),
+            Some("testacoda-pr-v2")
+        );
+        launch.profile_version = "pi-coding-v1".to_owned();
         let pilot_config = DockerRuntimeConfig::with_testacoda_pilot(
             fossil_storage::trusted_pi_worker_image().to_owned(),
             "/var/run/docker.sock",

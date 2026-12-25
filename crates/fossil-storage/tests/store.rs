@@ -858,6 +858,50 @@ async fn testacoda_pr_launch_persists_and_replays_the_authorized_profile() {
 }
 
 #[tokio::test]
+async fn testacoda_pr_v2_persists_only_the_matching_policy() {
+    let directory = tempdir().unwrap();
+    let path = state_path(directory.path());
+    let mut descriptor = testacoda_pr_execution_descriptor();
+    descriptor.request.task_prompt = Some(fossil_workspace::TESTACODA_API_TASK_PROMPT.to_owned());
+    let (store, started) = authorized_store_with_descriptor(&path, descriptor).await;
+    let gate = execution_gate_authorization_for(&started).await;
+    store.reserve_execution_slot(run_id()).unwrap();
+    let mut profile = testacoda_pr_launch_profile();
+    assert!(matches!(
+        store.begin_container_launch(
+            run_id(),
+            SyntheticScenario::Success,
+            profile.clone(),
+            gate.clone()
+        ),
+        Err(StoreError::InvalidContainerLaunchResult)
+    ));
+    profile.profile_version = "testacoda-pr-v2".to_owned();
+    assert!(matches!(
+        store.begin_container_launch(
+            run_id(),
+            SyntheticScenario::Success,
+            profile.clone(),
+            gate.clone()
+        ),
+        Err(StoreError::InvalidContainerLaunchResult)
+    ));
+    profile.resolved_commit = Some(fossil_workspace::TESTACODA_API_BASE.to_owned());
+    let launch = store
+        .begin_container_launch(run_id(), SyntheticScenario::Success, profile, gate)
+        .unwrap();
+    assert_eq!(launch.profile_version, "testacoda-pr-v2");
+    drop(store);
+    assert_eq!(
+        SqliteStore::open(path)
+            .unwrap()
+            .container_launch(run_id())
+            .unwrap(),
+        Some(launch)
+    );
+}
+
+#[tokio::test]
 async fn testacoda_pr_profile_rejects_unapproved_requests() {
     let mut wrong_prompt = testacoda_pr_execution_descriptor();
     wrong_prompt.request.task_prompt = Some("Change another file".to_owned());
