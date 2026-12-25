@@ -6,9 +6,13 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[derive(Debug, thiserror::Error)]
+#[error("invalid or unreadable Testacoda task approval")]
+pub struct InvalidTaskApproval;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct TaskApproval {
+pub struct TaskApproval {
     schema_version: u32,
     run_id: RunId,
     commit: String,
@@ -16,47 +20,52 @@ pub(crate) struct TaskApproval {
 }
 
 impl TaskApproval {
-    pub(crate) fn read(path: &Path) -> Result<Self, ()> {
+    pub fn read(path: &Path) -> Result<Self, InvalidTaskApproval> {
         if !path.is_absolute() {
-            return Err(());
+            return Err(InvalidTaskApproval);
         }
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)
-            .map_err(|_| ())?;
-        let meta = file.metadata().map_err(|_| ())?;
+            .map_err(|_| InvalidTaskApproval)?;
+        let meta = file.metadata().map_err(|_| InvalidTaskApproval)?;
         if !meta.is_file()
             || meta.uid() != unsafe { libc::geteuid() }
             || meta.mode() & 0o077 != 0
             || meta.len() > 1024
             || meta.nlink() != 1
         {
-            return Err(());
+            return Err(InvalidTaskApproval);
         }
         let mut bytes = Vec::new();
         (&mut file)
             .take(1025)
             .read_to_end(&mut bytes)
-            .map_err(|_| ())?;
+            .map_err(|_| InvalidTaskApproval)?;
         if bytes.len() > 1024 {
-            return Err(());
+            return Err(InvalidTaskApproval);
         }
-        let approval: Self = serde_json::from_slice(&bytes).map_err(|_| ())?;
+        let approval: Self = serde_json::from_slice(&bytes).map_err(|_| InvalidTaskApproval)?;
         if approval.schema_version != 1
             || !git_sha1(&approval.commit)
             || !git_sha1(&approval.readme_blob)
         {
-            return Err(());
+            return Err(InvalidTaskApproval);
         }
         Ok(approval)
     }
 
-    pub(crate) fn matches(&self, run_id: RunId, commit: &str) -> bool {
+    /// Check the Queue run ID before claiming. The commit is checked after Git resolution.
+    pub fn matches_run(&self, run_id: RunId) -> bool {
+        self.run_id == run_id
+    }
+
+    pub fn matches(&self, run_id: RunId, commit: &str) -> bool {
         self.run_id == run_id && self.commit == commit
     }
 
-    pub(crate) fn readme_blob(&self) -> &str {
+    pub fn readme_blob(&self) -> &str {
         &self.readme_blob
     }
 }

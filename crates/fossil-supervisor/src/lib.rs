@@ -351,3 +351,4 @@ fn container_name(authorization: &ExecutionGateAuthorization) -> String {
 }
 
 mod testacoda_approval;
+pub use testacoda_approval::{InvalidTaskApproval, TaskApproval};

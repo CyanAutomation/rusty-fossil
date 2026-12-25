@@ -6,7 +6,7 @@ services:
   # FOSSIL_SUPERVISOR_EXECUTION_MODE=testacoda_pilot and the controller's
   # RUSTY_FOSSIL_TESTACODA_PILOT=true.
   fossil-gateway-broker:
-    image: sha256:cdee8c99a1d9c667310332ab374b41506ab293d6e8ae80d831ed21108dab8e4b
+    image: sha256:39cffada3b352d9dd3c2643e72ddb5f899263d04d9133cab4c9d8397ffd0fa85
     profiles:
       - pi-pilot
     entrypoint:

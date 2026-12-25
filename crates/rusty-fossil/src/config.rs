@@ -119,6 +119,7 @@ pub struct AppConfig {
     pub testacoda_pr_enabled: bool,
     pub testacoda_pr_v2_enabled: bool,
     pub testacoda_pr_v3_enabled: bool,
+    pub testacoda_pr_v3_approval_file: Option<PathBuf>,
     pub queue_intake_mode: QueueIntakeMode,
     pub polling_interval: Duration,
     pub request_timeout: Duration,
@@ -368,6 +369,8 @@ impl AppConfig {
             testacoda_pr_enabled,
             testacoda_pr_v2_enabled,
             testacoda_pr_v3_enabled,
+            testacoda_pr_v3_approval_file: get("RUSTY_FOSSIL_TESTACODA_APPROVAL_FILE")
+                .map(PathBuf::from),
             queue_intake_mode,
             polling_interval,
             request_timeout,
@@ -391,6 +394,13 @@ impl AppConfig {
                         .to_owned(),
                 ));
             }
+        }
+        if config.testacoda_pr_v3_enabled {
+            let path = config.testacoda_pr_v3_approval_file.as_deref().ok_or(
+                ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_APPROVAL_FILE"),
+            )?;
+            fossil_supervisor::TaskApproval::read(path)
+                .map_err(|_| ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_APPROVAL_FILE"))?;
         }
         if config.queue_intake_mode == QueueIntakeMode::Controlled {
             let queue_configured = config.cloudflare_account_id.is_some()
@@ -881,6 +891,62 @@ mod tests {
                 Err(ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_PR_V3"))
             ));
         }
+    }
+
+    #[test]
+    fn testacoda_pr_v3_requires_a_private_approval_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval.json");
+        let pairs = || {
+            vec![
+                ("RUSTY_FOSSIL_TESTACODA_PR_V3".to_owned(), "true".to_owned()),
+                (
+                    "SOYUZ_API_ORIGIN".to_owned(),
+                    "https://soyuz.example".to_owned(),
+                ),
+                (
+                    "SOYUZ_WORKER_API_TOKEN".to_owned(),
+                    "test-worker-token".to_owned(),
+                ),
+                (
+                    "SOYUZ_WORKER_ID".to_owned(),
+                    "testacoda-pilot-worker".to_owned(),
+                ),
+                (
+                    "RUSTY_FOSSIL_SUPERVISOR_SOCKET".to_owned(),
+                    "/tmp/supervisor.sock".to_owned(),
+                ),
+                (
+                    "RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE".to_owned(),
+                    "/tmp/supervisor-token".to_owned(),
+                ),
+            ]
+        };
+        let key = "RUSTY_FOSSIL_TESTACODA_APPROVAL_FILE";
+        assert!(
+            matches!(AppConfig::from_pairs(pairs()), Err(ConfigError::InvalidValue(k)) if k == key)
+        );
+        let configured = || {
+            let mut values = pairs();
+            values.push((key.to_owned(), path.to_str().unwrap().to_owned()));
+            AppConfig::from_pairs(values)
+        };
+        assert!(matches!(configured(), Err(ConfigError::InvalidValue(k)) if k == key));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1, "runId": uuid::Uuid::now_v7().to_string(),
+                "commit": "a".repeat(40), "readmeBlob": "b".repeat(40)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(configured(), Err(ConfigError::InvalidValue(k)) if k == key));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(configured().unwrap().testacoda_pr_v3_enabled);
     }
 
     #[test]

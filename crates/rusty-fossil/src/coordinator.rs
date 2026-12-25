@@ -23,6 +23,7 @@ use fossil_storage::{
 };
 use fossil_supervisor::SupervisorIpcClient;
 use fossil_workspace::{TESTACODA_REPOSITORY_URL, TESTACODA_TASK_PROMPT};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -178,6 +179,7 @@ pub struct AuthorizationCoordinator {
     testacoda_pr_enabled: bool,
     testacoda_pr_v2_enabled: bool,
     testacoda_pr_v3_enabled: bool,
+    testacoda_pr_v3_approval_file: Option<PathBuf>,
     #[cfg(feature = "test-support")]
     pi_fixture_pilot_repository_url: Option<String>,
     #[cfg(feature = "test-support")]
@@ -201,6 +203,7 @@ impl AuthorizationCoordinator {
             testacoda_pr_enabled: false,
             testacoda_pr_v2_enabled: false,
             testacoda_pr_v3_enabled: false,
+            testacoda_pr_v3_approval_file: None,
             #[cfg(feature = "test-support")]
             pi_fixture_pilot_repository_url: None,
             #[cfg(feature = "test-support")]
@@ -306,7 +309,7 @@ impl AuthorizationCoordinator {
     }
 
     /// The supervisor additionally requires an operator-owned per-run approval.
-    pub fn with_testacoda_pr_v3(mut self) -> Self {
+    pub fn with_testacoda_pr_v3(mut self, approval_file: PathBuf) -> Self {
         assert!(
             !self.testacoda_pilot_enabled
                 && !self.testacoda_pr_enabled
@@ -315,6 +318,7 @@ impl AuthorizationCoordinator {
         );
         self.workload_kind = WorkloadKind::PiCodingV1;
         self.testacoda_pr_v3_enabled = true;
+        self.testacoda_pr_v3_approval_file = Some(approval_file);
         self
     }
 
@@ -707,10 +711,23 @@ impl AuthorizationCoordinator {
         {
             return ProcessDecision::acknowledge("testacoda_pr_v2_scope_mismatch");
         }
-        if self.testacoda_pr_v3_enabled
-            && !fossil_workspace::testacoda_pr_v2_request_matches(&envelope.request)
-        {
-            return ProcessDecision::acknowledge("testacoda_pr_v3_scope_mismatch");
+        if self.testacoda_pr_v3_enabled {
+            // V3 shares the API request shape, but also requires a trusted
+            // operator approval before any claim or start. Git objects are
+            // checked by the supervisor after resolving the repository.
+            if !fossil_workspace::TestacodaPrPolicy::ApiV3.matches(&envelope.request) {
+                return ProcessDecision::acknowledge("testacoda_pr_v3_scope_mismatch");
+            }
+            let approval = self
+                .testacoda_pr_v3_approval_file
+                .as_deref()
+                .and_then(|path| fossil_supervisor::TaskApproval::read(path).ok());
+            let Some(approval) = approval else {
+                return ProcessDecision::retry("testacoda_pr_v3_approval_unavailable", attempts);
+            };
+            if !approval.matches_run(run_id) {
+                return ProcessDecision::acknowledge("testacoda_pr_v3_approval_mismatch");
+            }
         }
         if self.testacoda_pilot_enabled && !testacoda_pilot_request_matches(&envelope.request) {
             return ProcessDecision::acknowledge("testacoda_pilot_scope_mismatch");

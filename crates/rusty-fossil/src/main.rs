@@ -53,7 +53,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut coordinator =
             AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id);
         if config.testacoda_pr_v3_enabled {
-            coordinator = coordinator.with_testacoda_pr_v3();
+            coordinator = coordinator.with_testacoda_pr_v3(
+                config
+                    .testacoda_pr_v3_approval_file
+                    .clone()
+                    .ok_or("Testacoda v3 approval file is required")?,
+            );
         } else if config.testacoda_pr_v2_enabled {
             coordinator = coordinator.with_testacoda_pr_v2();
         } else if config.testacoda_pr_enabled {
