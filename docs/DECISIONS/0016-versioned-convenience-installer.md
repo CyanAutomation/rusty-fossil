@@ -30,3 +30,17 @@ Illustrative interface, not an existing command: download the verified release-s
 4. Keep worker execution, real Queue qualification, Soyuz/Senku workload and Kirisame publication gates independent. This ADR does not authorize activation or production change.
 
 See [ADR 0015](0015-cloudflared-egress-path.md) for the trusted-LAN network policy and the [versioned Compose candidate](../../deploy/compose/v1.0.6/README.md) for the current manual install.
+
+## Proposed first implementation
+
+Keep the existing versioned helper as the installer. Publish a small,
+reviewed release-specific shell file and authenticated manifest only after
+release qualification. Download with `curl -fsSL "$INSTALLER_URL" -o
+install-rusty-fossil.sh`, using an HTTPS URL from the reviewed release.
+Obtain the expected digest and provenance through an independent trusted
+channel, verify the local file, inspect it, and run its dry-run before
+installation. Do not pipe network content into a shell. The bootstrap should
+verify the bundle manifest and archive, reject unsafe archive paths, extract
+to a unique staging directory, and delegate preflight, install and status to
+the helper. Pass only the approved endpoint, worker ID and credential-file
+path. Keep execution disabled. This interface is proposed and has not shipped.
