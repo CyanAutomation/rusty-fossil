@@ -26,6 +26,7 @@ FILES = {
     "README.md", "bundle.lock.json", "compose.pi.yaml", "compose.yaml",
     "fossil-release.sh", "pi-worker-image", "release.version", "state-format",
 }
+LOCAL_CANDIDATE_FILES = {"compose.networks.yaml", "network-preflight.py"}
 MAX_ARCHIVE = 16 * 1024 * 1024
 MAX_FILE = 4 * 1024 * 1024
 MAX_MANIFEST = 64 * 1024
@@ -82,11 +83,13 @@ def validate_manifest(path, version, expected):
         fail("invalid archive digest")
     if not re.fullmatch(r"rusty-fossil-sqlite-v[0-9]+", manifest["stateFormat"]):
         fail("invalid state format")
-    if not re.fullmatch(r"cyanautomation/rusty-fossil@sha256:[a-f0-9]{64}", manifest["runtime"]):
+    local_candidate = version == "1.0.10" and manifest["releaseStatus"] == "candidate_local_arm64"
+    runtime_pattern = r"sha256:[a-f0-9]{64}" if local_candidate else r"cyanautomation/rusty-fossil@sha256:[a-f0-9]{64}"
+    if not re.fullmatch(runtime_pattern, manifest["runtime"]):
         fail("invalid runtime pin")
     if not re.fullmatch(r"docker\.io/cyanautomation/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}", manifest["piWorker"]):
         fail("invalid worker pin")
-    if manifest["releaseStatus"] not in ("candidate_published_qualification_pending", "qualified"):
+    if not local_candidate and manifest["releaseStatus"] not in ("candidate_published_qualification_pending", "qualified"):
         fail("unsupported release status")
     return manifest
 
@@ -95,13 +98,14 @@ def extract(archive, directory, manifest):
     if digest(archive) != manifest["archiveSha256"]:
         fail("archive SHA-256 mismatch")
     prefix = "v" + manifest["bundleVersion"]
+    files = FILES | LOCAL_CANDIDATE_FILES if manifest["releaseStatus"] == "candidate_local_arm64" else FILES
     target = directory / prefix
     target.mkdir(mode=0o700)
     seen = set()
     # Bound decompression before tarfile processes extended headers.
     with gzip.open(archive, "rb") as compressed:
-        unpacked = compressed.read(len(FILES) * MAX_FILE + 65537)
-    if len(unpacked) > len(FILES) * MAX_FILE + 65536:
+        unpacked = compressed.read(len(files) * MAX_FILE + 65537)
+    if len(unpacked) > len(files) * MAX_FILE + 65536:
         fail("archive exceeds the expanded size limit")
     with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as bundle:
         for member in bundle:
@@ -109,7 +113,7 @@ def extract(archive, directory, manifest):
             if not member.isfile() or not name.startswith(prefix + "/"):
                 fail("archive contains an unsafe entry")
             leaf = name[len(prefix) + 1:]
-            if leaf not in FILES or leaf in seen or member.size > MAX_FILE or member.size < 0:
+            if leaf not in files or leaf in seen or member.size > MAX_FILE or member.size < 0:
                 fail("archive contains an unexpected, duplicate or oversized entry")
             seen.add(leaf)
             source = bundle.extractfile(member)
@@ -118,7 +122,7 @@ def extract(archive, directory, manifest):
             with source, (target / leaf).open("xb") as output:
                 shutil.copyfileobj(source, output)
             (target / leaf).chmod(0o700 if leaf == "fossil-release.sh" else 0o600)
-    if seen != FILES:
+    if seen != files:
         fail("archive is missing required files")
     lock = json.loads((target / "bundle.lock.json").read_text(encoding="utf-8"))
     if (lock["bundleVersion"] != manifest["bundleVersion"]
@@ -213,7 +217,8 @@ def existing_installation(data, identity, staged):
     destination = data / "bundles" / ("v" + identity["version"])
     if not destination.is_dir() or destination.is_symlink() or (data / "bundles").is_symlink():
         fail("installed bundle is missing or unsafe")
-    for name in FILES:
+    files = FILES | LOCAL_CANDIDATE_FILES if identity["version"] == "1.0.10" else FILES
+    for name in files:
         path = destination / name
         regular(path, MAX_FILE)
         if path.stat().st_uid != os.getuid() or stat.S_IMODE(path.stat().st_mode) & 0o022:
@@ -235,6 +240,26 @@ def check_fresh_project(env, project, port):
             probe.bind(("127.0.0.1", port))
     except OSError:
         fail(f"loopback port {port} is in use; refusing to interfere")
+
+
+def local_candidate_check(staged, env, manifest):
+    if manifest["releaseStatus"] != "candidate_local_arm64":
+        return
+    for image, expected_id in ((manifest["runtime"], manifest["runtime"]), (manifest["piWorker"], None)):
+        result = command(["docker", "image", "inspect", "--format",
+                          "{{.Id}} {{.Os}}/{{.Architecture}}", image], env).split()
+        if len(result) != 2 or result[1] != "linux/arm64" or (expected_id and result[0] != expected_id):
+            fail("local candidate requires the exact preloaded ARM64 images")
+
+
+def install_identity(args, subnets):
+    identity = {"version": args.version, "manifestSha256": args.manifest_sha256,
+                "project": args.project_name, "endpoint": args.soyuz_endpoint,
+                "workerId": args.worker_id, "credentialFile": str(args.credential_file),
+                "hostPort": args.host_port}
+    if subnets is not None:
+        identity["networkSubnets"] = subnets
+    return identity
 
 
 def persist_host_port(data, port):
@@ -302,6 +327,7 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".local/share/rusty-fossil")
     parser.add_argument("--project-name", default="rusty-fossil")
     parser.add_argument("--host-port", type=int, default=8080)
+    parser.add_argument("--network-subnets-file", type=Path, help="four project scoped IPv4 subnets as JSON")
     parser.add_argument("--soyuz-endpoint")
     parser.add_argument("--worker-id")
     parser.add_argument("--credential-file", type=Path)
@@ -312,12 +338,22 @@ def main():
         fail("manifest SHA-256 must be 64 lowercase hexadecimal characters")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", args.project_name):
         fail("invalid Compose project name")
+    if args.version == "1.0.10" and args.project_name == "rusty-fossil":
+        fail("local candidate requires a unique project name")
     if not 1024 <= args.host_port <= 65535:
         fail("host port must be between 1024 and 65535")
     if not args.data_dir.is_absolute() or args.data_dir.is_symlink():
         fail("data directory must be an absolute non-symlink path")
     if bool(args.manifest_file) != bool(args.archive_file):
         fail("offline mode requires both manifest and archive files")
+    subnets = None
+    if args.network_subnets_file:
+        if args.version != "1.0.10":
+            fail("network overrides require the v1.0.10 candidate")
+        regular(args.network_subnets_file, MAX_MANIFEST)
+        subnets = json.loads(args.network_subnets_file.read_text(encoding="utf-8"))
+        if not isinstance(subnets, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in subnets.items()):
+            fail("network subnet file must contain a JSON object of strings")
     data = args.data_dir.resolve()
     journal = data / "install-pending.json"
     marker = data / "bootstrap-install.json"
@@ -345,6 +381,8 @@ def main():
         base = f"{RELEASES}/v{args.version}"
         fetch(f"{base}/{name}", args.manifest_file, manifest_file, MAX_MANIFEST)
         manifest = validate_manifest(manifest_file, args.version, args.manifest_sha256)
+        if manifest["releaseStatus"] == "candidate_local_arm64" and not (args.manifest_file and args.allow_candidate):
+            fail("local candidate requires offline files and explicit --allow-candidate")
         if manifest["releaseStatus"] != "qualified" and not args.allow_candidate:
             fail("release is unqualified; candidate use requires explicit --allow-candidate")
         fetch(f"{base}/{archive_name}", args.archive_file, archive_file, MAX_ARCHIVE)
@@ -360,13 +398,14 @@ def main():
                 errors.append(str(error))
             try:
                 env = host_check(args.project_name)
+                local_candidate_check(staged, env, manifest)
                 if not errors:
-                    identity = {"version": args.version, "manifestSha256": args.manifest_sha256,
-                                "project": args.project_name, "endpoint": args.soyuz_endpoint,
-                                "workerId": args.worker_id, "credentialFile": str(args.credential_file),
-                                "hostPort": args.host_port}
+                    identity = install_identity(args, subnets)
                     if not existing_installation(data, identity, staged):
                         check_fresh_project(env, args.project_name, args.host_port)
+                        if subnets is not None:
+                            command(["python3", str(staged / "network-preflight.py"), "--subnets",
+                                     json.dumps(subnets)], env)
             except (ValueError, OSError, subprocess.CalledProcessError) as error:
                 errors.append(str(error))
             if errors:
@@ -375,11 +414,9 @@ def main():
             return
         check_inputs(args)
         env = host_check(args.project_name)
+        local_candidate_check(staged, env, manifest)
 
-        identity = {"version": args.version, "manifestSha256": args.manifest_sha256,
-                    "project": args.project_name, "endpoint": args.soyuz_endpoint,
-                    "workerId": args.worker_id, "credentialFile": str(args.credential_file),
-                    "hostPort": args.host_port}
+        identity = install_identity(args, subnets)
         destination = data / "bundles" / ("v" + args.version)
         env["RUSTY_FOSSIL_HOST_PORT"] = str(args.host_port)
         if existing_installation(data, identity, staged):
@@ -389,6 +426,8 @@ def main():
             print("Existing installation checked without restarting services.")
             return
         check_fresh_project(env, args.project_name, args.host_port)
+        if subnets is not None:
+            command(["python3", str(staged / "network-preflight.py"), "--subnets", json.dumps(subnets)], env)
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_json(journal, identity)
         destination.parent.mkdir(mode=0o700)
@@ -399,8 +438,11 @@ def main():
         helper = str(destination / "fossil-release.sh")
         # Fresh helper preflight reports the not-yet-created host configuration.
         subprocess.run([helper, "preflight"], env=env, check=False)
+        options = ["--local-candidate"] if manifest["releaseStatus"] == "candidate_local_arm64" else []
+        if subnets is not None:
+            options += ["--network-subnets", json.dumps(subnets)]
         subprocess.run([helper, "install", "--soyuz-endpoint", args.soyuz_endpoint,
-                        "--worker-id", args.worker_id, "--credential-file", str(args.credential_file)],
+                        "--worker-id", args.worker_id, "--credential-file", str(args.credential_file), *options],
                        env=env, check=True)
         persist_host_port(data, args.host_port)
         for attempt in range(15):

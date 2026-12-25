@@ -52,7 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let (Some(soyuz), Some(worker_id)) = (soyuz, worker_id) {
         let mut coordinator =
             AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id);
-        if config.testacoda_pr_enabled {
+        if config.testacoda_pr_v2_enabled {
+            coordinator = coordinator.with_testacoda_pr_v2();
+        } else if config.testacoda_pr_enabled {
             coordinator = coordinator.with_testacoda_pr();
         } else if config.testacoda_pilot_enabled {
             coordinator = coordinator.with_testacoda_pilot();
@@ -83,6 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if fossil_supervisor::supports_workload(WorkloadKind::PiCodingV1)
                 || config.testacoda_pilot_enabled
                 || config.testacoda_pr_enabled
+                || config.testacoda_pr_v2_enabled
             {
                 let queue_config = config
                     .cloudflare_queue_config()?

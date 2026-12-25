@@ -1,0 +1,68 @@
+{
+  "formatVersion": 1,
+  "bundleVersion": "1.0.10",
+  "releaseStatus": "candidate_local_arm64",
+  "stateFormat": "rusty-fossil-sqlite-v8",
+  "sourceCommit": null,
+  "sourceBaseCommit": "d8d2e76e56379c9055e04084798d64582e2546ed",
+  "buildEvidence": {
+    "sourceTreeSha256": "5f7b2308a36c13f1f7d4ce2c671271eff6fba07862cee4fec2583ebb9722dff2",
+    "sourceTreeHashMethod": "SHA256 of sorted path + NUL + binary SHA256 per file: Dockerfile, Cargo.toml, Cargo.lock, rust-toolchain.toml, .dockerignore and all crates files",
+    "command": "docker buildx build --platform linux/arm64 --provenance=false --sbom=false --load --tag rusty-fossil-local-candidate:api-v2-pinned-20261225 .",
+    "buildBase": "rust:1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8",
+    "runtimeBase": "debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c",
+    "scope": "Local native ARM64 Docker build; no registry publication or CI provenance"
+  },
+  "images": {
+    "runtime": {
+      "reference": "sha256:2185e2ff1e45be30dfe6aa402c3d58b3c3510e1fc4ceaca4d90e09b5ae0f4bad",
+      "platforms": [
+        "linux/arm64"
+      ],
+      "digestKind": "local Docker image ID",
+      "trustedPiWorkerReference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597"
+    },
+    "piWorker": {
+      "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "publishedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
+      "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "platformDigests": {
+        "linux/amd64": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+        "linux/arm64": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45"
+      },
+      "gitVersions": {
+        "linux/amd64": "2.39.5",
+        "linux/arm64": "2.39.5"
+      },
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+      "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/158110302537",
+      "provenance": "BuildKit mode=max",
+      "sbom": true,
+      "executionEnabled": false
+    }
+  },
+  "execution": {
+    "enabled": false,
+    "queueIntake": "paused",
+    "supervisorMode": "disabled",
+    "optionalCredentialsIncluded": false,
+    "piWorkerPulledAtInstall": false,
+    "dockerSocketMountedBy": [
+      "fossil-supervisord"
+    ]
+  },
+  "qualification": {
+    "install": "pending",
+    "positiveExecution": "pending",
+    "appPreflight": "blocked_approved_operator_source_unavailable"
+  },
+  "rollbackBundle": {
+    "version": "1.0.7",
+    "path": "../v1.0.7",
+    "stateFormat": "rusty-fossil-sqlite-v8"
+  }
+}

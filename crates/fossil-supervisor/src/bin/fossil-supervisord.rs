@@ -100,7 +100,9 @@ fn runtime_config(
 ) -> Result<DockerRuntimeConfig, Box<dyn std::error::Error>> {
     if matches!(
         execution_mode,
-        SupervisorExecutionMode::TestacodaPilot | SupervisorExecutionMode::TestacodaPr
+        SupervisorExecutionMode::TestacodaPilot
+            | SupervisorExecutionMode::TestacodaPr
+            | SupervisorExecutionMode::TestacodaPrV2
     ) {
         let workspace_root = required_path("FOSSIL_SUPERVISOR_PI_WORKSPACE_ROOT")?;
         let worker_network = required("FOSSIL_SUPERVISOR_PI_WORKER_NETWORK")?;
@@ -108,7 +110,9 @@ fn runtime_config(
         let gateway_signing_key = read_secret_file("FOSSIL_SUPERVISOR_GATEWAY_SIGNING_KEY_FILE")?;
         let model = required("FOSSIL_SUPERVISOR_PI_MODEL")?;
         let image = image.ok_or("FOSSIL_SUPERVISOR_IMAGE must be the trusted Pi worker digest")?;
-        let constructor = if execution_mode == SupervisorExecutionMode::TestacodaPr {
+        let constructor = if execution_mode == SupervisorExecutionMode::TestacodaPrV2 {
+            DockerRuntimeConfig::with_testacoda_pr_v2
+        } else if execution_mode == SupervisorExecutionMode::TestacodaPr {
             DockerRuntimeConfig::with_testacoda_pr
         } else {
             DockerRuntimeConfig::with_testacoda_pilot

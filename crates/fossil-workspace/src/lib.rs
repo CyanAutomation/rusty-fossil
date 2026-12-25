@@ -32,27 +32,92 @@ use uuid::Uuid;
 pub const TESTACODA_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/testacoda";
 pub const PILOT_REPOSITORY_URL: &str = TESTACODA_REPOSITORY_URL;
 pub const TESTACODA_TASK_PROMPT: &str = "Edit README.md only. On the existing line beginning `These source counts are estimates.`, replace the plain `docs/metrics.md` reference with `[docs/metrics.md](docs/metrics.md)`. Preserve every other byte and do not edit any other file.";
+pub const TESTACODA_API_TASK_PROMPT: &str = "Edit README.md only. Replace `See docs/api.md for response details.` with `See [docs/api.md](docs/api.md) for response details.` on the existing line. Preserve every other byte and do not edit any other file.";
+pub const TESTACODA_API_BASE: &str = "73f90159a622b17eb73bc726165d25c79d41ff5f";
+pub const TESTACODA_API_README_BLOB: &str = "19ec99b3f1ca1a9459baaa2df60934e09e850f62";
 /// Upper bound for the separately enabled, fixed Testacoda PR profile.
 pub const TESTACODA_PR_MAX_DIFF_BYTES: u64 = 8_192;
 
 /// Queue data cannot widen the operator-owned PR profile or supply validation commands.
 pub fn testacoda_pr_request_matches(request: &SoyuzRunRequest) -> bool {
-    request.repo_url.as_str() == TESTACODA_REPOSITORY_URL
-        && request.git_ref == "main"
-        && request.task_mode == TaskMode::Patch
-        && request.publish_mode == PublishMode::Pr
-        && request.task_prompt.as_deref() == Some(TESTACODA_TASK_PROMPT)
-        && request
-            .changed_files_allowlist
-            .as_deref()
-            .is_some_and(|paths| paths.len() == 1 && paths[0] == "README.md")
-        && request.allowlist.is_none()
-        && request.validation_commands.is_none()
-        && request.validation.is_none()
-        && request.auto_lint_cleanup.is_none()
-        && request
-            .max_diff_bytes
-            .is_some_and(|limit| limit > 0 && limit <= TESTACODA_PR_MAX_DIFF_BYTES)
+    TestacodaPrPolicy::MetricsV1.matches(request)
+}
+
+pub fn testacoda_pr_v2_request_matches(request: &SoyuzRunRequest) -> bool {
+    TestacodaPrPolicy::ApiV2.matches(request)
+}
+
+/// Release owned policies. A launch retains its selected version on recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestacodaPrPolicy {
+    MetricsV1,
+    ApiV2,
+}
+
+impl TestacodaPrPolicy {
+    pub fn version(self) -> &'static str {
+        match self {
+            Self::MetricsV1 => "testacoda-pr-v1",
+            Self::ApiV2 => "testacoda-pr-v2",
+        }
+    }
+
+    pub fn prompt(self) -> &'static str {
+        match self {
+            Self::MetricsV1 => TESTACODA_TASK_PROMPT,
+            Self::ApiV2 => TESTACODA_API_TASK_PROMPT,
+        }
+    }
+
+    pub fn accepts_base(self, commit: &str) -> bool {
+        self == Self::MetricsV1 || commit == TESTACODA_API_BASE
+    }
+
+    fn lines(self) -> (&'static str, &'static str) {
+        match self {
+            Self::MetricsV1 => (TESTACODA_README_OLD_LINE, TESTACODA_README_NEW_LINE),
+            Self::ApiV2 => (
+                "See docs/api.md for response details.",
+                "See [docs/api.md](docs/api.md) for response details.",
+            ),
+        }
+    }
+
+    pub fn matches(self, request: &SoyuzRunRequest) -> bool {
+        request.repo_url.as_str() == TESTACODA_REPOSITORY_URL
+            && request.git_ref == "main"
+            && request.task_mode == TaskMode::Patch
+            && request.publish_mode == PublishMode::Pr
+            && request.task_prompt.as_deref() == Some(self.prompt())
+            && request
+                .changed_files_allowlist
+                .as_deref()
+                .is_some_and(|paths| paths.len() == 1 && paths[0] == "README.md")
+            && request.allowlist.is_none()
+            && request.validation_commands.is_none()
+            && request.validation.is_none()
+            && request.auto_lint_cleanup.is_none()
+            && request
+                .max_diff_bytes
+                .is_some_and(|limit| limit > 0 && limit <= TESTACODA_PR_MAX_DIFF_BYTES)
+    }
+}
+
+fn replace_exact_line(base: &str, old: &str, new: &str) -> Result<String, WorkspaceError> {
+    let mut matches = base.match_indices(old);
+    let Some((offset, _)) = matches.next() else {
+        return Err(WorkspaceError::UnsupportedWorkspaceChange);
+    };
+    let before = &base[..offset];
+    let after = &base[offset + old.len()..];
+    if matches.next().is_some()
+        || base.contains(new)
+        || !(before.is_empty() || before.ends_with('\n'))
+        || !(after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
+    {
+        return Err(WorkspaceError::UnsupportedWorkspaceChange);
+    }
+    Ok(base.replacen(old, new, 1))
 }
 
 pub const TESTACODA_README_OLD_LINE: &str =
@@ -621,6 +686,15 @@ impl RepositoryPolicy {
         &self,
         workspace: &PreparedWorkspace,
     ) -> Result<Vec<WorkspaceChange>, WorkspaceError> {
+        self.validate_testacoda_readme_change_for(workspace, TestacodaPrPolicy::MetricsV1)
+            .await
+    }
+
+    pub async fn validate_testacoda_readme_change_for(
+        &self,
+        workspace: &PreparedWorkspace,
+        policy: TestacodaPrPolicy,
+    ) -> Result<Vec<WorkspaceChange>, WorkspaceError> {
         if workspace.repository_url != TESTACODA_REPOSITORY_URL
             || workspace.authorized_git_ref != "main"
         {
@@ -635,7 +709,9 @@ impl RepositoryPolicy {
         {
             return Err(WorkspaceError::UnsupportedWorkspaceChange);
         }
-        let expected = self.expected_testacoda_readme(workspace).await?;
+        let expected = self
+            .expected_testacoda_readme_for(workspace, policy)
+            .await?;
         let mut options = OpenOptions::new();
         options
             .read(true)
@@ -657,6 +733,15 @@ impl RepositoryPolicy {
         &self,
         workspace: &PreparedWorkspace,
     ) -> Result<Vec<u8>, WorkspaceError> {
+        self.expected_testacoda_readme_for(workspace, TestacodaPrPolicy::MetricsV1)
+            .await
+    }
+
+    pub async fn expected_testacoda_readme_for(
+        &self,
+        workspace: &PreparedWorkspace,
+        policy: TestacodaPrPolicy,
+    ) -> Result<Vec<u8>, WorkspaceError> {
         if workspace.repository_url != TESTACODA_REPOSITORY_URL
             || workspace.authorized_git_ref != "main"
         {
@@ -674,12 +759,34 @@ impl RepositoryPolicy {
             )
             .await?;
         let base = std::str::from_utf8(&base).map_err(|_| WorkspaceError::InvalidGitOutput)?;
-        if base.matches(TESTACODA_README_OLD_LINE).count() != 1 {
-            return Err(WorkspaceError::UnsupportedWorkspaceChange);
+        let (old, new) = policy.lines();
+        Ok(replace_exact_line(base, old, new)?.into_bytes())
+    }
+
+    /// Verify the immutable API candidate base and its README before launch.
+    pub async fn verify_testacoda_api_base(
+        &self,
+        workspace: &PreparedWorkspace,
+    ) -> Result<(), WorkspaceError> {
+        if workspace.repository_url != TESTACODA_REPOSITORY_URL
+            || workspace.authorized_git_ref != "main"
+            || !TestacodaPrPolicy::ApiV2.accepts_base(&workspace.resolved_commit)
+        {
+            return Err(WorkspaceError::ReferenceChanged);
         }
-        Ok(base
-            .replacen(TESTACODA_README_OLD_LINE, TESTACODA_README_NEW_LINE, 1)
-            .into_bytes())
+        let object = format!("{}:README.md", workspace.resolved_commit);
+        let blob = self
+            .git_text(
+                &workspace.path,
+                &["rev-parse", "--verify", &object],
+                None,
+                128,
+            )
+            .await?;
+        if blob != TESTACODA_API_README_BLOB {
+            return Err(WorkspaceError::ReferenceChanged);
+        }
+        Ok(())
     }
 
     /// Reopen an existing per-run checkout from persisted host metadata after
@@ -2174,6 +2281,45 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    #[test]
+    fn api_link_replacement_requires_one_complete_line() {
+        let old = "See docs/api.md for response details.";
+        let new = "See [docs/api.md](docs/api.md) for response details.";
+        assert_eq!(
+            super::replace_exact_line(&format!("x\n{old}\n"), old, new).unwrap(),
+            format!("x\n{new}\n")
+        );
+        assert!(super::replace_exact_line(&format!("prefix {old}\n"), old, new).is_err());
+        assert!(super::replace_exact_line(&format!("{old}\n{old}\n"), old, new).is_err());
+        assert!(super::replace_exact_line(&format!("{old}\n{new}\n"), old, new).is_err());
+    }
+
+    #[test]
+    fn api_link_pr_policy_is_separate_and_rejects_scope_expansion() {
+        assert!(super::TestacodaPrPolicy::ApiV2.accepts_base(super::TESTACODA_API_BASE));
+        assert!(!super::TestacodaPrPolicy::ApiV2.accepts_base(&"a".repeat(40)));
+        let mut task = request(TESTACODA_REPOSITORY_URL, "main", "pr");
+        task.task_prompt = Some(super::TESTACODA_API_TASK_PROMPT.to_owned());
+        task.changed_files_allowlist = Some(vec!["README.md".to_owned()]);
+        task.max_diff_bytes = Some(super::TESTACODA_PR_MAX_DIFF_BYTES);
+        assert!(super::testacoda_pr_v2_request_matches(&task));
+        assert!(!super::testacoda_pr_request_matches(&task));
+        for change in 0..6 {
+            let mut denied = task.clone();
+            match change {
+                0 => denied.task_prompt = Some(TESTACODA_TASK_PROMPT.to_owned()),
+                1 => denied.git_ref = "other".to_owned(),
+                2 => denied.publish_mode = fossil_core::queue::PublishMode::None,
+                3 => {
+                    denied.changed_files_allowlist = Some(vec!["README.md".into(), "other".into()])
+                }
+                4 => denied.validation_commands = Some(vec!["arbitrary".into()]),
+                _ => denied.max_diff_bytes = Some(super::TESTACODA_PR_MAX_DIFF_BYTES + 1),
+            }
+            assert!(!super::testacoda_pr_v2_request_matches(&denied));
+        }
+    }
+
     fn request(repository_url: &str, git_ref: &str, publish_mode: &str) -> SoyuzRunRequest {
         serde_json::from_value(json!({
             "repoUrl": repository_url,
@@ -2217,7 +2363,9 @@ mod tests {
         git(&source, &["init", "--quiet", "-b", "main"]);
         git(&source, &["config", "user.name", "Rusty Fossil Test"]);
         git(&source, &["config", "user.email", "test@example.invalid"]);
-        let base = format!("# Testacoda\n\n{TESTACODA_README_OLD_LINE}\n");
+        let base = format!(
+            "# Testacoda\n\n{TESTACODA_README_OLD_LINE}\nSee docs/api.md for response details.\n"
+        );
         std::fs::write(source.join("README.md"), base).unwrap();
         git(&source, &["add", "README.md"]);
         git(&source, &["commit", "--quiet", "-m", "seed README"]);
@@ -2231,7 +2379,10 @@ mod tests {
             .prepare_local_fixture_for_test(&task, &source, &commit, identity.clone())
             .await
             .unwrap();
-        let expected = format!("# Testacoda\n\n{}\n", TESTACODA_README_NEW_LINE);
+        let expected = format!(
+            "# Testacoda\n\n{}\nSee docs/api.md for response details.\n",
+            TESTACODA_README_NEW_LINE
+        );
         std::fs::write(workspace.path.join("README.md"), &expected).unwrap();
         let changes = policy
             .validate_testacoda_readme_change(&workspace)
@@ -2249,6 +2400,33 @@ mod tests {
             policy.validate_testacoda_readme_change(&workspace).await,
             Err(WorkspaceError::UnsupportedWorkspaceChange)
         ));
+        let api = format!(
+            "# Testacoda\n\n{TESTACODA_README_OLD_LINE}\nSee [docs/api.md](docs/api.md) for response details.\n"
+        );
+        std::fs::write(workspace.path.join("README.md"), &api).unwrap();
+        assert!(
+            policy
+                .validate_testacoda_readme_change(&workspace)
+                .await
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_testacoda_readme_change_for(&workspace, super::TestacodaPrPolicy::ApiV2)
+                .await
+                .is_ok()
+        );
+        std::fs::write(
+            workspace.path.join("README.md"),
+            format!("{api}Extra edit.\n"),
+        )
+        .unwrap();
+        assert!(
+            policy
+                .validate_testacoda_readme_change_for(&workspace, super::TestacodaPrPolicy::ApiV2)
+                .await
+                .is_err()
+        );
         policy.cleanup(&identity).unwrap();
     }
 
