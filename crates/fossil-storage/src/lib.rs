@@ -1647,10 +1647,11 @@ impl SqliteStore {
             WorkloadKind::PiCodingV1 => {
                 // The v3 launch table requires a synthetic scenario value.
                 // Success is only a neutral compatibility sentinel here; the
-                // The normal supervisor accepts this identity only when its
-                // default-off Testacoda pilot policy is explicitly configured.
-                profile.profile_version == "pi-coding-v1"
-                    && scenario == fossil_core::execution::SyntheticScenario::Success
+                // The PR profile is checked against the exact request below.
+                matches!(
+                    profile.profile_version.as_str(),
+                    "pi-coding-v1" | "testacoda-pr-v1"
+                ) && scenario == fossil_core::execution::SyntheticScenario::Success
                     && is_allowed_pi_worker_image(&profile.image_identity)
                     && profile
                         .repository_url
@@ -1763,7 +1764,7 @@ impl SqliteStore {
             let request = &descriptor.request;
             let canonical_timeout_ms = i64::from(request.timeout_seconds.unwrap_or(7_200)) * 1_000;
             let publication_mode_allowed = match request.publish_mode {
-                PublishMode::None => true,
+                PublishMode::None => profile.profile_version == "pi-coding-v1",
                 PublishMode::Pr if profile.profile_version == "testacoda-pr-v1" => {
                     fossil_workspace::testacoda_pr_request_matches(request)
                 }
