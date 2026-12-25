@@ -1,0 +1,101 @@
+# Production Pi execution remains disabled. This profile is separate from the
+# test-support-only fixture broker defined by docker-compose.pi-pilot-test.yml.
+services:
+  # This profile only provides the worker's isolated inference network and
+  # broker. Execution remains disabled unless the operator explicitly sets
+  # FOSSIL_SUPERVISOR_EXECUTION_MODE=testacoda_pilot and the controller's
+  # RUSTY_FOSSIL_TESTACODA_PILOT=true.
+  fossil-gateway-broker:
+    image: cyanautomation/rusty-fossil@sha256:4138da3069526e060a8830e979f335005950671ccdaa01a07b1db0462ef4384e
+    profiles:
+      - pi-pilot
+    entrypoint:
+      - /usr/local/bin/fossil-gatewayd
+    user: "${FOSSIL_GATEWAY_UID:?Set the dedicated gateway service UID}:${FOSSIL_GATEWAY_GID:?Set the dedicated gateway service GID}"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    environment:
+      FOSSIL_GATEWAY_ENDPOINT: ${FOSSIL_GATEWAY_ENDPOINT:?Set the dedicated non-production Cloudflare AI Gateway endpoint}
+      FOSSIL_GATEWAY_MODEL: ${FOSSIL_GATEWAY_MODEL:?Set the exact approved provider model ID}
+      FOSSIL_GATEWAY_AUTH_TOKEN_FILE: /run/secrets/fossil_gateway_auth_token
+      FOSSIL_GATEWAY_SIGNING_KEY_FILE: /run/secrets/fossil_gateway_signing_key
+      FOSSIL_GATEWAY_TLS_CERT_FILE: /run/secrets/fossil_gateway_tls_certificate
+      FOSSIL_GATEWAY_TLS_KEY_FILE: /run/secrets/fossil_gateway_tls_private_key
+      FOSSIL_GATEWAY_LEDGER_PATH: /var/lib/fossil-gateway/ledger.sqlite3
+    secrets:
+      - fossil_gateway_auth_token
+      - fossil_gateway_signing_key
+      - fossil_gateway_tls_certificate
+      - fossil_gateway_tls_private_key
+    volumes:
+      - type: bind
+        source: ${FOSSIL_GATEWAY_HOST_STATE_DIR:?Create a private state directory owned by the dedicated gateway service account}
+        target: /var/lib/fossil-gateway
+        bind:
+          create_host_path: false
+    networks:
+      pi_worker_internal:
+        aliases:
+          - fossil-gateway
+      supervisor_egress: {}
+    restart: "no"
+    stop_grace_period: 10s
+    cpus: 0.25
+    mem_limit: 96m
+    pids_limit: 32
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "1"
+
+  fossil-supervisord:
+    environment:
+      FOSSIL_SUPERVISOR_EXECUTION_MODE: ${FOSSIL_SUPERVISOR_EXECUTION_MODE:-disabled}
+      FOSSIL_SUPERVISOR_IMAGE: ${FOSSIL_SUPERVISOR_IMAGE:-}
+      # The Docker host resolves sibling worker bind sources at these same paths.
+      FOSSIL_SUPERVISOR_PI_WORKSPACE_ROOT: /srv/rusty-fossil-pi/workspaces
+      FOSSIL_SUPERVISOR_PI_WORKER_NETWORK: ${FOSSIL_SUPERVISOR_PI_WORKER_NETWORK:-rusty-fossil-pi-worker-internal}
+      FOSSIL_SUPERVISOR_PI_MODEL: ${FOSSIL_GATEWAY_MODEL:?Set the exact approved provider model ID}
+      FOSSIL_SUPERVISOR_GATEWAY_SIGNING_KEY_FILE: /run/secrets/fossil_gateway_signing_key
+      FOSSIL_SUPERVISOR_GATEWAY_CA_FILE: /srv/rusty-fossil-pi/gateway-ca.pem
+    secrets:
+      - fossil_gateway_signing_key
+    volumes:
+      - type: bind
+        source: /srv/rusty-fossil-pi/workspaces
+        target: /srv/rusty-fossil-pi/workspaces
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/rusty-fossil-pi/gateway-ca.pem
+        target: /srv/rusty-fossil-pi/gateway-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+
+secrets:
+  fossil_gateway_auth_token:
+    file: ${FOSSIL_GATEWAY_AUTH_TOKEN_HOST_FILE:?Create a private, dedicated non-production gateway credential file}
+  fossil_gateway_signing_key:
+    file: ${FOSSIL_GATEWAY_SIGNING_KEY_HOST_FILE:?Create a private, dedicated broker signing key file}
+  fossil_gateway_tls_certificate:
+    file: /srv/rusty-fossil-pi/gateway-ca.pem
+  fossil_gateway_tls_private_key:
+    file: ${FOSSIL_GATEWAY_TLS_KEY_HOST_FILE:?Create a private TLS key for fossil-gateway}
+
+networks:
+  # Pi workers may join this internal network and reach only the broker
+  # service; the broker also joins supervisor_egress for its fixed upstream.
+  pi_worker_internal:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
+    name: ${FOSSIL_SUPERVISOR_PI_WORKER_NETWORK:-rusty-fossil-pi-worker-internal}

@@ -1,0 +1,93 @@
+{
+  "formatVersion": 1,
+  "bundleVersion": "1.0.9",
+  "releaseStatus": "candidate_published_qualification_pending",
+  "stateFormat": "rusty-fossil-sqlite-v8",
+  "sourceCommit": "ecd1727a5b4da2da6c13e0932fc306a4092f829a",
+  "images": {
+    "runtime": {
+      "reference": "cyanautomation/rusty-fossil@sha256:4138da3069526e060a8830e979f335005950671ccdaa01a07b1db0462ef4384e",
+      "sourceCommit": "ecd1727a5b4da2da6c13e0932fc306a4092f829a",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "digestKind": "multi-platform OCI index",
+      "platformDigests": {
+        "linux/amd64": "sha256:0839b1d829f889e276da49e2b7ba81ccd79c9704d5b62436be0c213c6129af42",
+        "linux/arm64": "sha256:99aa8ccf38b307a50ce2d6d2479da99af8a633e5afdea41420410eda61edce30"
+      },
+      "trustedPiWorkerReference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51763554675",
+      "provenance": "BuildKit SLSA mode=max",
+      "sbom": "SPDX-2.3"
+    },
+    "piWorker": {
+      "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "publishedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
+      "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "platformDigests": {
+        "linux/amd64": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+        "linux/arm64": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45"
+      },
+      "gitVersions": {
+        "linux/amd64": "2.39.5",
+        "linux/arm64": "2.39.5"
+      },
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+      "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/158110302537",
+      "provenance": "BuildKit mode=max",
+      "sbom": true,
+      "executionEnabled": false
+    }
+  },
+  "execution": {
+    "enabled": false,
+    "queueIntake": "paused",
+    "supervisorMode": "disabled",
+    "optionalCredentialsIncluded": false,
+    "piWorkerPulledAtInstall": true,
+    "dockerSocketMountedBy": [
+      "fossil-supervisord"
+    ]
+  },
+  "knownExecutionBlockers": [
+    "Queue intake paused and supervisor execution disabled by default.",
+    "Live activation and publication require separate approval."
+  ],
+  "releaseEvidence": {
+    "sourceCommit": "ecd1727a5b4da2da6c13e0932fc306a4092f829a",
+    "mainRustCi": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51763554702",
+      "conclusion": "success"
+    },
+    "runtimePublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51763554675",
+      "conclusion": "success",
+      "reference": "cyanautomation/rusty-fossil@sha256:4138da3069526e060a8830e979f335005950671ccdaa01a07b1db0462ef4384e",
+      "arm64ChildDigest": "sha256:99aa8ccf38b307a50ce2d6d2479da99af8a633e5afdea41420410eda61edce30",
+      "amd64ChildDigest": "sha256:0839b1d829f889e276da49e2b7ba81ccd79c9704d5b62436be0c213c6129af42"
+    },
+    "trustedWorkerPublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+      "conclusion": "success",
+      "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "arm64ChildDigest": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+      "amd64ChildDigest": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f"
+    },
+    "registryVerification": "Runtime index and platform manifests inspected; source revision confirmed by publication jobs. Worker retains the compiled-in trusted reference and its original publication provenance. The newer df2650cf worker is not compatible.",
+    "agentlabOffline": {
+      "result": "pending",
+      "scope": "Isolated ARM64 install, readiness, restart, offline execution and rollback must be recorded separately."
+    }
+  },
+  "rollbackBundle": {
+    "version": "1.0.7",
+    "path": "../v1.0.7",
+    "stateFormat": "rusty-fossil-sqlite-v8"
+  }
+}
