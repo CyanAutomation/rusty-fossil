@@ -1,6 +1,6 @@
 # ADR 0016: Versioned convenience installer for Docker hosts
 
-**Status:** Accepted target direction — implementation and release verification pending (24 December 2026).
+**Status:** Accepted direction. Local implementation and tests are under review. Release publication and clean-host bootstrap qualification remain pending.
 
 ## Context
 
@@ -31,7 +31,7 @@ Illustrative interface, not an existing command: download the verified release-s
 
 See [ADR 0015](0015-cloudflared-egress-path.md) for the trusted-LAN network policy and the [versioned Compose candidate](../../deploy/compose/v1.0.6/README.md) for the current manual install.
 
-## Proposed first implementation
+## Local implementation
 
 Keep the existing versioned helper as the installer. Publish a small,
 reviewed release-specific shell file and authenticated manifest only after
@@ -43,4 +43,9 @@ installation. Do not pipe network content into a shell. The bootstrap should
 verify the bundle manifest and archive, reject unsafe archive paths, extract
 to a unique staging directory, and delegate preflight, install and status to
 the helper. Pass only the approved endpoint, worker ID and credential-file
-path. Keep execution disabled. This interface is proposed and has not shipped.
+path. Keep execution disabled. The [local bootstrap](../../deploy/bootstrap/README.md)
+implements this interface with an independently supplied manifest digest,
+explicit candidate opt-in, a dry-run and a read-only recovery journal.
+Its release assets have not shipped. The
+[qualification record](../RELEASE-1.0.9-QUALIFICATION.md) separates package
+tests from the scoped Linux host checks.

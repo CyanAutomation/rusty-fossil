@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# This file must be downloaded to disk and authenticated before execution.
+command -v python3 >/dev/null || { echo "ERROR: python3 is required" >&2; exit 2; }
+exec python3 - "$@" <<'PYTHON'
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+RELEASES = "https://github.com/CyanAutomation/rusty-fossil/releases/download"
+FILES = {
+    "README.md", "bundle.lock.json", "compose.pi.yaml", "compose.yaml",
+    "fossil-release.sh", "pi-worker-image", "release.version", "state-format",
+}
+MAX_ARCHIVE = 16 * 1024 * 1024
+MAX_FILE = 4 * 1024 * 1024
+MAX_MANIFEST = 64 * 1024
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(65536), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def write_private_json(path, value):
+    # Create metadata privately even when main() is called with a permissive umask.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        json.dump(value, output)
+
+
+def regular(path, limit):
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > limit:
+        fail("expected a bounded regular file")
+
+
+def fetch(url, local, target, limit):
+    if local:
+        regular(local, limit)
+        shutil.copyfile(local, target)
+    else:
+        subprocess.run([
+            "curl", "--fail", "--silent", "--show-error", "--location",
+            "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+            "--max-filesize", str(limit), "--output", str(target), "--", url,
+        ], check=True)
+    regular(target, limit)
+
+
+def validate_manifest(path, version, expected):
+    if digest(path) != expected:
+        fail("manifest SHA-256 does not match the independently supplied value")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    keys = {"schemaVersion", "bundleVersion", "archive", "archiveSha256",
+            "stateFormat", "runtime", "piWorker", "releaseStatus"}
+    if set(manifest) != keys or manifest["schemaVersion"] != 1:
+        fail("unsupported manifest schema")
+    if manifest["bundleVersion"] != version or manifest["archive"] != f"rusty-fossil-compose-v{version}.tar.gz":
+        fail("manifest version or archive name mismatch")
+    if not re.fullmatch(r"[a-f0-9]{64}", manifest["archiveSha256"]):
+        fail("invalid archive digest")
+    if not re.fullmatch(r"rusty-fossil-sqlite-v[0-9]+", manifest["stateFormat"]):
+        fail("invalid state format")
+    if not re.fullmatch(r"cyanautomation/rusty-fossil@sha256:[a-f0-9]{64}", manifest["runtime"]):
+        fail("invalid runtime pin")
+    if not re.fullmatch(r"docker\.io/cyanautomation/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}", manifest["piWorker"]):
+        fail("invalid worker pin")
+    if manifest["releaseStatus"] not in ("candidate_published_qualification_pending", "qualified"):
+        fail("unsupported release status")
+    return manifest
+
+
+def extract(archive, directory, manifest):
+    if digest(archive) != manifest["archiveSha256"]:
+        fail("archive SHA-256 mismatch")
+    prefix = "v" + manifest["bundleVersion"]
+    target = directory / prefix
+    target.mkdir(mode=0o700)
+    seen = set()
+    # Bound decompression before tarfile processes extended headers.
+    with gzip.open(archive, "rb") as compressed:
+        unpacked = compressed.read(len(FILES) * MAX_FILE + 65537)
+    if len(unpacked) > len(FILES) * MAX_FILE + 65536:
+        fail("archive exceeds the expanded size limit")
+    with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as bundle:
+        for member in bundle:
+            name = member.name
+            if not member.isfile() or not name.startswith(prefix + "/"):
+                fail("archive contains an unsafe entry")
+            leaf = name[len(prefix) + 1:]
+            if leaf not in FILES or leaf in seen or member.size > MAX_FILE or member.size < 0:
+                fail("archive contains an unexpected, duplicate or oversized entry")
+            seen.add(leaf)
+            source = bundle.extractfile(member)
+            if source is None:
+                fail("archive entry cannot be read")
+            with source, (target / leaf).open("xb") as output:
+                shutil.copyfileobj(source, output)
+            (target / leaf).chmod(0o700 if leaf == "fossil-release.sh" else 0o600)
+    if seen != FILES:
+        fail("archive is missing required files")
+    lock = json.loads((target / "bundle.lock.json").read_text(encoding="utf-8"))
+    if (lock["bundleVersion"] != manifest["bundleVersion"]
+            or lock["stateFormat"] != manifest["stateFormat"]
+            or lock["releaseStatus"] != manifest["releaseStatus"]
+            or lock["images"]["runtime"]["reference"] != manifest["runtime"]
+            or lock["images"]["runtime"]["trustedPiWorkerReference"] != manifest["piWorker"]
+            or lock["images"]["piWorker"]["reference"] != manifest["piWorker"]
+            or (target / "pi-worker-image").read_text().strip() != manifest["piWorker"]
+            or (target / "release.version").read_text().strip() != manifest["bundleVersion"]
+            or (target / "state-format").read_text().strip() != manifest["stateFormat"]):
+        fail("archive contents do not match the authenticated manifest")
+    return target
+
+
+def command(args, env=None):
+    return subprocess.run(args, check=True, text=True, capture_output=True, env=env).stdout.strip()
+
+
+def validate_engine(info, expected):
+    arch = info.get("Architecture")
+    if info.get("OSType") != "linux" or arch not in expected:
+        fail("Docker daemon architecture does not match the host")
+    options = info.get("SecurityOptions") or []
+    if (not all(info.get(key) is True for key in ("MemoryLimit", "CpuCfsPeriod", "CpuCfsQuota", "PidsLimit"))
+            or not any(option == "seccomp" or option.startswith("name=seccomp") for option in options)
+            or any("profile=unconfined" in option or "seccomp=unconfined" in option for option in options)):
+        fail("Docker daemon lacks the supervisor's required resource controls or seccomp")
+
+
+def host_check(project):
+    if platform.system() != "Linux" or platform.machine().lower() not in ("aarch64", "arm64", "x86_64", "amd64"):
+        fail("requires Linux ARM64 or AMD64")
+    if not shutil.which("docker"):
+        fail("Docker CLI is missing")
+    if os.getuid() == 0:
+        fail("run as the approved non-root service account")
+    sock = Path("/var/run/docker.sock")
+    if (not sock.exists() or not stat.S_ISSOCK(sock.stat().st_mode) or sock.stat().st_gid == 0
+            or stat.S_IMODE(sock.stat().st_mode) & 0o007 or not os.access(sock, os.R_OK | os.W_OK)):
+        fail("requires a local Docker Unix socket with a non-root group")
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+           "HOME": str(Path.home()), "DOCKER_HOST": "unix:///var/run/docker.sock",
+           "RUSTY_FOSSIL_COMPOSE_PROJECT_NAME": project}
+    command(["docker", "compose", "version"], env)
+    info = json.loads(command(["docker", "info", "--format", "{{json .}}"], env))
+    expected = ("arm64", "aarch64") if platform.machine().lower() in ("aarch64", "arm64") else ("amd64", "x86_64")
+    validate_engine(info, expected)
+    return env
+
+
+def check_inputs(args):
+    errors = []
+    if not args.soyuz_endpoint or not re.fullmatch(r"https://[A-Za-z0-9.:-]+/?", args.soyuz_endpoint):
+        errors.append("provide an HTTPS Soyuz origin without credentials, path, query or fragment")
+    if not args.worker_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.worker_id):
+        errors.append("provide a valid worker ID")
+    path = args.credential_file
+    if not path or not path.is_absolute() or path.is_symlink() or not path.is_file():
+        errors.append("provide an absolute regular credential file")
+    elif stat.S_IMODE(path.stat().st_mode) not in (0o400, 0o600):
+        errors.append("credential file must have mode 0400 or 0600")
+    if path and any(c in str(path) for c in ("'", "\n", "\r")):
+        errors.append("credential path contains unsupported characters")
+    if errors:
+        fail("; ".join(errors))
+
+
+def project_exists(env, project):
+    label = "label=com.docker.compose.project=" + project
+    return any(command(["docker", *args, "--filter", label, "--quiet"], env)
+               for args in (["ps", "--all"], ["network", "ls"], ["volume", "ls"]))
+
+
+def existing_installation(data, identity, staged):
+    journal = data / "install-pending.json"
+    marker = data / "bootstrap-install.json"
+    if journal.exists() or journal.is_symlink():
+        fail("an interrupted install requires --recover and operator review")
+    if not marker.exists() and not marker.is_symlink():
+        if data.exists() and (not data.is_dir() or any(data.iterdir())):
+            fail("data directory is not empty; refusing to overwrite an existing installation")
+        if data.exists() and (data.stat().st_uid != os.getuid()
+                              or stat.S_IMODE(data.stat().st_mode) & 0o077):
+            fail("existing data directory must be private and owned by the current user")
+        return False
+    if data.stat().st_uid != os.getuid() or stat.S_IMODE(data.stat().st_mode) & 0o077:
+        fail("existing data directory must be private and owned by the current user")
+    regular(marker, MAX_MANIFEST)
+    if json.loads(marker.read_text(encoding="utf-8")) != identity:
+        fail("existing installation differs; use an explicit reviewed upgrade or rollback")
+    destination = data / "bundles" / ("v" + identity["version"])
+    if not destination.is_dir() or destination.is_symlink() or (data / "bundles").is_symlink():
+        fail("installed bundle is missing or unsafe")
+    for name in FILES:
+        path = destination / name
+        regular(path, MAX_FILE)
+        if path.stat().st_uid != os.getuid() or stat.S_IMODE(path.stat().st_mode) & 0o022:
+            fail("installed bundle permissions are unsafe")
+        if digest(path) != digest(staged / name):
+            fail("installed bundle differs from authenticated archive")
+    active = data / "active-release"
+    regular(active, MAX_MANIFEST)
+    if active.read_text(encoding="utf-8").strip() != str(destination):
+        fail("active release differs; refusing to change it")
+    return True
+
+
+def check_fresh_project(env, project, port):
+    if project_exists(env, project):
+        fail("Compose project already exists; choose a separate project name")
+    try:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", port))
+    except OSError:
+        fail(f"loopback port {port} is in use; refusing to interfere")
+
+
+def persist_host_port(data, port):
+    # Only the new installation's helper-generated file may be changed.
+    path = data / ".env"
+    regular(path, MAX_MANIFEST)
+    if path.stat().st_uid != os.getuid() or stat.S_IMODE(path.stat().st_mode) & 0o077:
+        fail("generated configuration must be private and owned by the current user")
+    text = path.read_text(encoding="utf-8")
+    original = "RUSTY_FOSSIL_HOST_PORT='8080'"
+    if text.count(original) != 1:
+        fail("generated configuration has an unexpected port entry")
+    if port != 8080:
+        with tempfile.NamedTemporaryFile(mode="w", dir=data, delete=False, encoding="utf-8") as output:
+            temporary = Path(output.name)
+            output.write(text.replace(original, f"RUSTY_FOSSIL_HOST_PORT='{port}'", 1))
+        os.replace(temporary, path)
+
+
+def service_snapshot(env, project):
+    ids = command(["docker", "ps", "--all", "--quiet", "--filter",
+                   "label=com.docker.compose.project=" + project], env).split()
+    services = {}
+    for container_id in ids:
+        if not re.fullmatch(r"[a-f0-9]{12,64}", container_id):
+            fail("unexpected service container ID")
+        row = command(["docker", "inspect", "--format",
+                       '{{printf "%s|%t|%d|%s" .Id .State.Running .RestartCount (index .Config.Labels "com.docker.compose.service")}}',
+                       container_id], env).split("|")
+        if len(row) != 4 or row[3] in services:
+            fail("unexpected service containers")
+        if not re.fullmatch(r"[0-9]+", row[2]):
+            fail("unexpected service container data")
+        try:
+            restart_count = int(row[2])
+        except ValueError:
+            fail("unexpected service container data")
+        services[row[3]] = (row[0], row[1] == "true", restart_count)
+    return services
+
+
+def validate_services(before, after):
+    if (set(before) != {"rusty-fossil", "fossil-supervisord"} or before != after
+            or not all(running for _, running, _ in after.values())):
+        fail("services are missing, stopped or restarting")
+
+
+def verify_services(env, project):
+    before = service_snapshot(env, project)
+    time.sleep(5)
+    validate_services(before, service_snapshot(env, project))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Install an explicitly authenticated Rusty Fossil bundle")
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--manifest-sha256", required=True, help="independently authenticated manifest digest")
+    parser.add_argument("--manifest-file", type=Path, help="offline manifest file")
+    parser.add_argument("--archive-file", type=Path, help="offline archive file")
+    parser.add_argument("--allow-candidate", action="store_true", help="explicit candidate qualification only")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--install", action="store_true")
+    mode.add_argument("--recover", action="store_true", help="read the interrupted-install journal")
+    parser.add_argument("--data-dir", type=Path, default=Path.home() / ".local/share/rusty-fossil")
+    parser.add_argument("--project-name", default="rusty-fossil")
+    parser.add_argument("--host-port", type=int, default=8080)
+    parser.add_argument("--soyuz-endpoint")
+    parser.add_argument("--worker-id")
+    parser.add_argument("--credential-file", type=Path)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
+        fail("version must be an explicit numeric release version")
+    if not re.fullmatch(r"[a-f0-9]{64}", args.manifest_sha256):
+        fail("manifest SHA-256 must be 64 lowercase hexadecimal characters")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", args.project_name):
+        fail("invalid Compose project name")
+    if not 1024 <= args.host_port <= 65535:
+        fail("host port must be between 1024 and 65535")
+    if not args.data_dir.is_absolute() or args.data_dir.is_symlink():
+        fail("data directory must be an absolute non-symlink path")
+    if bool(args.manifest_file) != bool(args.archive_file):
+        fail("offline mode requires both manifest and archive files")
+    data = args.data_dir.resolve()
+    journal = data / "install-pending.json"
+    marker = data / "bootstrap-install.json"
+    if args.recover:
+        if not journal.is_file() or journal.is_symlink():
+            fail("no safe pending-install journal found")
+        regular(journal, MAX_MANIFEST)
+        pending = json.loads(journal.read_text(encoding="utf-8"))
+        if (pending.get("version") != args.version
+                or pending.get("manifestSha256") != args.manifest_sha256
+                or pending.get("project") != args.project_name):
+            fail("pending install does not match the selected version, digest and project")
+        print(f"Pending version {args.version}, project {args.project_name}, directory {data}.")
+        print(f"Inspect {data / 'bundles' / ('v' + args.version)} and the scoped Compose project.")
+        print("Preserve state and credentials. Use the authenticated bundle helper status or an explicitly reviewed rollback.")
+        print("No recovery actions were performed.")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="rusty-fossil-download-") as temporary:
+        temp = Path(temporary)
+        manifest_file = temp / "manifest.json"
+        archive_file = temp / "bundle.tar.gz"
+        name = f"rusty-fossil-release-manifest-v{args.version}.json"
+        archive_name = f"rusty-fossil-compose-v{args.version}.tar.gz"
+        base = f"{RELEASES}/v{args.version}"
+        fetch(f"{base}/{name}", args.manifest_file, manifest_file, MAX_MANIFEST)
+        manifest = validate_manifest(manifest_file, args.version, args.manifest_sha256)
+        if manifest["releaseStatus"] != "qualified" and not args.allow_candidate:
+            fail("release is unqualified; candidate use requires explicit --allow-candidate")
+        fetch(f"{base}/{archive_name}", args.archive_file, archive_file, MAX_ARCHIVE)
+        staged = extract(archive_file, temp, manifest)
+        print(f"Verified release {args.version}, archive and pinned images.")
+        print(f"Plan: {data}; Compose project {args.project_name}; state format {manifest['stateFormat']}.")
+        print("Required inputs: Soyuz HTTPS origin, worker ID, private credential file.")
+        if args.dry_run:
+            errors = []
+            try:
+                check_inputs(args)
+            except (ValueError, OSError) as error:
+                errors.append(str(error))
+            try:
+                env = host_check(args.project_name)
+                if not errors:
+                    identity = {"version": args.version, "manifestSha256": args.manifest_sha256,
+                                "project": args.project_name, "endpoint": args.soyuz_endpoint,
+                                "workerId": args.worker_id, "credentialFile": str(args.credential_file),
+                                "hostPort": args.host_port}
+                    if not existing_installation(data, identity, staged):
+                        check_fresh_project(env, args.project_name, args.host_port)
+            except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                errors.append(str(error))
+            if errors:
+                fail("; ".join(errors))
+            print("Dry-run passed. No installation or containers were started.")
+            return
+        check_inputs(args)
+        env = host_check(args.project_name)
+
+        identity = {"version": args.version, "manifestSha256": args.manifest_sha256,
+                    "project": args.project_name, "endpoint": args.soyuz_endpoint,
+                    "workerId": args.worker_id, "credentialFile": str(args.credential_file),
+                    "hostPort": args.host_port}
+        destination = data / "bundles" / ("v" + args.version)
+        env["RUSTY_FOSSIL_HOST_PORT"] = str(args.host_port)
+        if existing_installation(data, identity, staged):
+            env.update(HOME=str(data / "installer-home"), RUSTY_FOSSIL_RELEASE_DATA_DIR=str(data))
+            subprocess.run([str(destination / "fossil-release.sh"), "status"], env=env, check=True)
+            verify_services(env, args.project_name)
+            print("Existing installation checked without restarting services.")
+            return
+        check_fresh_project(env, args.project_name, args.host_port)
+        data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_json(journal, identity)
+        destination.parent.mkdir(mode=0o700)
+        shutil.copytree(staged, destination)
+        home = data / "installer-home"
+        home.mkdir(mode=0o700)
+        env.update(HOME=str(home), RUSTY_FOSSIL_RELEASE_DATA_DIR=str(data))
+        helper = str(destination / "fossil-release.sh")
+        # Fresh helper preflight reports the not-yet-created host configuration.
+        subprocess.run([helper, "preflight"], env=env, check=False)
+        subprocess.run([helper, "install", "--soyuz-endpoint", args.soyuz_endpoint,
+                        "--worker-id", args.worker_id, "--credential-file", str(args.credential_file)],
+                       env=env, check=True)
+        persist_host_port(data, args.host_port)
+        for attempt in range(15):
+            if subprocess.run([helper, "status"], env=env, check=False).returncode == 0:
+                break
+            if attempt == 14:
+                fail("services did not become ready; inspect the pending install")
+            time.sleep(2)
+        verify_services(env, args.project_name)
+        write_private_json(marker, identity)
+        journal.unlink()
+        print("Installed with Queue intake paused and execution disabled.")
+        print(f"Status: {helper} status --data-dir {data}")
+        print(f"Use HOME={home} and RUSTY_FOSSIL_COMPOSE_PROJECT_NAME={args.project_name} for helper recovery.")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError, EOFError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        print("No automatic cleanup or rollback was attempted. If installation began, inspect --recover before retrying.", file=sys.stderr)
+        sys.exit(2)
+PYTHON
