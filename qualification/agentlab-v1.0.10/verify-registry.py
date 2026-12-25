@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import re
 import tarfile
 import urllib.parse
 import urllib.request
@@ -46,7 +47,16 @@ def digest(data):
 
 
 def verified(repo, kind, pin, headers):
-    data = get(f"https://registry-1.docker.io/v2/{repo}/{kind}/{pin}", headers)
+    parts = repo.split("/")
+    if (not all(re.fullmatch(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*", part) for part in parts)
+            or kind not in ("manifests", "blobs")
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", pin)):
+        raise ValueError("invalid registry path")
+    # Keep repository separators while encoding each path component.
+    repository = "/".join(urllib.parse.quote(part, safe="") for part in parts)
+    kind = urllib.parse.quote(kind, safe="")
+    pin_segment = urllib.parse.quote(pin, safe="")
+    data = get(f"https://registry-1.docker.io/v2/{repository}/{kind}/{pin_segment}", headers)
     if digest(data) != pin:
         raise ValueError("registry content digest mismatch")
     return data

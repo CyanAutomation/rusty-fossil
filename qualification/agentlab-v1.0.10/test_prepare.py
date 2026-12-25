@@ -15,6 +15,9 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location("qualification_prepare", Path(__file__).with_name("prepare.py"))
 prepare = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(prepare)
+REGISTRY_SPEC = importlib.util.spec_from_file_location("qualification_registry", Path(__file__).with_name("verify-registry.py"))
+registry = importlib.util.module_from_spec(REGISTRY_SPEC)
+REGISTRY_SPEC.loader.exec_module(registry)
 
 
 class QualificationTests(unittest.TestCase):
@@ -29,7 +32,11 @@ class QualificationTests(unittest.TestCase):
         self.manifest_sha = hashlib.sha256((self.output / "manifest.json").read_bytes()).hexdigest()
         self.bootstrap = {}
         script = (self.output / "install-rusty-fossil-qualification.sh").read_text()
-        exec(script.split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0], self.bootstrap)
+        self.assertEqual(script.count("<<'PYTHON'\n"), 1, "missing or ambiguous bootstrap start")
+        self.assertEqual(script.count("\nPYTHON\n"), 1, "missing or ambiguous bootstrap end")
+        exec(script.split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON\n", 1)[0], self.bootstrap)
+        self.assertTrue(callable(self.bootstrap.get("validate_manifest")),
+                        "generated bootstrap Python section was not extracted")
         self.bin = self.root / "bin"
         self.bin.mkdir()
         docker = self.bin / "docker"
@@ -104,6 +111,30 @@ else:
             self.bootstrap["main"]()
         self.assertIn("Dry-run passed", output.getvalue())
         self.assertFalse((self.root / "data").exists())
+
+    def test_generated_shell_syntax(self):
+        staged = self.root / "stage"
+        staged.mkdir()
+        bundle = self.bootstrap["extract"](self.archive, staged, self.manifest)
+        for script in (bundle / "fossil-release.sh", self.output / "install-rusty-fossil-qualification.sh"):
+            with self.subTest(script=script.name):
+                subprocess.run(["bash", "-n", str(script)], check=True, capture_output=True)
+
+    def test_registry_paths_are_validated_and_encoded(self):
+        body = b"fixture"
+        pin = "sha256:" + hashlib.sha256(body).hexdigest()
+        with patch.object(registry, "get", return_value=body) as get:
+            self.assertEqual(registry.verified("cyanautomation/rusty-fossil", "manifests", pin, {}), body)
+            get.assert_called_once_with(
+                "https://registry-1.docker.io/v2/cyanautomation/rusty-fossil/manifests/" + pin.replace(":", "%3A"), {})
+        for repo, kind, digest in (("../other", "manifests", pin),
+                                   ("name/%2e%2e", "manifests", pin),
+                                   ("name/repo", "../blobs", pin),
+                                   ("name/repo", "blobs", pin + "?redirect=1")):
+            with self.subTest(repo=repo, kind=kind, digest=digest), patch.object(registry, "get") as get:
+                with self.assertRaises(ValueError):
+                    registry.verified(repo, kind, digest, {})
+                get.assert_not_called()
 
     def test_source_replacements_fail_closed(self):
         with self.assertRaises(ValueError):
