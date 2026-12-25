@@ -84,7 +84,11 @@ manual recovery review. Use a new run ID for a new approval.
 
 ## Remaining gates and cleanup
 
-Native AMD64 and hosted CI remain unverified. A real isolated Agentlab
+For repair commit `4498e4a15278beae4ef6387183c1224427361f07`, hosted
+[Rust CI](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51857698849),
+[native AMD64 and ARM64 image builds](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51857698855)
+and [Fallow](https://github.com/CyanAutomation/rusty-fossil/actions/runs/51857698856)
+passed. The PR workflow skipped image publication. A real isolated Agentlab
 installation, released-image execution, restart, replay, rollback and scoped
 cleanup remain unverified. The approved Kirisame operator source remains
 unresolved. No Cloudflare tokens, queues or gateways were created for this
