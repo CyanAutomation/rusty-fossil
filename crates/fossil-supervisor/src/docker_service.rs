@@ -423,8 +423,10 @@ impl DockerSupervisor {
                 .await
                 .map_err(|_| SupervisorError::AuthorizationRejected)?
         };
-        if self.config.testacoda_pr_policy() == Some(TestacodaPrPolicy::ApiV2)
-            && policy.verify_testacoda_api_base(&workspace).await.is_err()
+        if self
+            .verify_testacoda_base(&policy, &workspace, authorization.run_id())
+            .await
+            .is_err()
         {
             let _ = policy.cleanup(&identity);
             return Err(SupervisorError::AuthorizationRejected);
@@ -485,6 +487,35 @@ impl DockerSupervisor {
             resolved_commit: Some(workspace.resolved_commit().to_owned()),
             workspace_identity: Some(identity.as_str().to_owned()),
         })
+    }
+
+    async fn verify_testacoda_base(
+        &self,
+        policy: &RepositoryPolicy,
+        workspace: &fossil_workspace::PreparedWorkspace,
+        run_id: fossil_core::ids::RunId,
+    ) -> Result<(), SupervisorError> {
+        match self.config.testacoda_pr_policy() {
+            Some(TestacodaPrPolicy::ApiV2) => policy
+                .verify_testacoda_api_base(workspace)
+                .await
+                .map_err(|_| SupervisorError::AuthorizationRejected),
+            Some(TestacodaPrPolicy::ApiV3) => {
+                let approval = self
+                    .config
+                    .approved_testacoda_task(run_id, workspace.resolved_commit())
+                    .map_err(|_| SupervisorError::AuthorizationRejected)?;
+                policy
+                    .verify_testacoda_api_base_for(
+                        workspace,
+                        workspace.resolved_commit(),
+                        approval.readme_blob(),
+                    )
+                    .await
+                    .map_err(|_| SupervisorError::AuthorizationRejected)
+            }
+            _ => Ok(()),
+        }
     }
 
     #[cfg(feature = "test-support")]
@@ -587,7 +618,13 @@ impl DockerSupervisor {
                 }
                 WorkloadKind::PiCodingV1 => {
                     if self.config.testacoda_pilot().is_some() {
-                        launch.profile_version == self.config.testacoda_profile_version()
+                        (self.config.testacoda_pr_policy() != Some(TestacodaPrPolicy::ApiV3)
+                            || launch.resolved_commit.as_deref().is_some_and(|commit| {
+                                self.config
+                                    .approved_testacoda_task(launch.run_id, commit)
+                                    .is_ok()
+                            }))
+                            && launch.profile_version == self.config.testacoda_profile_version()
                             && launch.repository_url.as_deref() == Some(TESTACODA_REPOSITORY_URL)
                             && launch.authorized_git_ref.as_deref() == Some("main")
                             && launch.resolved_commit.as_deref().is_some_and(is_git_commit)
@@ -1747,12 +1784,8 @@ impl DockerSupervisor {
             .restore_prepared_workspace(identity, TESTACODA_REPOSITORY_URL, "main", commit)
             .await
             .map_err(|_| SupervisorError::AuthorizationRejected)?;
-        if pr_policy == TestacodaPrPolicy::ApiV2 {
-            policy
-                .verify_testacoda_api_base(&workspace)
-                .await
-                .map_err(|_| SupervisorError::AuthorizationRejected)?;
-        }
+        self.verify_testacoda_base(&policy, &workspace, launch.run_id)
+            .await?;
         policy
             .validate_testacoda_readme_change_for(&workspace, pr_policy)
             .await
@@ -1799,8 +1832,10 @@ impl DockerSupervisor {
         else {
             return false;
         };
-        if self.config.testacoda_pr_policy() == Some(TestacodaPrPolicy::ApiV2)
-            && policy.verify_testacoda_api_base(&workspace).await.is_err()
+        if self
+            .verify_testacoda_base(&policy, &workspace, launch.run_id)
+            .await
+            .is_err()
         {
             return false;
         }

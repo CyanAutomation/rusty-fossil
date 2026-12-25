@@ -118,6 +118,7 @@ pub struct AppConfig {
     pub testacoda_pilot_enabled: bool,
     pub testacoda_pr_enabled: bool,
     pub testacoda_pr_v2_enabled: bool,
+    pub testacoda_pr_v3_enabled: bool,
     pub queue_intake_mode: QueueIntakeMode,
     pub polling_interval: Duration,
     pub request_timeout: Duration,
@@ -171,6 +172,7 @@ impl fmt::Debug for AppConfig {
             .field("testacoda_pilot_enabled", &self.testacoda_pilot_enabled)
             .field("testacoda_pr_enabled", &self.testacoda_pr_enabled)
             .field("testacoda_pr_v2_enabled", &self.testacoda_pr_v2_enabled)
+            .field("testacoda_pr_v3_enabled", &self.testacoda_pr_v3_enabled)
             .field(
                 "controlled_queue_id_configured",
                 &self.controlled_queue_id.is_some(),
@@ -293,6 +295,16 @@ impl AppConfig {
             Some("true") => true,
             _ => return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_PR_V2")),
         };
+        let testacoda_pr_v3_enabled = match get("RUSTY_FOSSIL_TESTACODA_PR_V3") {
+            None | Some("false") => false,
+            Some("true") => true,
+            _ => return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_PR_V3")),
+        };
+        if testacoda_pr_v3_enabled
+            && (testacoda_pr_v2_enabled || testacoda_pr_enabled || testacoda_pilot_enabled)
+        {
+            return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_PR_V3"));
+        }
         if testacoda_pr_enabled && testacoda_pilot_enabled {
             return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_PR"));
         }
@@ -355,6 +367,7 @@ impl AppConfig {
             testacoda_pilot_enabled,
             testacoda_pr_enabled,
             testacoda_pr_v2_enabled,
+            testacoda_pr_v3_enabled,
             queue_intake_mode,
             polling_interval,
             request_timeout,
@@ -365,6 +378,7 @@ impl AppConfig {
         if config.testacoda_pilot_enabled
             || config.testacoda_pr_enabled
             || config.testacoda_pr_v2_enabled
+            || config.testacoda_pr_v3_enabled
         {
             let soyuz_configured = config.soyuz_api_origin.is_some()
                 && config.worker_api_token.is_some()
@@ -841,6 +855,32 @@ mod tests {
         .unwrap();
         assert!(configured.testacoda_pilot_enabled);
         assert_eq!(configured.queue_intake_mode, QueueIntakeMode::Paused);
+    }
+
+    #[test]
+    fn testacoda_pr_v3_requires_its_own_opt_in_and_runtime() {
+        let key = "RUSTY_FOSSIL_TESTACODA_PR_V3";
+        assert!(matches!(
+            AppConfig::from_pairs([(key.to_owned(), "yes".to_owned())]),
+            Err(ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_PR_V3"))
+        ));
+        assert!(matches!(
+            AppConfig::from_pairs([(key.to_owned(), "true".to_owned())]),
+            Err(ConfigError::MissingRequiredConfiguration(_))
+        ));
+        for other in [
+            "RUSTY_FOSSIL_TESTACODA_PILOT",
+            "RUSTY_FOSSIL_TESTACODA_PR",
+            "RUSTY_FOSSIL_TESTACODA_PR_V2",
+        ] {
+            assert!(matches!(
+                AppConfig::from_pairs([
+                    (key.to_owned(), "true".to_owned()),
+                    (other.to_owned(), "true".to_owned())
+                ]),
+                Err(ConfigError::InvalidValue("RUSTY_FOSSIL_TESTACODA_PR_V3"))
+            ));
+        }
     }
 
     #[test]

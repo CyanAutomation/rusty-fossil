@@ -56,6 +56,11 @@ async fn trusted_api_pr_handoff_replays_once_and_rejects_failed_validation() {
     exercise_handoff(TestacodaPrPolicy::ApiV2).await;
 }
 
+#[tokio::test]
+async fn trusted_task_approved_api_pr_handoff_replays_once_and_rejects_failed_validation() {
+    exercise_handoff(TestacodaPrPolicy::ApiV3).await;
+}
+
 async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
     let temp = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -77,7 +82,7 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
             TESTACODA_README_NEW_LINE,
             TESTACODA_TASK_PROMPT,
         ),
-        TestacodaPrPolicy::ApiV2 => (
+        TestacodaPrPolicy::ApiV2 | TestacodaPrPolicy::ApiV3 => (
             "See docs/api.md for response details.",
             "See [docs/api.md](docs/api.md) for response details.",
             TESTACODA_API_TASK_PROMPT,
@@ -323,6 +328,7 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
     let coordinator = match pr_policy {
         TestacodaPrPolicy::MetricsV1 => coordinator.with_testacoda_pr(),
         TestacodaPrPolicy::ApiV2 => coordinator.with_testacoda_pr_v2(),
+        TestacodaPrPolicy::ApiV3 => coordinator.with_testacoda_pr_v3(),
     }
     .with_supervisor_client(ipc.clone());
     let mut message = raw.result.unwrap().messages.remove(0);

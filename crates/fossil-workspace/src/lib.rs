@@ -52,6 +52,8 @@ pub fn testacoda_pr_v2_request_matches(request: &SoyuzRunRequest) -> bool {
 pub enum TestacodaPrPolicy {
     MetricsV1,
     ApiV2,
+    /// API link task with a separately approved run and Git objects.
+    ApiV3,
 }
 
 impl TestacodaPrPolicy {
@@ -59,24 +61,21 @@ impl TestacodaPrPolicy {
         match self {
             Self::MetricsV1 => "testacoda-pr-v1",
             Self::ApiV2 => "testacoda-pr-v2",
+            Self::ApiV3 => "testacoda-pr-v3",
         }
     }
 
     pub fn prompt(self) -> &'static str {
         match self {
             Self::MetricsV1 => TESTACODA_TASK_PROMPT,
-            Self::ApiV2 => TESTACODA_API_TASK_PROMPT,
+            Self::ApiV2 | Self::ApiV3 => TESTACODA_API_TASK_PROMPT,
         }
-    }
-
-    pub fn accepts_base(self, commit: &str) -> bool {
-        self == Self::MetricsV1 || commit == TESTACODA_API_BASE
     }
 
     fn lines(self) -> (&'static str, &'static str) {
         match self {
             Self::MetricsV1 => (TESTACODA_README_OLD_LINE, TESTACODA_README_NEW_LINE),
-            Self::ApiV2 => (
+            Self::ApiV2 | Self::ApiV3 => (
                 "See docs/api.md for response details.",
                 "See [docs/api.md](docs/api.md) for response details.",
             ),
@@ -768,9 +767,21 @@ impl RepositoryPolicy {
         &self,
         workspace: &PreparedWorkspace,
     ) -> Result<(), WorkspaceError> {
+        self.verify_testacoda_api_base_for(workspace, TESTACODA_API_BASE, TESTACODA_API_README_BLOB)
+            .await
+    }
+
+    /// Check the exact operator-approved commit and README object before launch
+    /// and again before publication. Also require the one replaceable target line.
+    pub async fn verify_testacoda_api_base_for(
+        &self,
+        workspace: &PreparedWorkspace,
+        expected_commit: &str,
+        expected_readme_blob: &str,
+    ) -> Result<(), WorkspaceError> {
         if workspace.repository_url != TESTACODA_REPOSITORY_URL
             || workspace.authorized_git_ref != "main"
-            || !TestacodaPrPolicy::ApiV2.accepts_base(&workspace.resolved_commit)
+            || workspace.resolved_commit != expected_commit
         {
             return Err(WorkspaceError::ReferenceChanged);
         }
@@ -783,9 +794,11 @@ impl RepositoryPolicy {
                 128,
             )
             .await?;
-        if blob != TESTACODA_API_README_BLOB {
+        if blob != expected_readme_blob {
             return Err(WorkspaceError::ReferenceChanged);
         }
+        self.expected_testacoda_readme_for(workspace, TestacodaPrPolicy::ApiV3)
+            .await?;
         Ok(())
     }
 
@@ -2296,8 +2309,11 @@ mod tests {
 
     #[test]
     fn api_link_pr_policy_is_separate_and_rejects_scope_expansion() {
-        assert!(super::TestacodaPrPolicy::ApiV2.accepts_base(super::TESTACODA_API_BASE));
-        assert!(!super::TestacodaPrPolicy::ApiV2.accepts_base(&"a".repeat(40)));
+        assert_eq!(super::TestacodaPrPolicy::ApiV3.version(), "testacoda-pr-v3");
+        assert_eq!(
+            super::TestacodaPrPolicy::ApiV3.prompt(),
+            super::TESTACODA_API_TASK_PROMPT
+        );
         let mut task = request(TESTACODA_REPOSITORY_URL, "main", "pr");
         task.task_prompt = Some(super::TESTACODA_API_TASK_PROMPT.to_owned());
         task.changed_files_allowlist = Some(vec!["README.md".to_owned()]);
@@ -2379,6 +2395,25 @@ mod tests {
             .prepare_local_fixture_for_test(&task, &source, &commit, identity.clone())
             .await
             .unwrap();
+        let blob = git(&source, &["rev-parse", "HEAD:README.md"]);
+        assert!(
+            policy
+                .verify_testacoda_api_base_for(&workspace, &commit, &blob)
+                .await
+                .is_ok()
+        );
+        assert!(
+            policy
+                .verify_testacoda_api_base_for(&workspace, &"a".repeat(40), &blob)
+                .await
+                .is_err()
+        );
+        assert!(
+            policy
+                .verify_testacoda_api_base_for(&workspace, &commit, &"b".repeat(40))
+                .await
+                .is_err()
+        );
         let expected = format!(
             "# Testacoda\n\n{}\nSee docs/api.md for response details.\n",
             TESTACODA_README_NEW_LINE

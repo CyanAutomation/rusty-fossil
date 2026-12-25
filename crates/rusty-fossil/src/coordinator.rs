@@ -177,6 +177,7 @@ pub struct AuthorizationCoordinator {
     testacoda_pilot_enabled: bool,
     testacoda_pr_enabled: bool,
     testacoda_pr_v2_enabled: bool,
+    testacoda_pr_v3_enabled: bool,
     #[cfg(feature = "test-support")]
     pi_fixture_pilot_repository_url: Option<String>,
     #[cfg(feature = "test-support")]
@@ -199,6 +200,7 @@ impl AuthorizationCoordinator {
             testacoda_pilot_enabled: false,
             testacoda_pr_enabled: false,
             testacoda_pr_v2_enabled: false,
+            testacoda_pr_v3_enabled: false,
             #[cfg(feature = "test-support")]
             pi_fixture_pilot_repository_url: None,
             #[cfg(feature = "test-support")]
@@ -266,7 +268,9 @@ impl AuthorizationCoordinator {
     /// Panics if the PR profile was already enabled.
     pub fn with_testacoda_pilot(mut self) -> Self {
         assert!(
-            !self.testacoda_pr_enabled && !self.testacoda_pr_v2_enabled,
+            !self.testacoda_pr_enabled
+                && !self.testacoda_pr_v2_enabled
+                && !self.testacoda_pr_v3_enabled,
             "testacoda_pr and testacoda_pilot are mutually exclusive"
         );
         self.workload_kind = WorkloadKind::PiCodingV1;
@@ -278,7 +282,9 @@ impl AuthorizationCoordinator {
     /// Panics if the publication-off pilot was already enabled.
     pub fn with_testacoda_pr(mut self) -> Self {
         assert!(
-            !self.testacoda_pilot_enabled && !self.testacoda_pr_v2_enabled,
+            !self.testacoda_pilot_enabled
+                && !self.testacoda_pr_v2_enabled
+                && !self.testacoda_pr_v3_enabled,
             "testacoda_pr and testacoda_pilot are mutually exclusive"
         );
         self.workload_kind = WorkloadKind::PiCodingV1;
@@ -289,11 +295,26 @@ impl AuthorizationCoordinator {
     /// Enable only the separately versioned API link PR policy.
     pub fn with_testacoda_pr_v2(mut self) -> Self {
         assert!(
-            !self.testacoda_pilot_enabled && !self.testacoda_pr_enabled,
+            !self.testacoda_pilot_enabled
+                && !self.testacoda_pr_enabled
+                && !self.testacoda_pr_v3_enabled,
             "Testacoda profiles are mutually exclusive"
         );
         self.workload_kind = WorkloadKind::PiCodingV1;
         self.testacoda_pr_v2_enabled = true;
+        self
+    }
+
+    /// The supervisor additionally requires an operator-owned per-run approval.
+    pub fn with_testacoda_pr_v3(mut self) -> Self {
+        assert!(
+            !self.testacoda_pilot_enabled
+                && !self.testacoda_pr_enabled
+                && !self.testacoda_pr_v2_enabled,
+            "Testacoda profiles are mutually exclusive"
+        );
+        self.workload_kind = WorkloadKind::PiCodingV1;
+        self.testacoda_pr_v3_enabled = true;
         self
     }
 
@@ -686,6 +707,11 @@ impl AuthorizationCoordinator {
         {
             return ProcessDecision::acknowledge("testacoda_pr_v2_scope_mismatch");
         }
+        if self.testacoda_pr_v3_enabled
+            && !fossil_workspace::testacoda_pr_v2_request_matches(&envelope.request)
+        {
+            return ProcessDecision::acknowledge("testacoda_pr_v3_scope_mismatch");
+        }
         if self.testacoda_pilot_enabled && !testacoda_pilot_request_matches(&envelope.request) {
             return ProcessDecision::acknowledge("testacoda_pilot_scope_mismatch");
         }
@@ -706,11 +732,13 @@ impl AuthorizationCoordinator {
         let explicit_test_pilot = self.testacoda_pilot_enabled
             || self.testacoda_pr_enabled
             || self.testacoda_pr_v2_enabled
+            || self.testacoda_pr_v3_enabled
             || self.pi_fixture_pilot_prompt.is_some();
         #[cfg(not(feature = "test-support"))]
         let explicit_test_pilot = self.testacoda_pilot_enabled
             || self.testacoda_pr_enabled
-            || self.testacoda_pr_v2_enabled;
+            || self.testacoda_pr_v2_enabled
+            || self.testacoda_pr_v3_enabled;
         if self.supervisor_client.is_some()
             && !fossil_supervisor::supports_workload(self.workload_kind)
             && !explicit_test_pilot
