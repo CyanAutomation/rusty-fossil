@@ -43,6 +43,13 @@ def digest(path):
     return result.hexdigest()
 
 
+def write_private_json(path, value):
+    # Create metadata privately even when main() is called with a permissive umask.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        json.dump(value, output)
+
+
 def regular(path, limit):
     if not path.is_file() or path.is_symlink() or path.stat().st_size > limit:
         fail("expected a bounded regular file")
@@ -77,7 +84,7 @@ def validate_manifest(path, version, expected):
         fail("invalid state format")
     if not re.fullmatch(r"cyanautomation/rusty-fossil@sha256:[a-f0-9]{64}", manifest["runtime"]):
         fail("invalid runtime pin")
-    if not re.fullmatch(r"docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}", manifest["piWorker"]):
+    if not re.fullmatch(r"docker\.io/cyanautomation/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}", manifest["piWorker"]):
         fail("invalid worker pin")
     if manifest["releaseStatus"] not in ("candidate_published_qualification_pending", "qualified"):
         fail("unsupported release status")
@@ -201,7 +208,7 @@ def existing_installation(data, identity, staged):
     if data.stat().st_uid != os.getuid() or stat.S_IMODE(data.stat().st_mode) & 0o077:
         fail("existing data directory must be private and owned by the current user")
     regular(marker, MAX_MANIFEST)
-    if json.loads(marker.read_text()) != identity:
+    if json.loads(marker.read_text(encoding="utf-8")) != identity:
         fail("existing installation differs; use an explicit reviewed upgrade or rollback")
     destination = data / "bundles" / ("v" + identity["version"])
     if not destination.is_dir() or destination.is_symlink() or (data / "bundles").is_symlink():
@@ -215,7 +222,7 @@ def existing_installation(data, identity, staged):
             fail("installed bundle differs from authenticated archive")
     active = data / "active-release"
     regular(active, MAX_MANIFEST)
-    if active.read_text().strip() != str(destination):
+    if active.read_text(encoding="utf-8").strip() != str(destination):
         fail("active release differs; refusing to change it")
     return True
 
@@ -259,7 +266,13 @@ def service_snapshot(env, project):
                        container_id], env).split("|")
         if len(row) != 4 or row[3] in services:
             fail("unexpected service containers")
-        services[row[3]] = (row[0], row[1] == "true", int(row[2]))
+        if not re.fullmatch(r"[0-9]+", row[2]):
+            fail("unexpected service container data")
+        try:
+            restart_count = int(row[2])
+        except ValueError:
+            fail("unexpected service container data")
+        services[row[3]] = (row[0], row[1] == "true", restart_count)
     return services
 
 
@@ -312,7 +325,7 @@ def main():
         if not journal.is_file() or journal.is_symlink():
             fail("no safe pending-install journal found")
         regular(journal, MAX_MANIFEST)
-        pending = json.loads(journal.read_text())
+        pending = json.loads(journal.read_text(encoding="utf-8"))
         if (pending.get("version") != args.version
                 or pending.get("manifestSha256") != args.manifest_sha256
                 or pending.get("project") != args.project_name):
@@ -377,7 +390,7 @@ def main():
             return
         check_fresh_project(env, args.project_name, args.host_port)
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
-        journal.write_text(json.dumps(identity), encoding="utf-8")
+        write_private_json(journal, identity)
         destination.parent.mkdir(mode=0o700)
         shutil.copytree(staged, destination)
         home = data / "installer-home"
@@ -397,7 +410,7 @@ def main():
                 fail("services did not become ready; inspect the pending install")
             time.sleep(2)
         verify_services(env, args.project_name)
-        marker.write_text(json.dumps(identity), encoding="utf-8")
+        write_private_json(marker, identity)
         journal.unlink()
         print("Installed with Queue intake paused and execution disabled.")
         print(f"Status: {helper} status --data-dir {data}")

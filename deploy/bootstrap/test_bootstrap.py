@@ -67,6 +67,54 @@ class BootstrapTests(unittest.TestCase):
             self.invoke("--dry-run")
         self.assertFalse(self.data.exists())
 
+    def test_worker_registry_requires_literal_dot(self):
+        manifest = self.root / "manifest.json"
+        changed = dict(self.manifest, piWorker=self.manifest["piWorker"].replace("docker.io", "dockerXio"))
+        manifest.write_text(json.dumps(changed), encoding="utf-8")
+        sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "invalid worker pin"):
+            bootstrap["validate_manifest"](manifest, "1.0.9", sha)
+
+    def test_service_snapshot_rejects_malformed_restart_count(self):
+        for count in ("", "oops", "-1"):
+            def command(args, env=None):
+                if args[1] == "ps":
+                    return "a" * 64
+                return "a" * 64 + "|true|" + count + "|rusty-fossil"
+            with self.subTest(count=count), patch.dict(bootstrap, {"command": command}):
+                with self.assertRaisesRegex(ValueError, "unexpected service container data"):
+                    bootstrap["service_snapshot"]({}, "test")
+
+    def test_install_metadata_is_private_even_with_permissive_umask(self):
+        def run(args, **kwargs):
+            if args[1] == "install":
+                self.assertEqual((self.data / "install-pending.json").stat().st_mode & 0o777, 0o600)
+                (self.data / "active-release").write_text(str(self.data / "bundles/v1.0.9"))
+                (self.data / ".env").write_text("RUSTY_FOSSIL_HOST_PORT='8080'\n")
+                (self.data / ".env").chmod(0o600)
+            return subprocess.CompletedProcess(args, 0)
+        previous = os.umask(0)
+        try:
+            self.invoke("--install", run)
+        finally:
+            os.umask(previous)
+        self.assertEqual((self.data / "bootstrap-install.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.data / "bundles/v1.0.9/compose.yaml").stat().st_mode & 0o777, 0o600)
+
+    def test_recovery_reads_journal_as_utf8(self):
+        self.data.mkdir(mode=0o700)
+        journal = self.data / "install-pending.json"
+        journal.write_text(json.dumps({"version": "1.0.9", "manifestSha256": self.sha,
+                                       "project": "rf-bootstrap-test"}), encoding="utf-8")
+        original = Path.read_text
+        def read(path, *args, **kwargs):
+            if path == journal:
+                self.assertEqual(kwargs.get("encoding"), "utf-8")
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "read_text", read), patch.object(sys, "argv", self.args + ["--recover"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            bootstrap["main"]()
+
     def test_network_fetch_downloads_to_file_over_https(self):
         target = self.root / "download"
         def curl(args, **kwargs):
@@ -175,7 +223,16 @@ class BootstrapTests(unittest.TestCase):
         self.assertTrue((self.data / "bootstrap-install.json").is_file())
         self.assertFalse((self.data / "install-pending.json").exists())
         calls.clear()
-        self.invoke("--install", run)
+        original = Path.read_text
+        read_paths = set()
+        def read(path, *args, **kwargs):
+            if path.name in ("bootstrap-install.json", "active-release"):
+                self.assertEqual(kwargs.get("encoding"), "utf-8")
+                read_paths.add(path.name)
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "read_text", read):
+            self.invoke("--install", run)
+        self.assertEqual(read_paths, {"bootstrap-install.json", "active-release"})
         self.assertEqual(calls, ["status"])
         (self.data / "bundles/v1.0.9/compose.yaml").write_text("tampered")
         with self.assertRaisesRegex(ValueError, "differs"):
