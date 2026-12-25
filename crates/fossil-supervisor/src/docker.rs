@@ -725,8 +725,13 @@ impl DockerRuntimeConfig {
                 .ok_or(DockerConfigError::UnsupportedWorkload)?,
         )
         .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        let expected_profile = if self.testacoda_pr_enabled() {
+            "testacoda-pr-v1"
+        } else {
+            "pi-coding-v1"
+        };
         if launch.workload_version != 1
-            || launch.profile_version != "pi-coding-v1"
+            || launch.profile_version != expected_profile
             || image != fossil_storage::trusted_pi_worker_image()
             || launch.image_identity.as_deref() != Some(image)
             || launch.repository_url.as_deref() != Some(TESTACODA_REPOSITORY_URL)
@@ -953,7 +958,7 @@ fn pi_worker_container_config(
         ),
         (
             "io.rusty-fossil.workload-version".to_owned(),
-            "pi-coding-v1".to_owned(),
+            launch.profile_version.clone(),
         ),
     ]);
     if let Some(instance_id) = test_instance_id {
@@ -1364,6 +1369,102 @@ mod tests {
             "main",
             TESTACODA_FIXTURE_COMMIT,
         ));
+    }
+
+    #[test]
+    fn testacoda_pr_container_config_requires_and_labels_the_pr_profile() {
+        use fossil_workspace::WorkspaceIdentity;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (directory, pilot) = valid_testacoda_pilot();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let identity = WorkspaceIdentity::new();
+        let workspace = directory.path().join(identity.as_str());
+        std::fs::create_dir(&workspace).unwrap();
+        #[cfg(target_os = "linux")]
+        let workspace_mode = 0o2770;
+        #[cfg(not(target_os = "linux"))]
+        let workspace_mode = 0o770;
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(workspace_mode))
+            .unwrap();
+        let git_metadata = workspace.join(".git");
+        std::fs::create_dir(&git_metadata).unwrap();
+        std::fs::set_permissions(&git_metadata, std::fs::Permissions::from_mode(0o550)).unwrap();
+        for suffix in ["task-prompt", "gateway-token"] {
+            let path = directory
+                .path()
+                .join(format!("{}.{suffix}", identity.as_str()));
+            std::fs::write(&path, b"test").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o440)).unwrap();
+        }
+        let image = fossil_storage::trusted_pi_worker_image().to_owned();
+        let config = DockerRuntimeConfig::with_testacoda_pr(
+            image.clone(),
+            "/var/run/docker.sock",
+            SupervisorLimits::default(),
+            pilot.clone(),
+        )
+        .unwrap();
+        let mut launch = ContainerLaunchRecord {
+            run_id: fossil_core::ids::RunId::parse(&uuid::Uuid::now_v7().to_string()).unwrap(),
+            worker_id: fossil_core::ids::WorkerId::parse("test-worker").unwrap(),
+            claim_callback_id: fossil_core::ids::ClaimCallbackId::new(),
+            start_callback_id: fossil_core::ids::EventId::new(),
+            workload_kind: WorkloadKind::PiCodingV1,
+            workload_version: 1,
+            scenario: SyntheticScenario::Success,
+            image_identity: Some(image),
+            profile_version: "testacoda-pr-v1".to_owned(),
+            effective_policy_json: config.effective_policy_json(),
+            repository_url: Some(TESTACODA_REPOSITORY_URL.to_owned()),
+            authorized_git_ref: Some("main".to_owned()),
+            resolved_commit: Some("a".repeat(40)),
+            workspace_identity: Some(identity.as_str().to_owned()),
+            runtime_limit_ms: Some(config.limits().max_runtime.as_millis() as i64),
+            effective_deadline_at_ms: None,
+            container_name: "rusty-fossil-test-worker".to_owned(),
+            container_id: None,
+            state: fossil_storage::ContainerLaunchState::LaunchIntentPersisted,
+            exit_code: None,
+            outcome_class: None,
+            diagnostic_summary: None,
+            output_truncated: false,
+            terminal_callback_id: None,
+            stop_reason: None,
+            stop_requested_at_ms: None,
+            started_at_ms: None,
+            completed_at_ms: None,
+            updated_at_ms: 0,
+        };
+        let body = config.container_config(&launch).unwrap();
+        assert_eq!(
+            body.labels
+                .as_ref()
+                .unwrap()
+                .get("io.rusty-fossil.workload-version")
+                .map(String::as_str),
+            Some("testacoda-pr-v1")
+        );
+        launch.profile_version = "pi-coding-v1".to_owned();
+        assert!(config.container_config(&launch).is_err());
+        let pilot_config = DockerRuntimeConfig::with_testacoda_pilot(
+            fossil_storage::trusted_pi_worker_image().to_owned(),
+            "/var/run/docker.sock",
+            SupervisorLimits::default(),
+            pilot,
+        )
+        .unwrap();
+        let body = pilot_config.container_config(&launch).unwrap();
+        assert_eq!(
+            body.labels
+                .as_ref()
+                .unwrap()
+                .get("io.rusty-fossil.workload-version")
+                .map(String::as_str),
+            Some("pi-coding-v1")
+        );
+        launch.profile_version = "testacoda-pr-v1".to_owned();
+        assert!(pilot_config.container_config(&launch).is_err());
     }
 
     #[cfg(feature = "test-support")]
