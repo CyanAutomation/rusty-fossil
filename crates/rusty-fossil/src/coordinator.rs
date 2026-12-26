@@ -179,7 +179,8 @@ pub struct AuthorizationCoordinator {
     testacoda_pr_enabled: bool,
     testacoda_pr_v2_enabled: bool,
     testacoda_pr_v3_enabled: bool,
-    testacoda_pr_v3_approval_file: Option<PathBuf>,
+    testacoda_pr_v4_enabled: bool,
+    testacoda_approval_file: Option<PathBuf>,
     #[cfg(feature = "test-support")]
     pi_fixture_pilot_repository_url: Option<String>,
     #[cfg(feature = "test-support")]
@@ -203,7 +204,8 @@ impl AuthorizationCoordinator {
             testacoda_pr_enabled: false,
             testacoda_pr_v2_enabled: false,
             testacoda_pr_v3_enabled: false,
-            testacoda_pr_v3_approval_file: None,
+            testacoda_pr_v4_enabled: false,
+            testacoda_approval_file: None,
             #[cfg(feature = "test-support")]
             pi_fixture_pilot_repository_url: None,
             #[cfg(feature = "test-support")]
@@ -273,7 +275,8 @@ impl AuthorizationCoordinator {
         assert!(
             !self.testacoda_pr_enabled
                 && !self.testacoda_pr_v2_enabled
-                && !self.testacoda_pr_v3_enabled,
+                && !self.testacoda_pr_v3_enabled
+                && !self.testacoda_pr_v4_enabled,
             "testacoda_pr and testacoda_pilot are mutually exclusive"
         );
         self.workload_kind = WorkloadKind::PiCodingV1;
@@ -287,7 +290,8 @@ impl AuthorizationCoordinator {
         assert!(
             !self.testacoda_pilot_enabled
                 && !self.testacoda_pr_v2_enabled
-                && !self.testacoda_pr_v3_enabled,
+                && !self.testacoda_pr_v3_enabled
+                && !self.testacoda_pr_v4_enabled,
             "testacoda_pr and testacoda_pilot are mutually exclusive"
         );
         self.workload_kind = WorkloadKind::PiCodingV1;
@@ -300,7 +304,8 @@ impl AuthorizationCoordinator {
         assert!(
             !self.testacoda_pilot_enabled
                 && !self.testacoda_pr_enabled
-                && !self.testacoda_pr_v3_enabled,
+                && !self.testacoda_pr_v3_enabled
+                && !self.testacoda_pr_v4_enabled,
             "Testacoda profiles are mutually exclusive"
         );
         self.workload_kind = WorkloadKind::PiCodingV1;
@@ -313,12 +318,27 @@ impl AuthorizationCoordinator {
         assert!(
             !self.testacoda_pilot_enabled
                 && !self.testacoda_pr_enabled
-                && !self.testacoda_pr_v2_enabled,
+                && !self.testacoda_pr_v2_enabled
+                && !self.testacoda_pr_v4_enabled,
             "Testacoda profiles are mutually exclusive"
         );
         self.workload_kind = WorkloadKind::PiCodingV1;
         self.testacoda_pr_v3_enabled = true;
-        self.testacoda_pr_v3_approval_file = Some(approval_file);
+        self.testacoda_approval_file = Some(approval_file);
+        self
+    }
+
+    pub fn with_testacoda_pr_v4(mut self, approval_file: PathBuf) -> Self {
+        assert!(
+            !self.testacoda_pilot_enabled
+                && !self.testacoda_pr_enabled
+                && !self.testacoda_pr_v2_enabled
+                && !self.testacoda_pr_v3_enabled,
+            "Testacoda profiles are mutually exclusive"
+        );
+        self.workload_kind = WorkloadKind::PiCodingV1;
+        self.testacoda_pr_v4_enabled = true;
+        self.testacoda_approval_file = Some(approval_file);
         self
     }
 
@@ -711,22 +731,39 @@ impl AuthorizationCoordinator {
         {
             return ProcessDecision::acknowledge("testacoda_pr_v2_scope_mismatch");
         }
-        if self.testacoda_pr_v3_enabled {
-            // V3 shares the API request shape, but also requires a trusted
-            // operator approval before any claim or start. Git objects are
-            // checked by the supervisor after resolving the repository.
-            if !fossil_workspace::TestacodaPrPolicy::ApiV3.matches(&envelope.request) {
-                return ProcessDecision::acknowledge("testacoda_pr_v3_scope_mismatch");
+        if self.testacoda_pr_v3_enabled || self.testacoda_pr_v4_enabled {
+            // Check the operator-owned approval before any claim or start.
+            let policy = if self.testacoda_pr_v4_enabled {
+                fossil_workspace::TestacodaPrPolicy::PortfolioV4
+            } else {
+                fossil_workspace::TestacodaPrPolicy::ApiV3
+            };
+            if !policy.matches(&envelope.request) {
+                return ProcessDecision::acknowledge("testacoda_pr_scope_mismatch");
             }
-            let approval = self
-                .testacoda_pr_v3_approval_file
-                .as_deref()
-                .and_then(|path| fossil_supervisor::TaskApproval::read(path).ok());
+            let approval = self.testacoda_approval_file.as_deref().and_then(|path| {
+                if self.testacoda_pr_v4_enabled {
+                    fossil_supervisor::TaskApproval::read_portfolio_v4(path).ok()
+                } else {
+                    fossil_supervisor::TaskApproval::read(path).ok()
+                }
+            });
             let Some(approval) = approval else {
-                return ProcessDecision::retry("testacoda_pr_v3_approval_unavailable", attempts);
+                return ProcessDecision::retry(
+                    if self.testacoda_pr_v4_enabled {
+                        "testacoda_pr_v4_approval_unavailable"
+                    } else {
+                        "testacoda_pr_v3_approval_unavailable"
+                    },
+                    attempts,
+                );
             };
             if !approval.matches_run(run_id) {
-                return ProcessDecision::acknowledge("testacoda_pr_v3_approval_mismatch");
+                return ProcessDecision::acknowledge(if self.testacoda_pr_v4_enabled {
+                    "testacoda_pr_v4_approval_mismatch"
+                } else {
+                    "testacoda_pr_v3_approval_mismatch"
+                });
             }
         }
         if self.testacoda_pilot_enabled && !testacoda_pilot_request_matches(&envelope.request) {
@@ -750,12 +787,14 @@ impl AuthorizationCoordinator {
             || self.testacoda_pr_enabled
             || self.testacoda_pr_v2_enabled
             || self.testacoda_pr_v3_enabled
+            || self.testacoda_pr_v4_enabled
             || self.pi_fixture_pilot_prompt.is_some();
         #[cfg(not(feature = "test-support"))]
         let explicit_test_pilot = self.testacoda_pilot_enabled
             || self.testacoda_pr_enabled
             || self.testacoda_pr_v2_enabled
-            || self.testacoda_pr_v3_enabled;
+            || self.testacoda_pr_v3_enabled
+            || self.testacoda_pr_v4_enabled;
         if self.supervisor_client.is_some()
             && !fossil_supervisor::supports_workload(self.workload_kind)
             && !explicit_test_pilot

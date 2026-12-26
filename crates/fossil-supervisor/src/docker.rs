@@ -80,11 +80,12 @@ pub enum SupervisorExecutionMode {
     TestacodaPr,
     TestacodaPrV2,
     TestacodaPrV3,
+    TestacodaPrV4,
 }
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[error(
-    "supervisor execution mode must be 'disabled', 'synthetic', 'testacoda_pilot', 'testacoda_pr', 'testacoda_pr_v2', or 'testacoda_pr_v3'"
+    "supervisor execution mode must be 'disabled', 'synthetic', 'testacoda_pilot', 'testacoda_pr', 'testacoda_pr_v2', 'testacoda_pr_v3', or 'testacoda_pr_v4'"
 )]
 pub struct SupervisorExecutionModeParseError;
 
@@ -99,6 +100,7 @@ impl FromStr for SupervisorExecutionMode {
             "testacoda_pr" => Ok(Self::TestacodaPr),
             "testacoda_pr_v2" => Ok(Self::TestacodaPrV2),
             "testacoda_pr_v3" => Ok(Self::TestacodaPrV3),
+            "testacoda_pr_v4" => Ok(Self::TestacodaPrV4),
             _ => Err(SupervisorExecutionModeParseError),
         }
     }
@@ -113,6 +115,7 @@ impl SupervisorExecutionMode {
                 | Self::TestacodaPr
                 | Self::TestacodaPrV2
                 | Self::TestacodaPrV3
+                | Self::TestacodaPrV4
         )
     }
 }
@@ -328,7 +331,8 @@ impl DockerRuntimeConfig {
             SupervisorExecutionMode::TestacodaPilot
             | SupervisorExecutionMode::TestacodaPr
             | SupervisorExecutionMode::TestacodaPrV2
-            | SupervisorExecutionMode::TestacodaPrV3 => {
+            | SupervisorExecutionMode::TestacodaPrV3
+            | SupervisorExecutionMode::TestacodaPrV4 => {
                 return Err(DockerConfigError::InvalidTestacodaPilot);
             }
         };
@@ -534,6 +538,7 @@ impl DockerRuntimeConfig {
             SupervisorExecutionMode::TestacodaPr => Some(TestacodaPrPolicy::MetricsV1),
             SupervisorExecutionMode::TestacodaPrV2 => Some(TestacodaPrPolicy::ApiV2),
             SupervisorExecutionMode::TestacodaPrV3 => Some(TestacodaPrPolicy::ApiV3),
+            SupervisorExecutionMode::TestacodaPrV4 => Some(TestacodaPrPolicy::PortfolioV4),
             _ => None,
         }
     }
@@ -592,8 +597,12 @@ impl DockerRuntimeConfig {
             .testacoda_approval_file
             .as_deref()
             .ok_or(DockerConfigError::InvalidTestacodaPilot)?;
-        let approval = crate::testacoda_approval::TaskApproval::read(path)
-            .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
+        let approval = if self.execution_mode == SupervisorExecutionMode::TestacodaPrV4 {
+            crate::testacoda_approval::TaskApproval::read_portfolio_v4(path)
+        } else {
+            crate::testacoda_approval::TaskApproval::read(path)
+        }
+        .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
         if !approval.matches(run_id, commit) {
             return Err(DockerConfigError::InvalidTestacodaPilot);
         }
@@ -615,6 +624,21 @@ impl DockerRuntimeConfig {
         Ok(config)
     }
 
+    pub fn with_testacoda_pr_v4(
+        image: impl Into<String>,
+        socket_path: impl Into<PathBuf>,
+        limits: SupervisorLimits,
+        pilot: TestacodaPilotRuntime,
+        approval_file: PathBuf,
+    ) -> Result<Self, DockerConfigError> {
+        crate::testacoda_approval::TaskApproval::read_portfolio_v4(&approval_file)
+            .map_err(|_| DockerConfigError::InvalidTestacodaPilot)?;
+        let mut config = Self::with_testacoda_pilot(image, socket_path, limits, pilot)?;
+        config.execution_mode = SupervisorExecutionMode::TestacodaPrV4;
+        config.testacoda_approval_file = Some(approval_file);
+        Ok(config)
+    }
+
     pub(crate) fn effective_policy_json(&self) -> String {
         if let Some(pilot) = &self.testacoda_pilot {
             return serde_json::json!({
@@ -632,6 +656,7 @@ impl DockerRuntimeConfig {
                     Some(TestacodaPrPolicy::MetricsV1) => "testacoda-readme-pr-v1",
                     Some(TestacodaPrPolicy::ApiV2) => "testacoda-readme-pr-v2",
                     Some(TestacodaPrPolicy::ApiV3) => "testacoda-readme-pr-v3",
+                    Some(TestacodaPrPolicy::PortfolioV4) => "testacoda-readme-pr-v4",
                     None => "testacoda-readme-pilot-v1",
                 },
                 "workspace_group_id": unsafe { libc::getegid() },

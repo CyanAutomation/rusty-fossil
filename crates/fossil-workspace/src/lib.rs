@@ -33,6 +33,9 @@ pub const TESTACODA_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/te
 pub const PILOT_REPOSITORY_URL: &str = TESTACODA_REPOSITORY_URL;
 pub const TESTACODA_TASK_PROMPT: &str = "Edit README.md only. On the existing line beginning `These source counts are estimates.`, replace the plain `docs/metrics.md` reference with `[docs/metrics.md](docs/metrics.md)`. Preserve every other byte and do not edit any other file.";
 pub const TESTACODA_API_TASK_PROMPT: &str = "Edit README.md only. Replace `See docs/api.md for response details.` with `See [docs/api.md](docs/api.md) for response details.` on the existing line. Preserve every other byte and do not edit any other file.";
+pub const TESTACODA_PORTFOLIO_TASK_PROMPT: &str = "Edit README.md only. In the Portfolio backup section, replace the plain `portfolio-backup/index.html` reference at the start of its existing sentence with `[portfolio-backup/index.html](portfolio-backup/index.html)`. Preserve every other byte and do not edit any other file.";
+pub const TESTACODA_PORTFOLIO_OLD_LINE: &str = "portfolio-backup/index.html is a single-file, self-contained portfolio fallback. It can show the repo list directly from GitHub and can read maturity metrics from Testacoda after setting window.TESTACODA_API_BASE to the deployed Worker URL. It is a fallback recreation, not a byte-for-byte copy of the published Sites source: the Sites source archive could not be downloaded in the current workspace.";
+pub const TESTACODA_PORTFOLIO_NEW_LINE: &str = "[portfolio-backup/index.html](portfolio-backup/index.html) is a single-file, self-contained portfolio fallback. It can show the repo list directly from GitHub and can read maturity metrics from Testacoda after setting window.TESTACODA_API_BASE to the deployed Worker URL. It is a fallback recreation, not a byte-for-byte copy of the published Sites source: the Sites source archive could not be downloaded in the current workspace.";
 pub const TESTACODA_API_BASE: &str = "73f90159a622b17eb73bc726165d25c79d41ff5f";
 pub const TESTACODA_API_README_BLOB: &str = "19ec99b3f1ca1a9459baaa2df60934e09e850f62";
 /// Upper bound for the separately enabled, fixed Testacoda PR profile.
@@ -54,6 +57,8 @@ pub enum TestacodaPrPolicy {
     ApiV2,
     /// API link task with a separately approved run and Git objects.
     ApiV3,
+    /// Portfolio backup link with a separately approved run and Git objects.
+    PortfolioV4,
 }
 
 impl TestacodaPrPolicy {
@@ -62,6 +67,7 @@ impl TestacodaPrPolicy {
             Self::MetricsV1 => "testacoda-pr-v1",
             Self::ApiV2 => "testacoda-pr-v2",
             Self::ApiV3 => "testacoda-pr-v3",
+            Self::PortfolioV4 => "testacoda-pr-v4",
         }
     }
 
@@ -69,6 +75,7 @@ impl TestacodaPrPolicy {
         match self {
             Self::MetricsV1 => TESTACODA_TASK_PROMPT,
             Self::ApiV2 | Self::ApiV3 => TESTACODA_API_TASK_PROMPT,
+            Self::PortfolioV4 => TESTACODA_PORTFOLIO_TASK_PROMPT,
         }
     }
 
@@ -79,6 +86,7 @@ impl TestacodaPrPolicy {
                 "See docs/api.md for response details.",
                 "See [docs/api.md](docs/api.md) for response details.",
             ),
+            Self::PortfolioV4 => (TESTACODA_PORTFOLIO_OLD_LINE, TESTACODA_PORTFOLIO_NEW_LINE),
         }
     }
 
@@ -779,6 +787,22 @@ impl RepositoryPolicy {
         expected_commit: &str,
         expected_readme_blob: &str,
     ) -> Result<(), WorkspaceError> {
+        self.verify_testacoda_pr_base_for(
+            workspace,
+            expected_commit,
+            expected_readme_blob,
+            TestacodaPrPolicy::ApiV3,
+        )
+        .await
+    }
+
+    pub async fn verify_testacoda_pr_base_for(
+        &self,
+        workspace: &PreparedWorkspace,
+        expected_commit: &str,
+        expected_readme_blob: &str,
+        policy: TestacodaPrPolicy,
+    ) -> Result<(), WorkspaceError> {
         if workspace.repository_url != TESTACODA_REPOSITORY_URL
             || workspace.authorized_git_ref != "main"
             || workspace.resolved_commit != expected_commit
@@ -797,7 +821,7 @@ impl RepositoryPolicy {
         if blob != expected_readme_blob {
             return Err(WorkspaceError::ReferenceChanged);
         }
-        self.expected_testacoda_readme_for(workspace, TestacodaPrPolicy::ApiV3)
+        self.expected_testacoda_readme_for(workspace, policy)
             .await?;
         Ok(())
     }
@@ -2334,6 +2358,28 @@ mod tests {
             }
             assert!(!super::testacoda_pr_v2_request_matches(&denied));
         }
+    }
+
+    #[test]
+    fn portfolio_policy_is_separate_and_requires_the_exact_line() {
+        let old = super::TESTACODA_PORTFOLIO_OLD_LINE;
+        let new = super::TESTACODA_PORTFOLIO_NEW_LINE;
+        let policy = super::TestacodaPrPolicy::PortfolioV4;
+        assert_eq!(policy.version(), "testacoda-pr-v4");
+        assert_eq!(
+            super::replace_exact_line(&format!("# Testacoda\n{old}\n"), old, new).unwrap(),
+            format!("# Testacoda\n{new}\n")
+        );
+        assert!(super::replace_exact_line(&format!("{old}\n{old}\n"), old, new).is_err());
+        assert!(super::replace_exact_line(&format!("{old}\n{new}\n"), old, new).is_err());
+        let mut task = request(TESTACODA_REPOSITORY_URL, "main", "pr");
+        task.task_prompt = Some(policy.prompt().to_owned());
+        task.changed_files_allowlist = Some(vec!["README.md".to_owned()]);
+        task.max_diff_bytes = Some(super::TESTACODA_PR_MAX_DIFF_BYTES);
+        assert!(policy.matches(&task));
+        assert!(!super::TestacodaPrPolicy::ApiV3.matches(&task));
+        task.validation_commands = Some(vec!["arbitrary".into()]);
+        assert!(!policy.matches(&task));
     }
 
     fn request(repository_url: &str, git_ref: &str, publish_mode: &str) -> SoyuzRunRequest {
