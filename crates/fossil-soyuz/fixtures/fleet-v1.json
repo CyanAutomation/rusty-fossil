@@ -1,0 +1,249 @@
+[
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/fleet/enroll",
+    "body": "{\"publicKey\":\"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000000",
+      "x-soyuz-claim-callback-id": "",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/fleet/enroll\nhost_A\n1\n1800000000000\n00000000000000000000000000000000\n\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\n806273a041a3ec698e9e427e2b1f36259a6ad685b670bf9c1c87ed8b335bfe96",
+    "signature": "74dcda3c48f36bdd6df096bafdc3166e91467dbe02dc8c3de5eed5d29e4960ccadda924723c5135f392683f55b7978e5cd2b706cadeb70412dbe920c823bb604"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/fleet/heartbeat",
+    "body": "{\"active\":0}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000001",
+      "x-soyuz-claim-callback-id": "",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/fleet/heartbeat\nhost_A\n1\n1800000000000\n00000000000000000000000000000001\n\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\nf09f288eec378daf79818ba2cb97d0000d6c5ae0f65f71ed54e890b7e6b06e7b",
+    "signature": "51da9d0e2c42f4f9caa90994ceed30e738d0b3117e86b23563da7bbe01fb26d13c76177a6dd8c4ab0963973ac515ee8ad7ea0f4a82a13be4e3d446325796c50b"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/assignments/claim",
+    "body": "{\"requestId\":\"01923456-1234-7000-8000-012345678902\",\"available\":1}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000002",
+      "x-soyuz-claim-callback-id": "",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/assignments/claim\nhost_A\n1\n1800000000000\n00000000000000000000000000000002\n\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\nedf6d406f47c782db32864b7edd6811fab37a5b10cdc8412dad5eb0689c0adcf",
+    "signature": "a8e10cf93754d047199ea0a508b7691365a01a0f1150ea95bea8393b84b152027000bad2694a9cd81f6d559d6f2edc4d2bd96c1167edd5b0e28ca502b4166c00"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "GET",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901",
+    "body": "",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000003",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nGET\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901\nhost_A\n1\n1800000000000\n00000000000000000000000000000003\n01923456-1234-7000-8000-012345678902\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "e339333e2a4e70c3c2f48de28895643accf46b58e384e7652bc23cc4a17a55fec748cac7ef1dd8d6469d01382246ff567ef9a3b6c8a5dc36f704cb6d34f0ae05"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/claim",
+    "body": "{\"workerId\":\"host_A\",\"claimCallbackId\":\"01923456-1234-7000-8000-012345678902\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000004",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/claim\nhost_A\n1\n1800000000000\n00000000000000000000000000000004\n01923456-1234-7000-8000-012345678902\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\n1e553009da1724e2101cc173d1325fc81f518eaf49ec1347ee9071379e3a94f9",
+    "signature": "2a3bc0cd2c62b7a90bab6003a02684d91d00c44d4eb0630f1b2d6875e2ea7de769459e07a36989c79e77372763d43e55d69ce7b47d53ed71da9bd3c36483680b"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/started",
+    "body": "{\"workerId\":\"host_A\",\"claimCallbackId\":\"01923456-1234-7000-8000-012345678902\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000005",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/started\nhost_A\n1\n1800000000000\n00000000000000000000000000000005\n01923456-1234-7000-8000-012345678902\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\n1e553009da1724e2101cc173d1325fc81f518eaf49ec1347ee9071379e3a94f9",
+    "signature": "3a6503403907b2bae41258171fd259de65e6c09dd4a7524df4f2cb326ad1ecdfadc68db1707a1aa48bf63b46a33fdecf8a38f8da6131d9bb5fa1b8993c3e950e"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/events",
+    "body": "{\"workerId\":\"host_A\",\"claimCallbackId\":\"01923456-1234-7000-8000-012345678902\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000006",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/events\nhost_A\n1\n1800000000000\n00000000000000000000000000000006\n01923456-1234-7000-8000-012345678902\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\n1e553009da1724e2101cc173d1325fc81f518eaf49ec1347ee9071379e3a94f9",
+    "signature": "c38dbd6290a783721a76085b0fadaa269fd221ed70a0c5a6d2bc89b8d2343026d78b8ecd84d2e9498169c2d2387fc833e925100c4f194cb02b4ca6a329da9407"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/completed",
+    "body": "{\"workerId\":\"host_A\",\"claimCallbackId\":\"01923456-1234-7000-8000-012345678902\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000007",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/completed\nhost_A\n1\n1800000000000\n00000000000000000000000000000007\n01923456-1234-7000-8000-012345678902\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\n1e553009da1724e2101cc173d1325fc81f518eaf49ec1347ee9071379e3a94f9",
+    "signature": "20c96a85ed241dfb813fad1209b510e3f1f4dc22472002c1a9c208ab7ef2c4b6c371da20b9c0d4e9a83ca4bb80d0aed1d1d8e6b5258498b35e79df123b09750e"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/failed",
+    "body": "{\"workerId\":\"host_A\",\"claimCallbackId\":\"01923456-1234-7000-8000-012345678902\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000008",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/failed\nhost_A\n1\n1800000000000\n00000000000000000000000000000008\n01923456-1234-7000-8000-012345678902\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\n1e553009da1724e2101cc173d1325fc81f518eaf49ec1347ee9071379e3a94f9",
+    "signature": "bf27862c86efc4c78145c07c8efa87b8734def75758b2836e00325d1d6be17959d701fd8a2fa35d40c10bf9d2729fd00145f204208730f73f90d382609719d0c"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/cancelled",
+    "body": "{\"workerId\":\"host_A\",\"claimCallbackId\":\"01923456-1234-7000-8000-012345678902\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "00000000000000000000000000000009",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/cancelled\nhost_A\n1\n1800000000000\n00000000000000000000000000000009\n01923456-1234-7000-8000-012345678902\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\n1e553009da1724e2101cc173d1325fc81f518eaf49ec1347ee9071379e3a94f9",
+    "signature": "96b3be70c541bb977a6043aad3883490510a9cd6379f7e7913b3431ac9e99da102806ddf3244c24f6295c828296ad7a36b3b5903a529a75bceffc801a4fded09"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "PUT",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/artifacts/01923456-1234-7000-8000-012345678902",
+    "body": "{\"workerId\":\"host_A\",\"claimCallbackId\":\"01923456-1234-7000-8000-012345678902\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "0000000000000000000000000000000a",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "report",
+      "x-artifact-kind": "other",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPUT\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/artifacts/01923456-1234-7000-8000-012345678902\nhost_A\n1\n1800000000000\n0000000000000000000000000000000a\n01923456-1234-7000-8000-012345678902\napplication/json\nreport\nother\n01923456-1234-7000-8000-012345678902\n1e553009da1724e2101cc173d1325fc81f518eaf49ec1347ee9071379e3a94f9",
+    "signature": "d4fe851a269dc0245a0c8a6db12ba62038634d6bab841a317e002c888eda6db64ea9b01463b9fb875eb369422daa1135cda4ceeb202bcb685554e505c4194c0f"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "PUT",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/publication-manifests/01923456-1234-7000-8000-012345678902",
+    "body": "{\"workerId\":\"host_A\",\"claimCallbackId\":\"01923456-1234-7000-8000-012345678902\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "0000000000000000000000000000000b",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPUT\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/publication-manifests/01923456-1234-7000-8000-012345678902\nhost_A\n1\n1800000000000\n0000000000000000000000000000000b\n01923456-1234-7000-8000-012345678902\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\n1e553009da1724e2101cc173d1325fc81f518eaf49ec1347ee9071379e3a94f9",
+    "signature": "c2a5d4d4ad3aa3e8251290e33e53a0065a400babc1f92a31f5290124b29ef1688ca6c13db13825ea2b3ba5c10547689f4b6935f9d8b1969ad6eae219059c1e05"
+  },
+  {
+    "publicKey": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+    "method": "POST",
+    "url": "https://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/publication-intents",
+    "body": "{\"workerId\":\"host_A\",\"claimCallbackId\":\"01923456-1234-7000-8000-012345678902\"}",
+    "headers": {
+      "x-soyuz-worker-id": "host_A",
+      "x-fleet-generation": "1",
+      "x-fleet-time": "1800000000000",
+      "x-fleet-nonce": "0000000000000000000000000000000c",
+      "x-soyuz-claim-callback-id": "01923456-1234-7000-8000-012345678902",
+      "content-type": "application/json",
+      "x-artifact-name": "",
+      "x-artifact-kind": "",
+      "idempotency-key": "01923456-1234-7000-8000-012345678902"
+    },
+    "message": "soyuz-fleet-v1\nPOST\nhttps://fixture.invalid/v1/worker/runs/01923456-1234-7000-8000-012345678901/publication-intents\nhost_A\n1\n1800000000000\n0000000000000000000000000000000c\n01923456-1234-7000-8000-012345678902\napplication/json\n\n\n01923456-1234-7000-8000-012345678902\n1e553009da1724e2101cc173d1325fc81f518eaf49ec1347ee9071379e3a94f9",
+    "signature": "51940edadc418fb549e633f3a8a0dd36065c9f6d3fe602c1fab8ca7919f1f036615107f8ef743d7452eda568c2357ce657143178786d92ed479fe92298252606"
+  }
+]

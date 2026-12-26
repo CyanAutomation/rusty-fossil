@@ -18,6 +18,8 @@ use tracing_subscriber::EnvFilter;
     about = "Soyuz-authorized repository worker controller"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Override the diagnostics bind address. Defaults to loopback.
     #[arg(long)]
     bind: Option<SocketAddr>,
@@ -26,9 +28,46 @@ struct Args {
     state_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Request paused enrollment without starting a controller or worker.
+    Enroll {
+        #[arg(long)]
+        origin: url::Url,
+        #[arg(long)]
+        worker_id: String,
+        /// Existing private directory (0700), outside all disposable worker mounts.
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        generation: u32,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if let Some(Command::Enroll {
+        origin,
+        worker_id,
+        directory,
+        generation,
+    }) = args.command
+    {
+        if origin.scheme() != "https" {
+            return Err("HTTPS required".into());
+        }
+        let node = fossil_core::ids::WorkerId::parse(worker_id)?;
+        let path = directory.join(format!("{}-{generation}.pk8", node.as_str()));
+        let identity = fossil_soyuz::fleet::Identity::open(&path, node, generation)?;
+        println!(
+            "Compare this public key in Soyuz Fleet before approval: {}",
+            identity.public_key()
+        );
+        let client = fossil_soyuz::SoyuzClient::signed(origin, identity)?;
+        println!("Enrollment state: {}", client.enroll().await?);
+        return Ok(());
+    }
     let mut config = AppConfig::from_env()?;
     if let Some(bind) = args.bind {
         config.bind = bind;
