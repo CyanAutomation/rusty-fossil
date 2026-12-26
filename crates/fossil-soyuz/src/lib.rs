@@ -112,10 +112,15 @@ impl SoyuzClientError {
 }
 
 #[derive(Debug, Clone)]
+enum Auth {
+    Legacy(SecretString),
+    Fleet(std::sync::Arc<fleet::Identity>),
+}
+#[derive(Debug, Clone)]
 pub struct SoyuzClient {
     client: Client,
     origin: Url,
-    worker_token: SecretString,
+    auth: Auth,
 }
 
 impl SoyuzClient {
@@ -127,7 +132,7 @@ impl SoyuzClient {
         Ok(Self {
             client,
             origin: config.origin,
-            worker_token: config.worker_token,
+            auth: Auth::Legacy(config.worker_token),
         })
     }
 
@@ -135,7 +140,6 @@ impl SoyuzClient {
         let origin = self.origin.as_str().trim_end_matches('/');
         self.client
             .request(method, format!("{origin}{path}"))
-            .bearer_auth(self.worker_token.expose_secret())
             .header(reqwest::header::ACCEPT, "application/json")
     }
 
@@ -155,7 +159,26 @@ impl SoyuzClient {
         &self,
         request: RequestBuilder,
     ) -> Result<(T, String), SoyuzClientError> {
-        let response = request.send().await.map_err(classify_transport)?;
+        let mut request = request.build().map_err(classify_transport)?;
+        match &self.auth {
+            Auth::Legacy(token) => {
+                let mut value = reqwest::header::HeaderValue::from_str(&format!(
+                    "Bearer {}",
+                    token.expose_secret()
+                ))
+                .map_err(|_| SoyuzClientError::InvalidConfiguration)?;
+                value.set_sensitive(true);
+                request
+                    .headers_mut()
+                    .insert(reqwest::header::AUTHORIZATION, value);
+            }
+            Auth::Fleet(id) => id.sign(&mut request)?,
+        }
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(classify_transport)?;
         let status = response.status();
         let body = read_limited_body(response).await?;
         if !status.is_success() {
@@ -1400,3 +1423,4 @@ fn classify_response_error(status: StatusCode, body: &[u8]) -> SoyuzClientError 
         },
     }
 }
+pub mod fleet;
