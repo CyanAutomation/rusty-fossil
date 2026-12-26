@@ -85,6 +85,19 @@ class BootstrapTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unexpected service container data"):
                     bootstrap["service_snapshot"]({}, "test")
 
+    def test_service_snapshot_formats_docker_json_number_as_string(self):
+        def command(args, env=None):
+            if args[1] == "ps":
+                return "a" * 64
+            # Docker's template exposes RestartCount as json.Number. Formatting
+            # it with %d produces %!d(json.Number=0), not a decimal count.
+            count = "0" if '%s|%t|%s|%s' in args[3] else "%!d(json.Number=0)"
+            return "a" * 64 + "|true|" + count + "|rusty-fossil"
+
+        with patch.dict(bootstrap, {"command": command}):
+            self.assertEqual(bootstrap["service_snapshot"]({}, "test"),
+                             {"rusty-fossil": ("a" * 64, True, 0)})
+
     def test_install_metadata_is_private_even_with_permissive_umask(self):
         def run(args, **kwargs):
             if args[1] == "install":
