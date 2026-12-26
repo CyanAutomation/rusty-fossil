@@ -7,6 +7,7 @@ use fossil_soyuz::{
 use secrecy::SecretString;
 use serde_json::json;
 use std::time::Duration;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use wiremock::matchers::{body_json, body_string, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -592,21 +593,25 @@ fn managed_assignment_preserves_canonical_queue_identity_and_exact_scope() {
     }))
     .unwrap();
 
-    let envelope = assignment.into_queue_envelope().unwrap();
+    let managed_assignment = assignment.into_queue_envelope().unwrap();
+    assert_eq!(
+        managed_assignment.claim_expires_at,
+        OffsetDateTime::parse("2026-10-02T12:02:00.000Z", &Rfc3339).unwrap()
+    );
+    let envelope = managed_assignment.envelope;
     assert_eq!(envelope.run_id.to_string(), RUN_ID);
     assert_eq!(envelope.request_id, "22222222-2222-4222-8222-222222222222");
     assert_eq!(envelope.request.git_ref, "main");
 }
 
-#[test]
-fn managed_assignment_rejects_scope_drift_and_non_hex_request_hash() {
-    let response = json!({
+fn managed_assignment_response(request_hash: &str, scope_ref: &str) -> serde_json::Value {
+    json!({
         "runId": RUN_ID,
         "contractVersion": "1",
         "createdAt": "2026-10-02T12:00:00.000Z",
         "correlationId": "11111111-1111-4111-8111-111111111111",
         "requestId": "22222222-2222-4222-8222-222222222222",
-        "requestHash": "z".repeat(64),
+        "requestHash": request_hash,
         "claimCallbackId": CLAIM_ID,
         "claimExpiresAt": "2026-10-02T12:02:00.000Z",
         "request": {
@@ -618,11 +623,23 @@ fn managed_assignment_rejects_scope_drift_and_non_hex_request_hash() {
         },
         "scope": {
             "repoUrl": "https://github.com/example/project",
-            "ref": "other",
+            "ref": scope_ref,
             "taskMode": "patch",
             "publishMode": "none"
         }
-    });
+    })
+}
+
+#[test]
+fn managed_assignment_rejects_scope_drift() {
+    let response = managed_assignment_response(&"a".repeat(64), "other");
+    let assignment: FleetAssignment = serde_json::from_value(response).unwrap();
+    assert!(assignment.into_queue_envelope().is_err());
+}
+
+#[test]
+fn managed_assignment_rejects_non_hex_request_hash() {
+    let response = managed_assignment_response(&"z".repeat(64), "main");
     let assignment: FleetAssignment = serde_json::from_value(response).unwrap();
     assert!(assignment.into_queue_envelope().is_err());
 }

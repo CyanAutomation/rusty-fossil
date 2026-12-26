@@ -466,6 +466,15 @@ pub struct FleetAssignment {
     pub scope: FleetAssignmentScope,
 }
 
+/// A validated managed assignment paired with the lease expiry used to claim it.
+/// Callers can check the lease before starting work without changing the
+/// canonical queue envelope payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedQueueAssignment {
+    pub envelope: QueueEnvelope,
+    pub claim_expires_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FleetAssignmentScope {
@@ -478,11 +487,12 @@ pub struct FleetAssignmentScope {
 
 impl FleetAssignment {
     /// Rebuilds the exact canonical queue envelope and rejects a response if
-    /// its summary scope has drifted from the immutable request.
-    pub fn into_queue_envelope(self) -> Result<QueueEnvelope, SoyuzClientError> {
-        let claim_expiry_valid = OffsetDateTime::parse(&self.claim_expires_at, &Rfc3339).is_ok();
-        if !claim_expiry_valid
-            || self.request_hash.len() != 64
+    /// its summary scope has drifted from the immutable request. The parsed
+    /// claim expiry remains available to the caller for lease enforcement.
+    pub fn into_queue_envelope(self) -> Result<ManagedQueueAssignment, SoyuzClientError> {
+        let claim_expires_at = OffsetDateTime::parse(&self.claim_expires_at, &Rfc3339)
+            .map_err(|_| SoyuzClientError::Protocol)?;
+        if self.request_hash.len() != 64
             || !self
                 .request_hash
                 .bytes()
@@ -505,7 +515,10 @@ impl FleetAssignment {
         envelope
             .validate()
             .map_err(|_| SoyuzClientError::Protocol)?;
-        Ok(envelope)
+        Ok(ManagedQueueAssignment {
+            envelope,
+            claim_expires_at,
+        })
     }
 }
 
