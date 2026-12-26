@@ -1,0 +1,60 @@
+name: Attest v1.0.11 installer repair
+
+on:
+  push:
+    branches: [codex/bootstrap-restart-count-v1011]
+    paths:
+      - deploy/bootstrap/install-rusty-fossil.sh
+      - .github/workflows/attest-v1011-installer-repair.yml
+
+permissions:
+  contents: read
+
+jobs:
+  attest:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Stage installer and unchanged release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '7877f5fa934ff1d2b569f3f4db22e5b82bae1f55d569339e8aa1c60291fb6c83  deploy/bootstrap/manifests/v1.0.11.json' | sha256sum --check --strict
+          echo '3767bb97e4536d635ee073a8a6fc20ed0a5a8b98035cc2a2adfc66fec68ebe00  deploy/compose/releases/rusty-fossil-compose-v1.0.11.tar.gz' | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/installer-repair"
+          cp deploy/bootstrap/install-rusty-fossil.sh "$RUNNER_TEMP/installer-repair/install-rusty-fossil.sh"
+          cp deploy/bootstrap/manifests/v1.0.11.json "$RUNNER_TEMP/installer-repair/rusty-fossil-release-manifest-v1.0.11.json"
+          cp deploy/compose/releases/rusty-fossil-compose-v1.0.11.tar.gz "$RUNNER_TEMP/installer-repair/"
+      - name: Attest repaired installer
+        id: installer
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/installer-repair/install-rusty-fossil.sh
+      - name: Attest unchanged manifest
+        id: manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/installer-repair/rusty-fossil-release-manifest-v1.0.11.json
+      - name: Collect verification bundles and checksums
+        env:
+          INSTALLER_BUNDLE: ${{ steps.installer.outputs.bundle-path }}
+          MANIFEST_BUNDLE: ${{ steps.manifest.outputs.bundle-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "$INSTALLER_BUNDLE" "$RUNNER_TEMP/installer-repair/install-rusty-fossil.sh.sigstore.json"
+          cp "$MANIFEST_BUNDLE" "$RUNNER_TEMP/installer-repair/rusty-fossil-release-manifest-v1.0.11.json.sigstore.json"
+          cd "$RUNNER_TEMP/installer-repair"
+          sha256sum install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.11.json rusty-fossil-compose-v1.0.11.tar.gz install-rusty-fossil.sh.sigstore.json rusty-fossil-release-manifest-v1.0.11.json.sigstore.json > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rusty-fossil-v1.0.11-installer-repair-${{ github.sha }}
+          path: ${{ runner.temp }}/installer-repair/
+          if-no-files-found: error
+          retention-days: 30

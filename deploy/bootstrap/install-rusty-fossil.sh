@@ -287,7 +287,7 @@ def service_snapshot(env, project):
         if not re.fullmatch(r"[a-f0-9]{12,64}", container_id):
             fail("unexpected service container ID")
         row = command(["docker", "inspect", "--format",
-                       '{{printf "%s|%t|%d|%s" .Id .State.Running .RestartCount (index .Config.Labels "com.docker.compose.service")}}',
+                       '{{printf "%s|%t|%s|%s" .Id .State.Running .RestartCount (index .Config.Labels "com.docker.compose.service")}}',
                        container_id], env).split("|")
         if len(row) != 4 or row[3] in services:
             fail("unexpected service containers")
