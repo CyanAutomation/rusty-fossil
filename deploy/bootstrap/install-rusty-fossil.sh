@@ -27,6 +27,7 @@ FILES = {
     "fossil-release.sh", "pi-worker-image", "release.version", "state-format",
 }
 NETWORK_FILES = {"compose.networks.yaml", "network-preflight.py"}
+V4_FILES = {"compose.testacoda-v4.yaml"}
 MAX_ARCHIVE = 16 * 1024 * 1024
 MAX_FILE = 4 * 1024 * 1024
 MAX_MANIFEST = 64 * 1024
@@ -98,7 +99,9 @@ def extract(archive, directory, manifest):
     if digest(archive) != manifest["archiveSha256"]:
         fail("archive SHA-256 mismatch")
     prefix = "v" + manifest["bundleVersion"]
-    files = FILES | NETWORK_FILES if (manifest["bundleVersion"] in ("1.0.10", "1.0.11")) else FILES
+    files = FILES | NETWORK_FILES if (manifest["bundleVersion"] in ("1.0.10", "1.0.11", "1.0.12")) else FILES
+    if manifest["bundleVersion"] == "1.0.12":
+        files = files | V4_FILES
     target = directory / prefix
     target.mkdir(mode=0o700)
     seen = set()
@@ -217,7 +220,9 @@ def existing_installation(data, identity, staged):
     destination = data / "bundles" / ("v" + identity["version"])
     if not destination.is_dir() or destination.is_symlink() or (data / "bundles").is_symlink():
         fail("installed bundle is missing or unsafe")
-    files = FILES | NETWORK_FILES if identity["version"] in ("1.0.10", "1.0.11") else FILES
+    files = FILES | NETWORK_FILES if identity["version"] in ("1.0.10", "1.0.11", "1.0.12") else FILES
+    if identity["version"] == "1.0.12":
+        files = files | V4_FILES
     for name in files:
         path = destination / name
         regular(path, MAX_FILE)
@@ -338,7 +343,7 @@ def main():
         fail("manifest SHA-256 must be 64 lowercase hexadecimal characters")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", args.project_name):
         fail("invalid Compose project name")
-    if args.version in ("1.0.10", "1.0.11") and args.project_name == "rusty-fossil":
+    if args.version in ("1.0.10", "1.0.11", "1.0.12") and args.project_name == "rusty-fossil":
         fail("local candidate requires a unique project name")
     if not 1024 <= args.host_port <= 65535:
         fail("host port must be between 1024 and 65535")
@@ -348,7 +353,7 @@ def main():
         fail("offline mode requires both manifest and archive files")
     subnets = None
     if args.network_subnets_file:
-        if args.version not in ("1.0.10", "1.0.11"):
+        if args.version not in ("1.0.10", "1.0.11", "1.0.12"):
             fail("network overrides require a supported local candidate")
         regular(args.network_subnets_file, MAX_MANIFEST)
         subnets = json.loads(args.network_subnets_file.read_text(encoding="utf-8"))

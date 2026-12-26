@@ -1,0 +1,34 @@
+# Apply only for the separately approved exact run.
+services:
+  rusty-fossil:
+    environment:
+      RUSTY_FOSSIL_QUEUE_INTAKE: controlled
+      CLOUDFLARE_ACCOUNT_ID: ${FOSSIL_PILOT_CLOUDFLARE_ACCOUNT_ID:?Set the isolated account ID}
+      RUSTY_FOSSIL_CONTROLLED_QUEUE_ID: ${FOSSIL_PILOT_QUEUE_ID:?Set the isolated Queue ID}
+      CLOUDFLARE_QUEUE_TOKEN_FILE: /run/secrets/fossil_pilot_queue_token
+      RUSTY_FOSSIL_TESTACODA_PR_V4: "true"
+      RUSTY_FOSSIL_TESTACODA_APPROVAL_FILE: /run/rusty-fossil-approval/approval.json
+    secrets:
+      - fossil_pilot_queue_token
+    volumes:
+      - type: bind
+        source: ${FOSSIL_TESTACODA_APPROVAL_HOST_DIR:?Set the private operator-owned approval directory}
+        target: /run/rusty-fossil-approval
+        read_only: true
+        bind:
+          create_host_path: false
+  fossil-supervisord:
+    environment:
+      FOSSIL_SUPERVISOR_EXECUTION_MODE: testacoda_pr_v4
+      FOSSIL_SUPERVISOR_IMAGE: ${FOSSIL_PILOT_WORKER_IMAGE:?Set the verified compatible worker pin}
+      FOSSIL_SUPERVISOR_TESTACODA_APPROVAL_FILE: /run/rusty-fossil-approval/approval.json
+    volumes:
+      - type: bind
+        source: ${FOSSIL_TESTACODA_APPROVAL_HOST_DIR:?Set the private operator-owned approval directory}
+        target: /run/rusty-fossil-approval
+        read_only: true
+        bind:
+          create_host_path: false
+secrets:
+  fossil_pilot_queue_token:
+    file: ${FOSSIL_PILOT_QUEUE_TOKEN_HOST_FILE:?Set the isolated controller Queue credential file}
