@@ -104,6 +104,7 @@ fn runtime_config(
             | SupervisorExecutionMode::TestacodaPr
             | SupervisorExecutionMode::TestacodaPrV2
             | SupervisorExecutionMode::TestacodaPrV3
+            | SupervisorExecutionMode::TestacodaPrV4
     ) {
         let workspace_root = required_path("FOSSIL_SUPERVISOR_PI_WORKSPACE_ROOT")?;
         let worker_network = required("FOSSIL_SUPERVISOR_PI_WORKER_NETWORK")?;
@@ -120,6 +121,15 @@ fn runtime_config(
         };
         if execution_mode == SupervisorExecutionMode::TestacodaPrV3 {
             return Ok(DockerRuntimeConfig::with_testacoda_pr_v3(
+                image,
+                docker_socket,
+                limits,
+                pilot,
+                required_path("FOSSIL_SUPERVISOR_TESTACODA_APPROVAL_FILE")?,
+            )?);
+        }
+        if execution_mode == SupervisorExecutionMode::TestacodaPrV4 {
+            return Ok(DockerRuntimeConfig::with_testacoda_pr_v4(
                 image,
                 docker_socket,
                 limits,

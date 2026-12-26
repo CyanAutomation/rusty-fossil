@@ -13,7 +13,8 @@ use fossil_storage::{CallbackOutboxRecord, CallbackPayload, ExecutionDescriptor,
 use fossil_supervisor::SupervisorIpcClient;
 use fossil_supervisor::publication_handoff::handoff_validated_testacoda_pr_for;
 use fossil_workspace::{
-    RepositoryPolicy, TESTACODA_API_TASK_PROMPT, TESTACODA_README_NEW_LINE,
+    RepositoryPolicy, TESTACODA_API_TASK_PROMPT, TESTACODA_PORTFOLIO_NEW_LINE,
+    TESTACODA_PORTFOLIO_OLD_LINE, TESTACODA_PORTFOLIO_TASK_PROMPT, TESTACODA_README_NEW_LINE,
     TESTACODA_README_OLD_LINE, TESTACODA_REPOSITORY_URL, TESTACODA_TASK_PROMPT, TestacodaPrPolicy,
     WorkspaceIdentity,
 };
@@ -61,6 +62,11 @@ async fn trusted_task_approved_api_pr_handoff_replays_once_and_rejects_failed_va
     exercise_handoff(TestacodaPrPolicy::ApiV3).await;
 }
 
+#[tokio::test]
+async fn trusted_portfolio_pr_handoff_replays_once_and_rejects_unapproved_runs() {
+    exercise_handoff(TestacodaPrPolicy::PortfolioV4).await;
+}
+
 async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
     let temp = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -86,6 +92,11 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
             "See docs/api.md for response details.",
             "See [docs/api.md](docs/api.md) for response details.",
             TESTACODA_API_TASK_PROMPT,
+        ),
+        TestacodaPrPolicy::PortfolioV4 => (
+            TESTACODA_PORTFOLIO_OLD_LINE,
+            TESTACODA_PORTFOLIO_NEW_LINE,
+            TESTACODA_PORTFOLIO_TASK_PROMPT,
         ),
     };
     let original = format!("# Testacoda\n\n{old_line}\n");
@@ -138,6 +149,33 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
         .prepare_local_fixture_for_test(&preparation, &source, &base, WorkspaceIdentity::new())
         .await
         .unwrap();
+    if pr_policy == TestacodaPrPolicy::PortfolioV4 {
+        let blob = git(&source, &["rev-parse", "HEAD:README.md"]);
+        assert!(
+            policy
+                .verify_testacoda_pr_base_for(&workspace, &base, &blob, pr_policy)
+                .await
+                .is_ok()
+        );
+        assert!(
+            policy
+                .verify_testacoda_pr_base_for(&workspace, &"a".repeat(40), &blob, pr_policy)
+                .await
+                .is_err()
+        );
+        assert!(
+            policy
+                .verify_testacoda_pr_base_for(&workspace, &base, &"b".repeat(40), pr_policy)
+                .await
+                .is_err()
+        );
+        assert!(
+            policy
+                .verify_testacoda_api_base_for(&workspace, &base, &blob)
+                .await
+                .is_err()
+        );
+    }
     let readme = workspace.path().join("README.md");
 
     let sim = SoyuzSimulator::start("offline-testacoda-pr-only")
@@ -328,19 +366,24 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
     let coordinator = match pr_policy {
         TestacodaPrPolicy::MetricsV1 => coordinator.with_testacoda_pr(),
         TestacodaPrPolicy::ApiV2 => coordinator.with_testacoda_pr_v2(),
-        TestacodaPrPolicy::ApiV3 => {
+        TestacodaPrPolicy::ApiV3 | TestacodaPrPolicy::PortfolioV4 => {
             let approval = temp.path().join("task-approval.json");
             let blob = git(&source, &["rev-parse", "HEAD:README.md"]);
             fs::write(
                 &approval,
                 serde_json::to_vec(&serde_json::json!({
-                    "schemaVersion": 1, "runId": run_id, "commit": base, "readmeBlob": blob
+                    "schemaVersion": if pr_policy == TestacodaPrPolicy::PortfolioV4 { 2 } else { 1 },
+                    "runId": run_id, "commit": base, "readmeBlob": blob
                 }))
                 .unwrap(),
             )
             .unwrap();
             fs::set_permissions(&approval, fs::Permissions::from_mode(0o600)).unwrap();
-            coordinator.with_testacoda_pr_v3(approval)
+            if pr_policy == TestacodaPrPolicy::PortfolioV4 {
+                coordinator.with_testacoda_pr_v4(approval)
+            } else {
+                coordinator.with_testacoda_pr_v3(approval)
+            }
         }
     }
     .with_supervisor_client(ipc.clone());
@@ -362,7 +405,10 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
     );
     assert_eq!(replay.publication_evidence_count, 1);
 
-    if pr_policy == TestacodaPrPolicy::ApiV3 {
+    if matches!(
+        pr_policy,
+        TestacodaPrPolicy::ApiV3 | TestacodaPrPolicy::PortfolioV4
+    ) {
         // A valid v2-shaped request for a different run must never reach Soyuz claim/start.
         let other_run = RunId::parse(&Uuid::now_v7().to_string()).unwrap();
         sim.seed_queued_run_with_request(
@@ -412,7 +458,8 @@ async fn exercise_handoff(pr_policy: TestacodaPrPolicy) {
         fs::write(
             &approval,
             serde_json::to_vec(&serde_json::json!({
-                "schemaVersion": 1, "runId": other_run, "commit": base, "readmeBlob": blob
+                "schemaVersion": if pr_policy == TestacodaPrPolicy::PortfolioV4 { 2 } else { 1 },
+                "runId": other_run, "commit": base, "readmeBlob": blob
             }))
             .unwrap(),
         )

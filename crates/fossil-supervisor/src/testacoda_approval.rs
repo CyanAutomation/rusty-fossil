@@ -1,4 +1,4 @@
-//! Operator-owned approval for one API-link task. Queue data cannot create it.
+//! Operator-owned approval for one versioned Testacoda task.
 use fossil_core::ids::RunId;
 use serde::Deserialize;
 use std::fs::OpenOptions;
@@ -21,6 +21,15 @@ pub struct TaskApproval {
 
 impl TaskApproval {
     pub fn read(path: &Path) -> Result<Self, InvalidTaskApproval> {
+        Self::read_version(path, 1)
+    }
+
+    /// Schema 2 is reserved for the portfolio-link profile.
+    pub fn read_portfolio_v4(path: &Path) -> Result<Self, InvalidTaskApproval> {
+        Self::read_version(path, 2)
+    }
+
+    fn read_version(path: &Path, version: u32) -> Result<Self, InvalidTaskApproval> {
         if !path.is_absolute() {
             return Err(InvalidTaskApproval);
         }
@@ -47,7 +56,7 @@ impl TaskApproval {
             return Err(InvalidTaskApproval);
         }
         let approval: Self = serde_json::from_slice(&bytes).map_err(|_| InvalidTaskApproval)?;
-        if approval.schema_version != 1
+        if approval.schema_version != version
             || !git_sha1(&approval.commit)
             || !git_sha1(&approval.readme_blob)
         {
@@ -106,6 +115,29 @@ mod tests {
         let link = dir.path().join("link");
         symlink(&path, &link).unwrap();
         assert!(TaskApproval::read(&link).is_err());
+    }
+
+    #[test]
+    fn portfolio_approval_cannot_authorize_an_api_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval.json");
+        let run = RunId::parse(&Uuid::now_v7().to_string()).unwrap();
+        let mut json = serde_json::json!({
+            "schemaVersion": 2, "runId": run, "commit": "a".repeat(40),
+            "readmeBlob": "b".repeat(40)
+        });
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(TaskApproval::read(&path).is_err());
+        assert!(
+            TaskApproval::read_portfolio_v4(&path)
+                .unwrap()
+                .matches_run(run)
+        );
+        json["schemaVersion"] = serde_json::json!(1);
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(TaskApproval::read(&path).is_ok());
+        assert!(TaskApproval::read_portfolio_v4(&path).is_err());
     }
 
     #[test]

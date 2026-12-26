@@ -500,16 +500,17 @@ impl DockerSupervisor {
                 .verify_testacoda_api_base(workspace)
                 .await
                 .map_err(|_| SupervisorError::AuthorizationRejected),
-            Some(TestacodaPrPolicy::ApiV3) => {
+            Some(pr_policy @ (TestacodaPrPolicy::ApiV3 | TestacodaPrPolicy::PortfolioV4)) => {
                 let approval = self
                     .config
                     .approved_testacoda_task(run_id, workspace.resolved_commit())
                     .map_err(|_| SupervisorError::AuthorizationRejected)?;
                 policy
-                    .verify_testacoda_api_base_for(
+                    .verify_testacoda_pr_base_for(
                         workspace,
                         workspace.resolved_commit(),
                         approval.readme_blob(),
+                        pr_policy,
                     )
                     .await
                     .map_err(|_| SupervisorError::AuthorizationRejected)
@@ -618,13 +619,14 @@ impl DockerSupervisor {
                 }
                 WorkloadKind::PiCodingV1 => {
                     if self.config.testacoda_pilot().is_some() {
-                        (self.config.testacoda_pr_policy() != Some(TestacodaPrPolicy::ApiV3)
-                            || launch.resolved_commit.as_deref().is_some_and(|commit| {
-                                self.config
-                                    .approved_testacoda_task(launch.run_id, commit)
-                                    .is_ok()
-                            }))
-                            && launch.profile_version == self.config.testacoda_profile_version()
+                        (!matches!(
+                            self.config.testacoda_pr_policy(),
+                            Some(TestacodaPrPolicy::ApiV3 | TestacodaPrPolicy::PortfolioV4)
+                        ) || launch.resolved_commit.as_deref().is_some_and(|commit| {
+                            self.config
+                                .approved_testacoda_task(launch.run_id, commit)
+                                .is_ok()
+                        })) && launch.profile_version == self.config.testacoda_profile_version()
                             && launch.repository_url.as_deref() == Some(TESTACODA_REPOSITORY_URL)
                             && launch.authorized_git_ref.as_deref() == Some("main")
                             && launch.resolved_commit.as_deref().is_some_and(is_git_commit)

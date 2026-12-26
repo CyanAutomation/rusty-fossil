@@ -254,6 +254,7 @@ pub async fn handoff_validated_testacoda_pr_for(
                         TestacodaPrPolicy::ApiV2 | TestacodaPrPolicy::ApiV3 => {
                             "Link API response documentation"
                         }
+                        TestacodaPrPolicy::PortfolioV4 => "Link portfolio backup in README",
                     }
                     .to_owned(),
                 ),
@@ -264,6 +265,9 @@ pub async fn handoff_validated_testacoda_pr_for(
                         }
                         TestacodaPrPolicy::ApiV2 | TestacodaPrPolicy::ApiV3 => {
                             "The trusted validator verified the README-only API response link."
+                        }
+                        TestacodaPrPolicy::PortfolioV4 => {
+                            "The trusted validator verified the README-only portfolio backup link."
                         }
                     }
                     .to_owned(),

@@ -52,10 +52,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let (Some(soyuz), Some(worker_id)) = (soyuz, worker_id) {
         let mut coordinator =
             AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id);
-        if config.testacoda_pr_v3_enabled {
+        if config.testacoda_pr_v4_enabled {
+            coordinator = coordinator.with_testacoda_pr_v4(
+                config
+                    .testacoda_approval_file
+                    .clone()
+                    .ok_or("Testacoda v4 approval file is required")?,
+            );
+        } else if config.testacoda_pr_v3_enabled {
             coordinator = coordinator.with_testacoda_pr_v3(
                 config
-                    .testacoda_pr_v3_approval_file
+                    .testacoda_approval_file
                     .clone()
                     .ok_or("Testacoda v3 approval file is required")?,
             );
@@ -94,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || config.testacoda_pr_enabled
                 || config.testacoda_pr_v2_enabled
                 || config.testacoda_pr_v3_enabled
+                || config.testacoda_pr_v4_enabled
             {
                 let queue_config = config
                     .cloudflare_queue_config()?
