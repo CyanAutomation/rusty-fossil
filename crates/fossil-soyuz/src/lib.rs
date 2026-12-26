@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use fossil_core::contract::{ApiSuccess, ContractVersion, SoyuzRunStatus};
 use fossil_core::ids::{ClaimCallbackId, DisplayId, EventId, RunId, WorkerId};
+use fossil_core::queue::{QueueEnvelope, SoyuzRunRequest};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -444,6 +445,68 @@ pub struct SoyuzRunRead {
     pub last_heartbeat_at: Option<String>,
     #[serde(rename = "operationalHealth")]
     pub operational_health: OperationalHealth,
+}
+
+/// A single already-claimed v1 assignment returned by Soyuz's managed fleet
+/// endpoint. The signed HTTP client is intentionally supplied by the caller:
+/// enrollment keys and fleet-v1 signing remain owned by the fleet identity
+/// implementation rather than this shared worker-token client.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FleetAssignment {
+    pub run_id: RunId,
+    pub contract_version: ContractVersion,
+    pub created_at: String,
+    pub correlation_id: String,
+    pub request_id: String,
+    pub request_hash: String,
+    pub claim_callback_id: ClaimCallbackId,
+    pub claim_expires_at: String,
+    pub request: SoyuzRunRequest,
+    pub scope: FleetAssignmentScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FleetAssignmentScope {
+    pub repo_url: url::Url,
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    pub task_mode: fossil_core::queue::TaskMode,
+    pub publish_mode: fossil_core::queue::PublishMode,
+}
+
+impl FleetAssignment {
+    /// Rebuilds the exact canonical queue envelope and rejects a response if
+    /// its summary scope has drifted from the immutable request.
+    pub fn into_queue_envelope(self) -> Result<QueueEnvelope, SoyuzClientError> {
+        let claim_expiry_valid = OffsetDateTime::parse(&self.claim_expires_at, &Rfc3339).is_ok();
+        if !claim_expiry_valid
+            || self.request_hash.len() != 64
+            || !self
+                .request_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            || self.scope.repo_url != self.request.repo_url
+            || self.scope.git_ref != self.request.git_ref
+            || self.scope.task_mode != self.request.task_mode
+            || self.scope.publish_mode != self.request.publish_mode
+        {
+            return Err(SoyuzClientError::Protocol);
+        }
+        let envelope = QueueEnvelope {
+            contract_version: self.contract_version,
+            run_id: self.run_id,
+            created_at: self.created_at,
+            correlation_id: self.correlation_id,
+            request_id: self.request_id,
+            request: self.request,
+        };
+        envelope
+            .validate()
+            .map_err(|_| SoyuzClientError::Protocol)?;
+        Ok(envelope)
+    }
 }
 
 impl SoyuzRunRead {
@@ -976,6 +1039,17 @@ pub trait SoyuzApi: Send + Sync {
         claim_callback_id: ClaimCallbackId,
         intent: PublicationIntentRequest,
     ) -> Result<PublicationIntentReceipt, SoyuzClientError>;
+}
+
+/// Narrow transport seam for the signed managed-assignment route. A concrete
+/// implementation must sign every attempt with a fresh fleet nonce and reuse
+/// the caller's stable request ID when retrying an uncertain response.
+#[async_trait]
+pub trait ManagedFleetAssignmentApi: Send + Sync {
+    async fn claim_assignment(
+        &self,
+        request_id: Uuid,
+    ) -> Result<Option<FleetAssignment>, SoyuzClientError>;
 }
 
 #[async_trait]

@@ -1,8 +1,8 @@
 use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_soyuz::{
-    CompletedCallback, OperationalEvent, PublicationIntentRequest, PublicationMode, SoyuzApi,
-    SoyuzClient, SoyuzClientConfig, SoyuzClientError, SoyuzRunRead, StartAuthorizationSource,
-    StartedRequest, WorkerClaimRequest,
+    CompletedCallback, FleetAssignment, OperationalEvent, PublicationIntentRequest,
+    PublicationMode, SoyuzApi, SoyuzClient, SoyuzClientConfig, SoyuzClientError, SoyuzRunRead,
+    StartAuthorizationSource, StartedRequest, WorkerClaimRequest,
 };
 use secrecy::SecretString;
 use serde_json::json;
@@ -563,4 +563,66 @@ fn outcome_summary_schema_rejects_unknown_fields_and_malformed_values() {
             "improvementCategories": []
         }
     })));
+}
+
+#[test]
+fn managed_assignment_preserves_canonical_queue_identity_and_exact_scope() {
+    let assignment: FleetAssignment = serde_json::from_value(json!({
+        "runId": RUN_ID,
+        "contractVersion": "1",
+        "createdAt": "2026-10-02T12:00:00.000Z",
+        "correlationId": "11111111-1111-4111-8111-111111111111",
+        "requestId": "22222222-2222-4222-8222-222222222222",
+        "requestHash": "a".repeat(64),
+        "claimCallbackId": CLAIM_ID,
+        "claimExpiresAt": "2026-10-02T12:02:00.000Z",
+        "request": {
+            "repoUrl": "https://github.com/example/project",
+            "ref": "main",
+            "taskPrompt": "Run this bounded test task safely.",
+            "taskMode": "patch",
+            "publishMode": "none"
+        },
+        "scope": {
+            "repoUrl": "https://github.com/example/project",
+            "ref": "main",
+            "taskMode": "patch",
+            "publishMode": "none"
+        }
+    }))
+    .unwrap();
+
+    let envelope = assignment.into_queue_envelope().unwrap();
+    assert_eq!(envelope.run_id.to_string(), RUN_ID);
+    assert_eq!(envelope.request_id, "22222222-2222-4222-8222-222222222222");
+    assert_eq!(envelope.request.git_ref, "main");
+}
+
+#[test]
+fn managed_assignment_rejects_scope_drift_and_non_hex_request_hash() {
+    let response = json!({
+        "runId": RUN_ID,
+        "contractVersion": "1",
+        "createdAt": "2026-10-02T12:00:00.000Z",
+        "correlationId": "11111111-1111-4111-8111-111111111111",
+        "requestId": "22222222-2222-4222-8222-222222222222",
+        "requestHash": "z".repeat(64),
+        "claimCallbackId": CLAIM_ID,
+        "claimExpiresAt": "2026-10-02T12:02:00.000Z",
+        "request": {
+            "repoUrl": "https://github.com/example/project",
+            "ref": "main",
+            "taskPrompt": "Run this bounded test task safely.",
+            "taskMode": "patch",
+            "publishMode": "none"
+        },
+        "scope": {
+            "repoUrl": "https://github.com/example/project",
+            "ref": "other",
+            "taskMode": "patch",
+            "publishMode": "none"
+        }
+    });
+    let assignment: FleetAssignment = serde_json::from_value(response).unwrap();
+    assert!(assignment.into_queue_envelope().is_err());
 }
