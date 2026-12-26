@@ -74,8 +74,9 @@ jobs:
           cp "$MANIFEST_BUNDLE" rusty-fossil-release-manifest-v1.0.12.json.sigstore.json
           cp "$ARCHIVE_BUNDLE" rusty-fossil-compose-v1.0.12.tar.gz.sigstore.json
           sha256sum install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.12.json rusty-fossil-compose-v1.0.12.tar.gz *.sigstore.json > SHA256SUMS
-          gh release create v1.0.12 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+          # The CLI stages assets in a draft internally. Inspect any leftover
+          # release before retrying if an upload or publication fails.
+          gh release create v1.0.12 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Rusty Fossil v1.0.12 candidate" \
             --notes "Signed candidate with pinned runtime and compatible worker. Native qualification and pilot activation remain pending." \
             install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.12.json rusty-fossil-compose-v1.0.12.tar.gz *.sigstore.json SHA256SUMS
-          gh release edit v1.0.12 --repo "$GITHUB_REPOSITORY" --draft=false
