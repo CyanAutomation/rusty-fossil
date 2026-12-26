@@ -1,0 +1,86 @@
+{
+  "formatVersion": 1,
+  "bundleVersion": "1.0.12",
+  "releaseStatus": "candidate_published_qualification_pending",
+  "stateFormat": "rusty-fossil-sqlite-v8",
+  "sourceCommit": "18ed14161a16815bea443d492756784892460d5f",
+  "images": {
+    "runtime": {
+      "reference": "cyanautomation/rusty-fossil@sha256:2004ac409d9349315995c937d8d4b8f2eba10fe86c081888b9e4509b36741613",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "digestKind": "registry index",
+      "trustedPiWorkerReference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "platformDigests": {
+        "linux/amd64": "sha256:ad13404bed6d2a238218cd6d8cb44cae4ae5c004d91756ee884155c5756a1793",
+        "linux/arm64": "sha256:d368f56f5750cdacfe68442ef5774b477cd6a4a2982a28f8ce8b6d0d659523e1"
+      },
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51986263263",
+      "provenance": "BuildKit SLSA v1 mode=max; registry attestations and source metadata verified",
+      "sbom": "SPDX",
+      "embeddedWorkerVerifiedOn": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
+    },
+    "piWorker": {
+      "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "publishedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
+      "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "platformDigests": {
+        "linux/amd64": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+        "linux/arm64": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45"
+      },
+      "gitVersions": {
+        "linux/amd64": "2.39.5",
+        "linux/arm64": "2.39.5"
+      },
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+      "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/158110302537",
+      "provenance": "BuildKit mode=max",
+      "sbom": true,
+      "executionEnabled": false
+    }
+  },
+  "execution": {
+    "enabled": false,
+    "queueIntake": "paused",
+    "supervisorMode": "disabled",
+    "optionalCredentialsIncluded": false,
+    "piWorkerPulledAtInstall": true,
+    "dockerSocketMountedBy": [
+      "fossil-supervisord"
+    ]
+  },
+  "qualification": {
+    "offlinePolicy": "passed",
+    "install": "pending",
+    "positiveExecution": "pending",
+    "appPreflight": "pending_isolated_deployment"
+  },
+  "rollbackBundle": {
+    "version": "1.0.7",
+    "path": "../v1.0.7",
+    "stateFormat": "rusty-fossil-sqlite-v8"
+  },
+  "taskApproval": {
+    "profile": "testacoda-pr-v4",
+    "repository": "https://github.com/CyanAutomation/testacoda",
+    "ref": "main",
+    "candidateCommit": "5b38c8c012db19d0e5b8056914610b6653858df8",
+    "candidateReadmeBlob": "c1b22d2dd4fc06686133a881a655534d97cd2dc8",
+    "binding": "operator-owned schemaVersion 2 per-run approval; candidate evidence only"
+  },
+  "releaseEvidence": {
+    "rustCi": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51986263273",
+    "runtimePublication": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51986263263",
+    "workerPublication": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+    "note": "The runtime embeds the compatible worker index on both platforms."
+  }
+}

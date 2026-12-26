@@ -1,0 +1,81 @@
+name: Publish signed v1.0.12 candidate
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - deploy/bootstrap/manifests/v1.0.12.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-rusty-fossil-v1.0.12
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify candidate and refuse existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n deploy/bootstrap/install-rusty-fossil.sh
+          bash -n deploy/compose/v1.0.12/fossil-release.sh
+          python3 -m unittest discover -s deploy/bootstrap -p 'test_*.py' -q
+          python3 scripts/package-v1012-candidate.py
+          git diff --exit-code -- deploy/bootstrap/manifests/v1.0.12.json deploy/compose/releases/rusty-fossil-compose-v1.0.12.tar.gz deploy/compose/releases/rusty-fossil-compose-v1.0.12.tar.gz.sha256
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v1.0.12" --jq 'length')" = 0
+          if gh release view v1.0.12 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; inspect it before any retry" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/release"
+          cp deploy/bootstrap/install-rusty-fossil.sh "$RUNNER_TEMP/release/"
+          cp deploy/bootstrap/manifests/v1.0.12.json "$RUNNER_TEMP/release/rusty-fossil-release-manifest-v1.0.12.json"
+          cp deploy/compose/releases/rusty-fossil-compose-v1.0.12.tar.gz "$RUNNER_TEMP/release/"
+      - name: Attest installer
+        id: installer
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/release/install-rusty-fossil.sh
+      - name: Attest manifest
+        id: manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/release/rusty-fossil-release-manifest-v1.0.12.json
+      - name: Attest archive
+        id: archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/release/rusty-fossil-compose-v1.0.12.tar.gz
+      - name: Publish signed assets without replacement
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALLER_BUNDLE: ${{ steps.installer.outputs.bundle-path }}
+          MANIFEST_BUNDLE: ${{ steps.manifest.outputs.bundle-path }}
+          ARCHIVE_BUNDLE: ${{ steps.archive.outputs.bundle-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          cp "$INSTALLER_BUNDLE" install-rusty-fossil.sh.sigstore.json
+          cp "$MANIFEST_BUNDLE" rusty-fossil-release-manifest-v1.0.12.json.sigstore.json
+          cp "$ARCHIVE_BUNDLE" rusty-fossil-compose-v1.0.12.tar.gz.sigstore.json
+          sha256sum install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.12.json rusty-fossil-compose-v1.0.12.tar.gz *.sigstore.json > SHA256SUMS
+          gh release create v1.0.12 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Rusty Fossil v1.0.12 candidate" \
+            --notes "Signed candidate with pinned runtime and compatible worker. Native qualification and pilot activation remain pending." \
+            install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.12.json rusty-fossil-compose-v1.0.12.tar.gz *.sigstore.json SHA256SUMS
+          gh release edit v1.0.12 --repo "$GITHUB_REPOSITORY" --draft=false

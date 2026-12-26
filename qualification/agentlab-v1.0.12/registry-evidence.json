@@ -1,0 +1,66 @@
+{
+  "runtime": {
+    "repository": "cyanautomation/rusty-fossil",
+    "index": "sha256:2004ac409d9349315995c937d8d4b8f2eba10fe86c081888b9e4509b36741613",
+    "platforms": {
+      "linux/amd64": {
+        "manifest": "sha256:ad13404bed6d2a238218cd6d8cb44cae4ae5c004d91756ee884155c5756a1793",
+        "revision": "18ed14161a16815bea443d492756784892460d5f",
+        "supervisorSha256": "sha256:06d968a9d7ec0af7ed0431e11b6d3f617a7fe7de5ecbf1efbfa17ca716842fd5",
+        "embeddedWorker": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597"
+      },
+      "linux/arm64": {
+        "manifest": "sha256:d368f56f5750cdacfe68442ef5774b477cd6a4a2982a28f8ce8b6d0d659523e1",
+        "revision": "18ed14161a16815bea443d492756784892460d5f",
+        "supervisorSha256": "sha256:e92004a29053eec3c9a14c4811a45b0fc8187ae4d6b84e8adc9c06f964b375f7",
+        "embeddedWorker": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597"
+      }
+    },
+    "attestations": {
+      "linux/amd64": {
+        "manifest": "sha256:ad13404bed6d2a238218cd6d8cb44cae4ae5c004d91756ee884155c5756a1793",
+        "attestations": {
+          "https://spdx.dev/Document": "sha256:53d94e91eb3d2fab315b04ef9f939e3883d4ef05149af7944d9484ed4756136c",
+          "https://slsa.dev/provenance/v1": "sha256:75050398e6757320534297f166bba8ecc1e60c5424ce78121e2e9077d6be1529"
+        }
+      },
+      "linux/arm64": {
+        "manifest": "sha256:d368f56f5750cdacfe68442ef5774b477cd6a4a2982a28f8ce8b6d0d659523e1",
+        "attestations": {
+          "https://spdx.dev/Document": "sha256:b2bcff42552ca8f0151715d2a04f1b895efa5231422a089607363a08424222dd",
+          "https://slsa.dev/provenance/v1": "sha256:ff50e01cfbc8567172e9934278c6d6cd08d5c1700017c21f5a43c7c5869db4cb"
+        }
+      }
+    }
+  },
+  "worker": {
+    "repository": "cyanautomation/rusty-fossil-pi-worker",
+    "index": "sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+    "platforms": {
+      "linux/amd64": {
+        "manifest": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+        "revision": "923ebebcd56431d8ab9116fb82149b503727d479"
+      },
+      "linux/arm64": {
+        "manifest": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+        "revision": "923ebebcd56431d8ab9116fb82149b503727d479"
+      }
+    },
+    "attestations": {
+      "linux/amd64": {
+        "manifest": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+        "attestations": {
+          "https://spdx.dev/Document": "sha256:83ea1aa5bcbb2708d7bf8f2e5b346e29ad6ce784ebe1e97280f6c7b9b13683fb",
+          "https://slsa.dev/provenance/v1": "sha256:d06d6effbdcafb7eae67e331594e75e516dca788f5044946d90e7856bed1b7ac"
+        }
+      },
+      "linux/arm64": {
+        "manifest": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+        "attestations": {
+          "https://spdx.dev/Document": "sha256:0c024da9d0f6034f3ab8a5b321b78ca0bc502991e30f2116503861872662b89f",
+          "https://slsa.dev/provenance/v1": "sha256:02a20a548bedf98596bc4a8a9ef42570f0bb47270694d4ede73610cc254b9ffd"
+        }
+      }
+    }
+  }
+}
