@@ -62,6 +62,25 @@ impl ApiState {
                 report.execution_handoff_ready = false;
             }
         }
+        match self.store.managed_claim_outbox() {
+            Ok(Some(outbox)) if outbox.state == fossil_storage::ManagedClaimOutboxState::Held => {
+                report.ready = false;
+                report.execution_ready = false;
+                report.execution_handoff_ready = false;
+                report
+                    .limitations
+                    .push("managed_claim_manual_reconciliation_required".to_owned());
+            }
+            Err(_) => {
+                report.ready = false;
+                report.execution_ready = false;
+                report.execution_handoff_ready = false;
+                report
+                    .limitations
+                    .push("managed_claim_outbox_unreadable".to_owned());
+            }
+            _ => {}
+        }
         report
     }
 }

@@ -1,10 +1,12 @@
 use axum::serve;
 use clap::Parser;
 use fossil_queue::CloudflareQueueClient;
+use fossil_soyuz::ManagedFleetAssignmentApi;
 use fossil_storage::{SqliteStore, WorkloadKind};
 use rusty_fossil::api::{ApiState, router};
 use rusty_fossil::config::{AppConfig, QueueIntakeMode, RuntimeStatus};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
+use rusty_fossil::managed_fleet::ManagedFleetRuntime;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,11 +94,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut runtime_tasks = Vec::new();
     let mut runtime_status = RuntimeStatus::default();
-    let soyuz = config.soyuz_client()?;
+    let (soyuz, managed_assignment_api) = if config.managed_fleet_enabled {
+        let client = config
+            .managed_fleet_client()?
+            .ok_or("managed fleet client configuration is incomplete")?;
+        let assignment_api: Arc<dyn ManagedFleetAssignmentApi> = Arc::new(client.clone());
+        (Some(client), Some(assignment_api))
+    } else {
+        (config.soyuz_client()?, None)
+    };
     let worker_id = config.worker_id.clone();
     if let (Some(soyuz), Some(worker_id)) = (soyuz, worker_id) {
         let mut coordinator =
-            AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id);
+            AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id.clone());
         if config.testacoda_pr_v4_enabled {
             coordinator = coordinator.with_testacoda_pr_v4(
                 config
@@ -140,7 +150,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "authorized runtime recovery started"
         );
 
-        if config.queue_intake_mode == QueueIntakeMode::Controlled {
+        if let Some(assignment_api) = managed_assignment_api {
+            let runtime = ManagedFleetRuntime::new(
+                worker_id.clone(),
+                assignment_api,
+                Arc::clone(&coordinator),
+                store.clone(),
+                config.managed_fleet_heartbeat_interval,
+            );
+            runtime_tasks.push(tokio::spawn(runtime.run(shutdown_receiver.clone())));
+            tracing::warn!(
+                assignment_transport = "signed_managed_fleet",
+                queue_pull = "disabled",
+                "managed fleet assignment runtime started; Soyuz node state still controls admission"
+            );
+        } else if config.queue_intake_mode == QueueIntakeMode::Controlled {
             if fossil_supervisor::supports_workload(WorkloadKind::PiCodingV1)
                 || config.testacoda_pilot_enabled
                 || config.testacoda_pr_enabled

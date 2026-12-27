@@ -14,8 +14,8 @@ use fossil_senku::{
 };
 use fossil_soyuz::{
     CallbackDeliveryAuthorization, CancelledCallback, CompletedCallback, FailedCallback,
-    OperationalEvent, SoyuzApi, SoyuzClientError, SoyuzRunRead, StartedAuthorization,
-    StartedRequest, WorkerClaimRequest,
+    ManagedQueueAssignment, OperationalEvent, SoyuzApi, SoyuzClientError, SoyuzRunRead,
+    StartedAuthorization, StartedRequest, WorkerClaimRequest,
 };
 use fossil_storage::{
     CallbackEnqueueResult, CallbackOutboxRecord, CallbackPayload, ExecutionDescriptor,
@@ -82,6 +82,7 @@ struct CoordinatorMetrics {
 enum EnvelopeSource {
     QueueDelivery,
     Recovery,
+    ManagedAssignment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -683,7 +684,7 @@ impl AuthorizationCoordinator {
             Ok(envelope) => {
                 let run_id = envelope.run_id;
                 (
-                    self.process_envelope(envelope, attempts, EnvelopeSource::QueueDelivery)
+                    self.process_envelope(envelope, attempts, EnvelopeSource::QueueDelivery, None)
                         .await,
                     Some(run_id),
                 )
@@ -709,11 +710,39 @@ impl AuthorizationCoordinator {
         decision
     }
 
+    /// Processes one signed Soyuz reservation. The returned claim fence is
+    /// reconciled against canonical state and never submitted through the
+    /// legacy per-run claim route.
+    pub async fn process_managed_assignment(
+        &self,
+        assignment: ManagedQueueAssignment,
+    ) -> QueueDisposition {
+        let _guard = self.processing_lock.lock().await;
+        let run_id = assignment.envelope.run_id;
+        let decision = self
+            .process_envelope(
+                assignment.envelope.clone(),
+                0,
+                EnvelopeSource::ManagedAssignment,
+                Some(assignment),
+            )
+            .await;
+        tracing::info!(
+            managed_assignment = true,
+            run_id = %run_id,
+            disposition = ?decision.disposition,
+            disposition_reason = decision.reason,
+            "Managed assignment reached a local lifecycle disposition"
+        );
+        decision.disposition
+    }
+
     async fn process_envelope(
         &self,
         envelope: QueueEnvelope,
         attempts: u32,
         source: EnvelopeSource,
+        managed_assignment: Option<ManagedQueueAssignment>,
     ) -> ProcessDecision {
         let run_id = envelope.run_id;
         let current_time = now_ms();
@@ -900,6 +929,117 @@ impl AuthorizationCoordinator {
         };
         if newly_observed && admission_eligible {
             self.evaluate_task_admission(&envelope).await;
+        }
+
+        if let Some(assignment) = managed_assignment.as_ref() {
+            if assignment.envelope != envelope {
+                return self.require_manual_review(
+                    run_id,
+                    attempts,
+                    "managed_assignment_envelope_mismatch",
+                );
+            }
+            let canonical_owns_assignment = matches!(
+                canonical.status,
+                SoyuzRunStatus::Claimed | SoyuzRunStatus::Running
+            ) && canonical.worker_id.as_ref()
+                == Some(&self.worker_id)
+                && canonical.claim_callback_id == Some(assignment.claim_callback_id);
+            if !canonical_owns_assignment {
+                return match self
+                    .store
+                    .retire_unstarted_managed_assignment(run_id, assignment.claim_callback_id)
+                {
+                    Ok(()) => {
+                        ProcessDecision::acknowledge("managed_assignment_stale_claim_retired")
+                    }
+                    Err(_) => self.require_manual_review(
+                        run_id,
+                        attempts,
+                        "managed_assignment_stale_claim_needs_review",
+                    ),
+                };
+            }
+            let canonical_expiry = canonical
+                .claim_expires_at
+                .as_deref()
+                .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
+            if canonical_expiry != Some(assignment.claim_expires_at) {
+                return self.require_manual_review(
+                    run_id,
+                    attempts,
+                    "managed_assignment_claim_expiry_mismatch",
+                );
+            }
+            if canonical.status == SoyuzRunStatus::Claimed
+                && assignment.claim_expires_at.unix_timestamp_nanos() / 1_000_000
+                    <= i128::from(current_time)
+            {
+                return match self
+                    .store
+                    .retire_unstarted_managed_assignment(run_id, assignment.claim_callback_id)
+                {
+                    Ok(()) => {
+                        ProcessDecision::acknowledge("managed_assignment_expired_before_start")
+                    }
+                    Err(_) => self.require_manual_review(
+                        run_id,
+                        attempts,
+                        "managed_assignment_expired_after_start_intent",
+                    ),
+                };
+            }
+            if record
+                .claim_callback_id
+                .is_some_and(|callback_id| callback_id != assignment.claim_callback_id)
+            {
+                return self.require_manual_review(
+                    run_id,
+                    attempts,
+                    "managed_assignment_local_claim_fence_mismatch",
+                );
+            }
+            if record.lifecycle_state == LocalLifecycleState::MessageValidated {
+                record = match self
+                    .store
+                    .transition(run_id, LocalLifecycleState::CanonicalRunChecked)
+                {
+                    Ok(record) => record,
+                    Err(_) => {
+                        return ProcessDecision::retry(
+                            "managed_canonical_run_checked_transition_failed",
+                            attempts,
+                        );
+                    }
+                };
+            }
+            if record.claim_callback_id.is_none() {
+                record = match self
+                    .store
+                    .begin_claim_intent(run_id, assignment.claim_callback_id)
+                {
+                    Ok(record) => record,
+                    Err(_) => {
+                        return self.require_manual_review(
+                            run_id,
+                            attempts,
+                            "managed_claim_intent_persist_failed",
+                        );
+                    }
+                };
+            }
+            if canonical.status == SoyuzRunStatus::Claimed {
+                return self
+                    .reconcile_claim_and_authorize(envelope, record, canonical, attempts)
+                    .await;
+            }
+            if record.start_callback_id.is_none() {
+                return self.require_manual_review(
+                    run_id,
+                    attempts,
+                    "managed_running_assignment_has_no_persisted_start_intent",
+                );
+            }
         }
 
         match canonical.status {
@@ -1772,7 +1912,12 @@ impl RecoveryManager {
         };
         let disposition = self
             .coordinator
-            .process_envelope(envelope, record.recovery_attempts, EnvelopeSource::Recovery)
+            .process_envelope(
+                envelope,
+                record.recovery_attempts,
+                EnvelopeSource::Recovery,
+                None,
+            )
             .await;
         let latest = match self.coordinator.store.get_run(run_id) {
             Ok(record) => record,

@@ -46,3 +46,4 @@ http-body-util = "0.1"
 tempfile = "3"
 wiremock = "0.6"
 async-trait.workspace = true
+rusqlite.workspace = true

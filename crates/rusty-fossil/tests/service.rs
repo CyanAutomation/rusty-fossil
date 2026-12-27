@@ -222,6 +222,54 @@ async fn health_ready_and_metrics_are_distinct_and_task_routes_do_not_exist() {
 }
 
 #[tokio::test]
+async fn ready_reports_durable_managed_claim_reconciliation_hold() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("private-state").join("state.sqlite3");
+    let store = SqliteStore::open(&path).unwrap();
+    let request = store.prepare_managed_claim().unwrap();
+    drop(store);
+
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE managed_claim_outbox
+             SET state = 'assigned', assignment_json = NULL
+             WHERE singleton = 1;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let app = router(ApiState::new(config(&[]).unwrap(), store.clone()));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let readiness: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(readiness["ready"], false);
+    assert_eq!(readiness["executionReady"], false);
+    assert!(
+        readiness["limitations"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(
+                "managed_claim_manual_reconciliation_required"
+            ))
+    );
+    let held = store.managed_claim_outbox().unwrap().unwrap();
+    assert_eq!(held.request_id, request.request_id);
+    assert_eq!(held.state, fossil_storage::ManagedClaimOutboxState::Held);
+}
+
+#[tokio::test]
 async fn openapi_document_covers_the_api_get_routes() {
     let directory = tempdir().unwrap();
     let store = SqliteStore::open(directory.path().join("private-state/state.sqlite3")).unwrap();

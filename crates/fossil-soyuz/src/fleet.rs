@@ -1,15 +1,21 @@
-use super::SoyuzClientError as Error;
+use super::{
+    Auth, FleetAssignment, ManagedFleetAssignmentApi, ManagedFleetClaimResponse,
+    SoyuzClientError as Error,
+};
+use async_trait::async_trait;
 use ring::{
     digest::{SHA256, digest},
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
 };
+use std::time::Duration;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
+use uuid::Uuid;
 fn hex(data: &[u8]) -> String {
     use std::fmt::Write;
     let mut s = String::new();
@@ -260,13 +266,27 @@ impl Identity {
 }
 impl SoyuzClient {
     pub fn signed(origin: url::Url, identity: Identity) -> Result<Self, Error> {
+        Self::signed_with_timeout(origin, identity, Duration::from_secs(15))
+    }
+
+    /// Builds a signed client using the caller's bounded request timeout.
+    /// The default signed constructor remains 15 seconds for enrollment and
+    /// standalone callers that do not have an application timeout setting.
+    pub fn signed_with_timeout(
+        origin: url::Url,
+        identity: Identity,
+        request_timeout: Duration,
+    ) -> Result<Self, Error> {
         validate_origin(&origin)?;
+        if !(Duration::from_millis(100)..=Duration::from_secs(300)).contains(&request_timeout) {
+            return Err(Error::InvalidConfiguration);
+        }
         Ok(Self {
             origin,
             client: reqwest::Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(15))
+                .timeout(request_timeout)
                 .build()
                 .map_err(|_| Error::InvalidConfiguration)?,
             auth: super::Auth::Fleet(std::sync::Arc::new(identity)),
@@ -291,12 +311,89 @@ impl SoyuzClient {
             .request(reqwest::Method::POST, &format!("/v1/worker/fleet/{path}"))
             .json(&body);
         let (data, _): (serde_json::Value, String) = self.send(req).await?;
-        match data["state"].as_str() {
-            Some(
-                state @ ("pending" | "paused" | "enabled" | "draining" | "revoked" | "rejected"),
-            ) => Ok(state.to_owned()),
-            _ => Err(Error::Protocol),
+        parse_fleet_state(&data)
+    }
+}
+
+fn parse_fleet_state(data: &serde_json::Value) -> Result<String, Error> {
+    match data["state"].as_str() {
+        Some(state @ ("pending" | "paused" | "enabled" | "draining" | "revoked" | "rejected")) => {
+            Ok(state.to_owned())
         }
+        _ => Err(Error::Protocol),
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignmentClaimRequest {
+    request_id: Uuid,
+    available: u8,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssignmentClaimResponse {
+    request_id: String,
+    assignment: FleetAssignment,
+}
+
+#[async_trait]
+impl ManagedFleetAssignmentApi for SoyuzClient {
+    async fn claim_assignment(&self, request_id: Uuid) -> Result<ManagedFleetClaimResponse, Error> {
+        if !matches!(&self.auth, Auth::Fleet(_)) {
+            return Err(Error::InvalidConfiguration);
+        }
+        let request = self
+            .request(reqwest::Method::POST, "/v1/worker/assignments/claim")
+            .header("idempotency-key", request_id.to_string())
+            .json(&AssignmentClaimRequest {
+                request_id,
+                available: 1,
+            });
+        let response = self.execute_signed(request).await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| (1..=300).contains(seconds))
+                .map(Duration::from_secs);
+            if !super::read_limited_body(response).await?.is_empty() {
+                return Err(Error::Protocol);
+            }
+            return Ok(ManagedFleetClaimResponse {
+                assignment: None,
+                retry_after,
+            });
+        }
+
+        let body = super::read_limited_body(response).await?;
+        if !status.is_success() {
+            return Err(super::classify_response_error(status, &body));
+        }
+        let response: super::ApiSuccess<AssignmentClaimResponse> =
+            serde_json::from_slice(&body).map_err(|_| Error::Protocol)?;
+        if response.data.request_id != request_id.to_string()
+            || response
+                .data
+                .assignment
+                .clone()
+                .into_queue_envelope()
+                .is_err()
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(ManagedFleetClaimResponse {
+            assignment: Some(response.data.assignment),
+            retry_after: None,
+        })
+    }
+
+    async fn managed_heartbeat(&self, active: u16) -> Result<String, Error> {
+        self.heartbeat(active).await
     }
 }
 
@@ -341,6 +438,41 @@ fn signed_only() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_body_matches_soyuz_fleet_v1_contract() {
+        let request_id = Uuid::parse_str("01923456-1234-7000-8000-012345678902").unwrap();
+        let body = serde_json::to_string(&AssignmentClaimRequest {
+            request_id,
+            available: 1,
+        })
+        .unwrap();
+        assert_eq!(
+            body,
+            r#"{"requestId":"01923456-1234-7000-8000-012345678902","available":1}"#
+        );
+    }
+
+    #[test]
+    fn canonical_request_hash_excludes_admission_trace_metadata() {
+        let envelope = fossil_core::queue::QueueEnvelope::parse(include_bytes!(
+            "../../fossil-core/tests/fixtures/queue-v1-valid.json"
+        ))
+        .unwrap();
+        let expected = FleetAssignment::canonical_request_hash(&envelope.request).unwrap();
+        let mut replay = envelope.request;
+        replay.idempotency_key =
+            Some(Uuid::parse_str("01923456-1234-7000-8000-012345678902").unwrap());
+        replay.tracing = Some(fossil_core::queue::TracingMetadata {
+            correlation_id: Some(Uuid::parse_str("01923456-1234-7000-8000-012345678901").unwrap()),
+            request_id: None,
+        });
+        assert_eq!(
+            FleetAssignment::canonical_request_hash(&replay).unwrap(),
+            expected
+        );
+    }
+
     #[test]
     fn soyuz_vectors() {
         let vectors: Vec<serde_json::Value> =
@@ -360,6 +492,44 @@ mod tests {
             *req.body_mut() = Some(v["body"].as_str().unwrap().to_owned().into());
             assert_eq!(signature(&key, &req).unwrap(), v["signature"]);
         }
+    }
+
+    #[test]
+    fn assignment_claim_vector_rejects_body_and_idempotency_mutations() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../fixtures/fleet-v1.json")).unwrap();
+        let vector = vectors
+            .iter()
+            .find(|value| value["url"] == "https://fixture.invalid/v1/worker/assignments/claim")
+            .unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let mut request = reqwest::Request::new(
+            reqwest::Method::POST,
+            vector["url"].as_str().unwrap().parse().unwrap(),
+        );
+        for (name, value) in vector["headers"].as_object().unwrap() {
+            request.headers_mut().insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.as_str().unwrap().parse().unwrap(),
+            );
+        }
+        *request.body_mut() = Some(vector["body"].as_str().unwrap().to_owned().into());
+        let expected = vector["signature"].as_str().unwrap();
+        assert_eq!(signature(&key, &request).unwrap(), expected);
+
+        *request.body_mut() = Some(
+            r#"{"requestId":"01923456-1234-7000-8000-012345678903","available":1}"#
+                .to_owned()
+                .into(),
+        );
+        assert_ne!(signature(&key, &request).unwrap(), expected);
+
+        *request.body_mut() = Some(vector["body"].as_str().unwrap().to_owned().into());
+        request.headers_mut().insert(
+            "idempotency-key",
+            "01923456-1234-7000-8000-012345678903".parse().unwrap(),
+        );
+        assert_ne!(signature(&key, &request).unwrap(), expected);
     }
     #[test]
     fn persistent_private_key() {
@@ -524,6 +694,40 @@ mod tests {
                 generation: 1,
             };
             assert!(SoyuzClient::signed(origin, identity).is_ok(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn signed_client_uses_configured_bounded_timeout() {
+        let origin = url::Url::parse("https://soyuz.example/").unwrap();
+        let identity = || Identity {
+            key: Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap(),
+            node: WorkerId::parse("node1").unwrap(),
+            generation: 1,
+        };
+        for timeout in [Duration::from_millis(100), Duration::from_secs(300)] {
+            assert!(SoyuzClient::signed_with_timeout(origin.clone(), identity(), timeout).is_ok());
+        }
+        for timeout in [Duration::from_millis(99), Duration::from_secs(301)] {
+            assert!(matches!(
+                SoyuzClient::signed_with_timeout(origin.clone(), identity(), timeout),
+                Err(Error::InvalidConfiguration)
+            ));
+        }
+    }
+
+    #[test]
+    fn fleet_status_requires_an_authoritative_recognized_state() {
+        assert_eq!(
+            parse_fleet_state(&serde_json::json!({ "state": "enabled" })).unwrap(),
+            "enabled"
+        );
+        for response in [
+            serde_json::json!({ "accepted": true, "recorded": true }),
+            serde_json::json!({ "state": "pending_rotation" }),
+            serde_json::json!({ "state": 200 }),
+        ] {
+            assert_eq!(parse_fleet_state(&response), Err(Error::Protocol));
         }
     }
 

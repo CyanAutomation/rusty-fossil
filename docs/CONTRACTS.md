@@ -19,6 +19,14 @@ Checked-in fixtures provide representative contract examples. Add tests for requ
 
 Environment-specific configuration and release procedures are maintained separately from this contract reference.
 
+## Soyuz managed fleet v1
+
+The default-off managed mode uses the signed fleet-v1 identity contract and `POST /v1/worker/assignments/claim`. The body is `{ "requestId": "<durable UUID>", "available": 1 }`; `idempotency-key` must equal the body request ID. The signature covers the method, full URL, worker ID, generation, time, fresh nonce, claim fence header, content type, artifact headers, idempotency key, and SHA-256 of the exact body bytes. Managed mode sends no bearer authorization and cannot select the direct Queue adapter.
+
+Soyuz returns either `204 No Content` with an optional numeric `Retry-After` from 1 to 300 seconds, or its normal API envelope with `{ data: { requestId, assignment }, requestId }`. Assignment is a version-1 canonical envelope plus `requestHash`, claim callback fence, claim expiry, and a scope summary. The controller requires the echoed durable request ID, validates the full normalized envelope, computes the canonical request hash after excluding `idempotencyKey` and `tracing`, and requires the scope summary to equal the request's repo URL, ref, task mode, and publish mode.
+
+An assignment means Soyuz has already reserved the run. It must be reconciled against canonical owner, status, claim fence, and expiry; Rusty-Fossil must not issue a second legacy claim. The exact signed request vectors live in `crates/fossil-soyuz/fixtures/fleet-v1.json`. Runtime enablement depends on Soyuz's signed fleet endpoint and current v1 contract; no Soyuz D1 migration is part of this Rusty-Fossil change. See [managed fleet runtime and qualification](MANAGED-FLEET-RUNBOOK.md).
+
 ## Model broker request and cost-reporting contract
 
 The standalone `fossil-gateway` accepts the configured model and supported OpenAI-compatible chat fields. It strips `max_tokens` and `max_completion_tokens` so client defaults cannot impose an output-token budget; it does not cap `n` or impose a per-run monetary, inference-count, or request-rate budget. The provider/model may still enforce its own technical limits. Fixed route/model authorization and transport protections remain: request/response body safety bounds, authenticated run fencing, TLS, redirect refusal, and field/content validation.

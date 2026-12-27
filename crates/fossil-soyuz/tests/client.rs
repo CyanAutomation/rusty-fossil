@@ -568,30 +568,11 @@ fn outcome_summary_schema_rejects_unknown_fields_and_malformed_values() {
 
 #[test]
 fn managed_assignment_preserves_canonical_queue_identity_and_exact_scope() {
-    let assignment: FleetAssignment = serde_json::from_value(json!({
-        "runId": RUN_ID,
-        "contractVersion": "1",
-        "createdAt": "2026-10-02T12:00:00.000Z",
-        "correlationId": "11111111-1111-4111-8111-111111111111",
-        "requestId": "22222222-2222-4222-8222-222222222222",
-        "requestHash": "a".repeat(64),
-        "claimCallbackId": CLAIM_ID,
-        "claimExpiresAt": "2026-10-02T12:02:00.000Z",
-        "request": {
-            "repoUrl": "https://github.com/example/project",
-            "ref": "main",
-            "taskPrompt": "Run this bounded test task safely.",
-            "taskMode": "patch",
-            "publishMode": "none"
-        },
-        "scope": {
-            "repoUrl": "https://github.com/example/project",
-            "ref": "main",
-            "taskMode": "patch",
-            "publishMode": "none"
-        }
-    }))
-    .unwrap();
+    let mut response = managed_assignment_response(&"a".repeat(64), "main");
+    let request: fossil_core::queue::SoyuzRunRequest =
+        serde_json::from_value(response["request"].clone()).unwrap();
+    response["requestHash"] = json!(FleetAssignment::canonical_request_hash(&request).unwrap());
+    let assignment: FleetAssignment = serde_json::from_value(response).unwrap();
 
     let managed_assignment = assignment.into_queue_envelope().unwrap();
     assert_eq!(
@@ -632,7 +613,10 @@ fn managed_assignment_response(request_hash: &str, scope_ref: &str) -> serde_jso
 
 #[test]
 fn managed_assignment_rejects_scope_drift() {
-    let response = managed_assignment_response(&"a".repeat(64), "other");
+    let mut response = managed_assignment_response(&"a".repeat(64), "other");
+    let request: fossil_core::queue::SoyuzRunRequest =
+        serde_json::from_value(response["request"].clone()).unwrap();
+    response["requestHash"] = json!(FleetAssignment::canonical_request_hash(&request).unwrap());
     let assignment: FleetAssignment = serde_json::from_value(response).unwrap();
     assert!(assignment.into_queue_envelope().is_err());
 }

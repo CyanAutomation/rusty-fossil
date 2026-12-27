@@ -25,7 +25,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|image| !image.trim().is_empty());
     let worker_id = WorkerId::parse(required("SOYUZ_WORKER_ID")?)?;
     let origin = Url::parse(&required("SOYUZ_API_ORIGIN")?)?;
-    let soyuz_token = read_secret_file("SOYUZ_WORKER_API_TOKEN_FILE")?;
+    let managed_fleet_enabled = match std::env::var("RUSTY_FOSSIL_MANAGED_FLEET_ENABLED") {
+        Ok(value) if value == "true" => true,
+        Ok(value) if value == "false" => false,
+        Ok(_) => return Err("RUSTY_FOSSIL_MANAGED_FLEET_ENABLED must be true or false".into()),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("RUSTY_FOSSIL_MANAGED_FLEET_ENABLED must be valid UTF-8".into());
+        }
+    };
+    let soyuz = if managed_fleet_enabled {
+        let identity_path = required_path("SOYUZ_FLEET_IDENTITY_FILE")?;
+        if !identity_path.is_absolute() {
+            return Err("SOYUZ_FLEET_IDENTITY_FILE must be an absolute path".into());
+        }
+        let generation = required("SOYUZ_FLEET_GENERATION")?
+            .parse::<u32>()
+            .ok()
+            .filter(|generation| (1..=999_999_999).contains(generation))
+            .ok_or("SOYUZ_FLEET_GENERATION is invalid")?;
+        let identity =
+            fossil_soyuz::fleet::Identity::open(&identity_path, worker_id.clone(), generation)?;
+        SoyuzClient::signed(origin, identity)?
+    } else {
+        let soyuz_token = read_secret_file("SOYUZ_WORKER_API_TOKEN_FILE")?;
+        let soyuz_config = SoyuzClientConfig::new(origin, soyuz_token, Duration::from_secs(10))?;
+        SoyuzClient::new(soyuz_config)?
+    };
     let ipc_token = read_ipc_token_file(required_path("FOSSIL_SUPERVISOR_IPC_TOKEN_FILE")?)?;
     let scenario = if execution_mode == SupervisorExecutionMode::Synthetic {
         parse_scenario(&required("FOSSIL_SUPERVISOR_SCENARIO")?)?
@@ -76,8 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let store = SqliteStore::open(state_database)?;
-    let soyuz_config = SoyuzClientConfig::new(origin, soyuz_token, Duration::from_secs(10))?;
-    let soyuz = Arc::new(SoyuzClient::new(soyuz_config)?);
+    let soyuz = Arc::new(soyuz);
     let docker_config = runtime_config(execution_mode, image, docker_socket, limits)?;
     let supervisor =
         DockerSupervisor::connect(docker_config, store.clone(), soyuz, worker_id).await?;
