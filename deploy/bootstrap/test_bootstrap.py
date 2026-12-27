@@ -288,6 +288,7 @@ class BootstrapTests(unittest.TestCase):
 
     def test_existing_data_or_project_is_never_overwritten(self):
         self.data.mkdir()
+        self.data.chmod(0o700)
         (self.data / "existing").write_text("preserve")
         with self.assertRaisesRegex(ValueError, "not empty"):
             self.invoke("--install")

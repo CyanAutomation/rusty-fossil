@@ -205,6 +205,7 @@ class CandidateV1013Tests(unittest.TestCase):
             root = Path(temporary).resolve()
             data = root / "data"
             (data / "state").mkdir(mode=0o700, parents=True)
+            data.chmod(0o700)
             identity_dir = data / "state" / "fleet-identity"
             identity_dir.mkdir(mode=0o700)
             identity = identity_dir / "fixture-node-1.pk8"

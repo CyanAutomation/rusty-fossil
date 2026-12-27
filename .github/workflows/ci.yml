@@ -114,6 +114,7 @@ jobs:
           bash -n deploy/compose/v1.0.9/fossil-release.sh
           bash -n deploy/compose/v1.0.10/fossil-release.sh
           bash -n deploy/compose/v1.0.11/fossil-release.sh
+          bash -n deploy/compose/v1.0.13/fossil-release.sh
           bash -n deploy/bootstrap/install-rusty-fossil.sh
       - name: Test the offline release bootstrap
         run: python3 -m unittest discover -s deploy/bootstrap -p 'test_*.py' -v
