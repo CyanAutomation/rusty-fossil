@@ -65,6 +65,13 @@ fallback is allowed. The controller and supervisor remain paused/disabled
 until a separate execution approval. No external model or real repository
 write is permitted.
 
+The fixture origin must resolve to the isolated fake from both hosts, use a
+matching DNS/IP certificate name, and chain to a root already trusted by the
+pinned runtime. The stock signed-fleet client has no candidate CA override.
+Do not disable TLS verification or mount a test CA. If no trusted local HTTPS
+origin is available, stop before enrollment and request a separately reviewed
+trust-store change.
+
 ## Marc's preflight and install sequence
 
 Do not run the following until the signed release identities and a scoped
