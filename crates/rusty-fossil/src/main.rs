@@ -57,6 +57,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if origin.scheme() != "https" {
             return Err("HTTPS required".into());
         }
+        if fossil_soyuz::fleet::validate_origin(&origin).is_err() {
+            return Err(
+                "HTTPS origin must not include credentials, a non-root path, a query, or a fragment"
+                    .into(),
+            );
+        }
         let node = fossil_core::ids::WorkerId::parse(worker_id)?;
         let path = directory.join(format!("{}-{generation}.pk8", node.as_str()));
         let identity = fossil_soyuz::fleet::Identity::open(&path, node, generation)?;

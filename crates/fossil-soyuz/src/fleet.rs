@@ -48,43 +48,154 @@ fn signature(key: &Ed25519KeyPair, req: &reqwest::Request) -> Result<String, Err
     lines.push(&hash);
     Ok(hex(key.sign(lines.join("\n").as_bytes()).as_ref()))
 }
+
+fn temporary_prefix(path: &Path) -> io::Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    // Keep crash-recovery names private and specific to one identity file.
+    Ok(format!(".{name}.fleet-"))
+}
+
+fn open_identity_file(path: &Path, owner_uid: u32) -> io::Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.uid() != owner_uid {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+fn open_single_link_identity(
+    dir: &Path,
+    path: &Path,
+    owner_uid: u32,
+) -> io::Result<(fs::File, bool)> {
+    let file = open_identity_file(path, owner_uid)?;
+    let metadata = file.metadata()?;
+    if metadata.nlink() == 1 {
+        return Ok((file, false));
+    }
+    // A completed hard-link commit can have exactly one leftover temp link.
+    // Any other hard-link count remains a fail-closed identity error.
+    if metadata.nlink() != 2 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+
+    let prefix = temporary_prefix(path)?;
+    let mut temporary_link = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".tmp") {
+            continue;
+        }
+
+        let candidate = entry.path();
+        let candidate_metadata = match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let matches_interrupted_link = candidate_metadata.is_file()
+            && candidate_metadata.mode() & 0o777 == 0o600
+            && candidate_metadata.uid() == owner_uid
+            && candidate_metadata.dev() == metadata.dev()
+            && candidate_metadata.ino() == metadata.ino()
+            && candidate_metadata.nlink() == 2;
+        if matches_interrupted_link && temporary_link.is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if matches_interrupted_link {
+            temporary_link = Some(candidate);
+        }
+    }
+
+    let Some(temporary_link) = temporary_link else {
+        // Another concurrent opener may have removed the temporary name after
+        // our first metadata read but before the directory scan.
+        let current = open_identity_file(path, owner_uid)?;
+        let current_metadata = current.metadata()?;
+        if current_metadata.dev() == metadata.dev()
+            && current_metadata.ino() == metadata.ino()
+            && current_metadata.nlink() == 1
+        {
+            return Ok((current, false));
+        }
+        return Err(io::ErrorKind::PermissionDenied.into());
+    };
+
+    if let Err(error) = fs::remove_file(temporary_link)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+
+    let current = open_identity_file(path, owner_uid)?;
+    let current_metadata = current.metadata()?;
+    if current_metadata.dev() != metadata.dev()
+        || current_metadata.ino() != metadata.ino()
+        || current_metadata.nlink() != 1
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok((current, true))
+}
+
 fn load_or_create(path: &Path) -> io::Result<Ed25519KeyPair> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let meta = dir.symlink_metadata()?;
     if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    let mut directory_changed = false;
     if !path.try_exists()? {
         let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| io::ErrorKind::Other)?;
-        let tmp = dir.join(uuid::Uuid::new_v4().to_string());
+        let prefix = temporary_prefix(path)?;
+        let tmp = dir.join(format!("{}{uuid}.tmp", prefix, uuid = uuid::Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        let result = file
-            .write_all(doc.as_ref())
-            .and_then(|_| file.sync_all())
-            .and_then(|_| fs::hard_link(&tmp, path));
-        fs::remove_file(tmp)?;
-        if let Err(e) = result
-            && e.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(e);
+        let write_result = file.write_all(doc.as_ref()).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
         }
+
+        let linked = match fs::hard_link(&tmp, path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(error);
+            }
+        };
+        let cleanup_result = fs::remove_file(&tmp);
+        directory_changed = linked;
+        if let Err(error) = cleanup_result
+            && error.kind() != io::ErrorKind::NotFound
+            && !linked
+        {
+            return Err(error);
+        }
+    }
+    let (file, recovered_interrupted_link) = open_single_link_identity(dir, path, meta.uid())?;
+    if directory_changed || recovered_interrupted_link {
         fs::File::open(dir)?.sync_all()?;
     }
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let m = f.metadata()?;
-    if !m.is_file() || m.mode() & 0o777 != 0o600 || m.uid() != meta.uid() || m.nlink() != 1 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
     let mut buf = Vec::new();
-    f.take(256).read_to_end(&mut buf)?;
+    file.take(256).read_to_end(&mut buf)?;
     Ed25519KeyPair::from_pkcs8(&buf).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 use super::SoyuzClient;
@@ -143,15 +254,7 @@ impl Identity {
 }
 impl SoyuzClient {
     pub fn signed(origin: url::Url, identity: Identity) -> Result<Self, Error> {
-        if origin.scheme() != "https"
-            || origin.path() != "/"
-            || !origin.username().is_empty()
-            || origin.password().is_some()
-            || origin.query().is_some()
-            || origin.fragment().is_some()
-        {
-            return Err(Error::InvalidConfiguration);
-        }
+        validate_origin(&origin)?;
         Ok(Self {
             origin,
             client: reqwest::Client::builder()
@@ -189,6 +292,20 @@ impl SoyuzClient {
             _ => Err(Error::Protocol),
         }
     }
+}
+
+pub fn validate_origin(origin: &url::Url) -> Result<(), Error> {
+    if origin.scheme() != "https"
+        || origin.host_str().is_none()
+        || !matches!(origin.path(), "" | "/")
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    Ok(())
 }
 
 #[test]
@@ -253,5 +370,154 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_or_create(&path).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovers_key_after_link_before_temporary_unlink() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("identity");
+        let temporary = dir.join(format!(".identity.fleet-{}.tmp", uuid::Uuid::new_v4()));
+        let document = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let expected = Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .unwrap();
+        file.write_all(document.as_ref()).unwrap();
+        file.sync_all().unwrap();
+        std::fs::hard_link(&temporary, &path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().nlink(), 2);
+
+        let recovered = load_or_create(&path).expect("interrupted key creation should recover");
+
+        assert_eq!(
+            recovered.public_key().as_ref(),
+            expected.public_key().as_ref()
+        );
+        assert!(!temporary.exists());
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_identity_open_keeps_one_committed_key() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("identity");
+        let barrier = Arc::new(Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Identity::open(&path, WorkerId::parse("fleet-node").unwrap(), 1)
+                        .unwrap()
+                        .public_key()
+                })
+            })
+            .collect();
+        let public_keys: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("identity open thread should succeed"))
+            .collect();
+        assert!(public_keys.iter().all(|key| key == &public_keys[0]));
+
+        let committed_bytes = std::fs::read(&path).unwrap();
+        let existing = Identity::open(&path, WorkerId::parse("fleet-node").unwrap(), 1).unwrap();
+        assert_eq!(existing.public_key(), public_keys[0]);
+        assert_eq!(std::fs::read(&path).unwrap(), committed_bytes);
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+        assert_eq!(metadata.uid(), std::fs::metadata(&dir).unwrap().uid());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_unrecognized_hard_link_instead_of_repairing_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("identity");
+        load_or_create(&path).unwrap();
+        let unrelated_link = dir.join("unrecognized-hard-link");
+        std::fs::hard_link(&path, &unrelated_link).unwrap();
+
+        assert!(load_or_create(&path).is_err());
+        assert!(unrelated_link.exists());
+        assert_eq!(std::fs::metadata(&path).unwrap().nlink(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_symlinked_identity_without_following_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let committed = dir.join("committed");
+        load_or_create(&committed).unwrap();
+        let symlink = dir.join("identity");
+        std::os::unix::fs::symlink(&committed, &symlink).unwrap();
+
+        assert!(load_or_create(&symlink).is_err());
+        assert!(symlink.symlink_metadata().unwrap().file_type().is_symlink());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn signed_client_accepts_bare_and_slash_origins() {
+        for raw in ["https://soyuz.example", "https://soyuz.example/"] {
+            let origin = url::Url::parse(raw).unwrap();
+            assert_eq!(origin.path(), "/");
+            let identity = Identity {
+                key: Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap(),
+                node: WorkerId::parse("node1").unwrap(),
+                generation: 1,
+            };
+            assert!(SoyuzClient::signed(origin, identity).is_ok(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn signed_client_rejects_urls_that_are_not_https_origins() {
+        for raw in [
+            "http://soyuz.example/",
+            "https://soyuz.example/api",
+            "https://user@soyuz.example/",
+            "https://user:secret@soyuz.example/",
+            "https://soyuz.example/?mode=1",
+            "https://soyuz.example/#fleet",
+        ] {
+            let origin = url::Url::parse(raw).unwrap();
+            let identity = Identity {
+                key: Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap(),
+                node: WorkerId::parse("node1").unwrap(),
+                generation: 1,
+            };
+            assert!(
+                matches!(
+                    SoyuzClient::signed(origin, identity),
+                    Err(Error::InvalidConfiguration)
+                ),
+                "{raw}"
+            );
+        }
     }
 }
