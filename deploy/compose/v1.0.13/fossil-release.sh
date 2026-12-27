@@ -386,8 +386,9 @@ pull_bundle_images() {
 }
 
 check_local_candidate() {
-  local bundle="$1" runtime_pin worker_pin runtime_actual worker_platform
-  [[ "$(cat "$bundle/release.version")" == 1.0.12 ]] || fail "local candidate mode is restricted to v1.0.12"
+  local bundle="$1" release_status runtime_pin worker_pin runtime_actual worker_platform
+  release_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["releaseStatus"])' "$bundle/bundle.lock.json")"
+  [[ "$release_status" == candidate_local_arm64 ]] || fail "--local-candidate requires releaseStatus candidate_local_arm64"
   runtime_pin="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["releaseStatus"] == "candidate_local_arm64"; print(d["images"]["runtime"]["reference"])' "$bundle/bundle.lock.json")"
   [[ "$runtime_pin" =~ ^sha256:[a-f0-9]{64}$ ]] || fail "invalid local runtime pin"
   [[ "$(engine_platform)" == linux/arm64 ]] || fail "local candidate requires Linux ARM64"

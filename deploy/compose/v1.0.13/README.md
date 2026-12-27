@@ -38,3 +38,9 @@ manual GitHub Actions release workflow is disabled by default and requires a
 separate explicit `publish_release` confirmation after merge. It will attest
 the installer, manifest and archive and publish the signed assets. Do not
 infer a signature or official release from the checked-in digest or checksum.
+
+The unqualified candidate requires a unique Compose project name and an unused
+loopback port. The default `rusty-fossil` project name is rejected so candidate
+preflight cannot overlap an existing installation; use the isolated names in
+the physical-host handoff. Qualified release installs follow their own status
+and project checks.

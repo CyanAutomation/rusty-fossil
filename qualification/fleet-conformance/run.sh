@@ -94,6 +94,7 @@ for attempt in $(seq 1 20); do
   [[ "$attempt" != 20 ]] || { echo 'Could not locate the local Wrangler process for CPU accounting' >&2; exit 1; }
   sleep 1
 done
+[[ "$worker_node_pid" =~ ^[1-9][0-9]*$ ]] || { echo 'worker_node_pid is empty or invalid; refusing CPU accounting' >&2; exit 1; }
 worker_cpu_before="$(awk '{print $14 + $15}' "/proc/$worker_node_pid/stat")"
 cd "$root"
 "${CARGO:-$HOME/.cargo/bin/cargo}" run --locked -p fossil-soyuz --features conformance-test --example fleet_conformance

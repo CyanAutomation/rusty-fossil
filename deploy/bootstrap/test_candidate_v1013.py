@@ -54,6 +54,33 @@ class CandidateV1013Tests(unittest.TestCase):
         self.assertEqual(lock["execution"]["enabled"], False)
         self.assertEqual(lock["execution"]["queueIntake"], "paused")
 
+    def test_qualification_candidate_requires_unique_project_name_with_clear_message(self):
+        sha = hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            args = ["bootstrap", "--version", VERSION, "--manifest-sha256", sha,
+                    "--manifest-file", str(MANIFEST), "--archive-file", str(ARCHIVE),
+                    "--data-dir", str(root / "data"),
+                    "--soyuz-endpoint", "https://soyuz.example.invalid", "--worker-id", "fixture-node",
+                    "--transport", "managed-fleet", "--fleet-generation", "1",
+                    "--dry-run", "--allow-candidate"]
+            with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "candidate qualification requires a unique Compose project name"):
+                    bootstrap["main"]()
+
+    def test_local_candidate_mode_rejects_nonlocal_candidate_manifest(self):
+        result = subprocess.run(
+            ["bash", str(BUNDLE / "fossil-release.sh"), "install", "--local-candidate", "--allow-candidate"],
+            env={**os.environ, "HOME": "/tmp/rf-v1013-local-candidate-test"},
+            text=True, capture_output=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--local-candidate requires releaseStatus candidate_local_arm64", result.stderr)
+
+    def test_conformance_cpu_accounting_validates_worker_pid_before_proc_access(self):
+        script = (ROOT / "qualification/fleet-conformance/run.sh").read_text(encoding="utf-8")
+        self.assertIn('[[ "$worker_node_pid" =~ ^[1-9][0-9]*$ ]] ||', script)
+        self.assertIn("refusing CPU accounting", script)
+
     def test_stock_pi_compose_has_host_side_ca_source_and_matching_broker_key_mount(self):
         pi = (BUNDLE / "compose.pi.yaml").read_text(encoding="utf-8")
         self.assertIn("FOSSIL_SUPERVISOR_GATEWAY_CA_FILE: ${FOSSIL_PI_HOST_ROOT", pi)

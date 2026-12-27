@@ -402,7 +402,7 @@ def main():
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", args.project_name):
         fail("invalid Compose project name")
     if args.version in ("1.0.10", "1.0.11", "1.0.12", "1.0.13") and args.project_name == "rusty-fossil":
-        fail("local candidate requires a unique project name")
+        fail("candidate qualification requires a unique Compose project name")
     if not 1024 <= args.host_port <= 65535:
         fail("host port must be between 1024 and 65535")
     if not args.data_dir.is_absolute() or args.data_dir.is_symlink():
