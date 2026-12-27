@@ -34,9 +34,9 @@ Candidate artifact digests at this revision:
 
 | Artifact | SHA-256 |
 | --- | --- |
-| `install-rusty-fossil.sh` | `884bf63813b4f18eb5429918d46cc419b3ad722a89c7c28aaf062f954609dc00` |
-| `rusty-fossil-release-manifest-v1.0.13.json` | `ce6baff77ac9bbe671cb93de76636acc9bdf91982d4bb4a9c6b83f6ed2f4749b` |
-| `rusty-fossil-compose-v1.0.13.tar.gz` | `d6a1d232954512cfd3643a7aa3b7c3763805e96440a817b608236b4a3039cbb4` |
+| `install-rusty-fossil.sh` | `6581d6f17902dfe73699310068bf568154f6614160f40358fff7b752f1c4d7aa` |
+| `rusty-fossil-release-manifest-v1.0.13.json` | `50c38ec71ab45d5ed6b71793b3e8b3a4abc3998a05047ae93eea535da92cfcb2` |
+| `rusty-fossil-compose-v1.0.13.tar.gz` | `7144a7ee0d958a1f3c2203697a59ebfcab605d59dd6984bc80e326b40e4bd95b` |
 
 These are unsigned candidate hashes, not signatures or official release
 identities. Compare them again to the attested assets after the separately
