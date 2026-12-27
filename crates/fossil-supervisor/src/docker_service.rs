@@ -1157,7 +1157,11 @@ impl DockerSupervisor {
                 return self.stop_and_finalize(launch, "timeout").await;
             }
 
-            match self.soyuz.get_run(launch.run_id).await {
+            match self
+                .soyuz
+                .get_fenced_run(launch.run_id, &launch.worker_id, launch.claim_callback_id)
+                .await
+            {
                 Ok(canonical)
                     if canonical.worker_id.as_ref() == Some(&launch.worker_id)
                         && canonical.claim_callback_id == Some(launch.claim_callback_id)
@@ -2163,7 +2167,7 @@ impl ExecutionSupervisor for DockerSupervisor {
         }
         let canonical = self
             .soyuz
-            .get_run(run_id)
+            .get_fenced_run(run_id, &launch.worker_id, launch.claim_callback_id)
             .await
             .map_err(|_| SupervisorError::SoyuzUnavailable)?;
         if canonical.worker_id.as_ref() != Some(&launch.worker_id)

@@ -1,0 +1,9 @@
+# Applied only to the frozen v1.0.7 bundle after synthetic completion.
+services:
+  rusty-fossil:
+    environment:
+      RUSTY_FOSSIL_ENV: development
+      SOYUZ_API_ORIGIN: http://127.0.0.1:18088
+  fossil-supervisord:
+    environment:
+      SOYUZ_API_ORIGIN: http://127.0.0.1:18088

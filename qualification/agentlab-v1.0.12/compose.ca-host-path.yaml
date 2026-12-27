@@ -1,0 +1,17 @@
+# Proposed correction for a separately approved qualification attempt.
+# Docker resolves sibling worker bind sources on the host. Keep the supervisor
+# CA path identical to the host path used to create the worker mount.
+services:
+  fossil-supervisord:
+    environment:
+      FOSSIL_SUPERVISOR_GATEWAY_CA_FILE: ${FOSSIL_PI_HOST_ROOT:?Set the isolated absolute Pi host root}/gateway-ca.pem
+    volumes:
+      - type: bind
+        source: ${FOSSIL_PI_HOST_ROOT:?Set the isolated absolute Pi host root}/gateway-ca.pem
+        target: ${FOSSIL_PI_HOST_ROOT:?Set the isolated absolute Pi host root}/gateway-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+  fossil-gateway-broker:
+    environment:
+      FOSSIL_GATEWAY_SIGNING_KEY_FILE: /run/secrets/fossil_gateway_broker_signing_key

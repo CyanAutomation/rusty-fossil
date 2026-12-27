@@ -47,6 +47,31 @@ fn client_config(server: &MockServer, timeout: Duration) -> SoyuzClientConfig {
 }
 
 #[tokio::test]
+async fn canonical_reconciliation_reads_with_the_current_claim_fence() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/worker/runs/{RUN_ID}")))
+        .and(header("x-soyuz-worker-id", WORKER_ID))
+        .and(header("x-soyuz-claim-callback-id", CLAIM_ID))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "runId": RUN_ID, "displayId": "soyuz-213", "status": "claimed",
+                "workerId": WORKER_ID, "claimCallbackId": CLAIM_ID,
+                "updatedAt": "2026-10-02T12:00:01.000Z", "operationalHealth": "unknown"
+            },
+            "requestId": "request-1"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = SoyuzClient::new(client_config(&server, Duration::from_secs(1))).unwrap();
+    client
+        .reconcile_claim(run_id(), worker_id(), claim_id())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 // Soyuz requirements: AUTH-REST-01 and WORKER-READ-01.
 async fn worker_read_deserializes_canonical_and_display_ids_and_cancellation() {
     let server = MockServer::start().await;

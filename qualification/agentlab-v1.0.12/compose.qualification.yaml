@@ -1,0 +1,73 @@
+# Overlay for a separately approved, disposable Agentlab qualification only.
+# Apply with the frozen v1.0.12 compose.yaml, compose.networks.yaml,
+# compose.pi.yaml and compose.testacoda-v4.yaml. Never apply to a shared project.
+services:
+  fake-soyuz:
+    image: ${RF_FAKE_SOYUZ_IMAGE:?Set the pinned local fake Soyuz image}
+    pull_policy: never
+    user: "${RUSTY_FOSSIL_UID:?}:${RUSTY_FOSSIL_GID:?}"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      RF_FAKE_SOYUZ_LISTEN: 0.0.0.0:8080
+      RF_FAKE_PORTFOLIO_V4: "1"
+      RF_FAKE_BASE_SHA: ${RF_FIXTURE_BASE:?}
+    command: ["${RF_FIXTURE_RUN_ID:?}", /run/secrets/soyuz_worker_api_token, /audit]
+    secrets: [soyuz_worker_api_token]
+    volumes:
+      - type: bind
+        source: ${RF_FIXTURE_AUDIT_DIR:?}
+        target: /audit
+        bind:
+          create_host_path: false
+    networks: [fake_internal]
+    restart: "no"
+
+  rusty-fossil:
+    environment:
+      RUSTY_FOSSIL_ENV: development
+      SOYUZ_API_ORIGIN: http://127.0.0.1:18088
+    networks: [controller_internal, controller_egress, fake_internal]
+    depends_on: [fake-soyuz]
+
+  fossil-supervisord:
+    environment:
+      SOYUZ_API_ORIGIN: http://127.0.0.1:18088
+    networks: [supervisor_egress, fake_internal]
+    depends_on: [fake-soyuz]
+
+  controller-soyuz-relay:
+    image: ${RF_FAKE_SOYUZ_IMAGE:?Set the pinned local fake Soyuz image}
+    pull_policy: never
+    network_mode: service:rusty-fossil
+    depends_on: [rusty-fossil, fake-soyuz]
+    command: [relay]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+
+  supervisor-soyuz-relay:
+    image: ${RF_FAKE_SOYUZ_IMAGE:?Set the pinned local fake Soyuz image}
+    pull_policy: never
+    network_mode: service:fossil-supervisord
+    depends_on: [fossil-supervisord, fake-soyuz]
+    command: [relay]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+
+networks:
+  fake_internal:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
+    ipam:
+      config:
+        - subnet: ${RF_FAKE_SUBNET:?}

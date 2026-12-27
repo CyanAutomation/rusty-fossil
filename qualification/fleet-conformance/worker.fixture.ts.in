@@ -1,0 +1,67 @@
+// Copied into a temporary Soyuz checkout by run.sh. Never deploy this fixture.
+import soyuz from "./index";
+import { handleRequest } from "./request-routing";
+import { handleFleetDashboardRequest } from "./api/fleet-registry";
+import { reconcileAdmissions } from "./queue/reconcile";
+import type { Env } from "./env";
+
+type FixtureEnv = Env & { RF_FIXTURE_CONTROL: string };
+
+export default {
+  async fetch(request: Request, env: FixtureEnv, context: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (env.SOYUZ_ENVIRONMENT !== "development") return new Response(null, { status: 403 });
+    if (!url.pathname.startsWith("/__rf/")) return handleRequest(request, env, context);
+    if (!["127.0.0.1", "localhost"].includes(url.hostname)
+      || !env.RF_FIXTURE_CONTROL
+      || request.headers.get("x-rf-fixture-control") !== env.RF_FIXTURE_CONTROL) {
+      return new Response(null, { status: 403 });
+    }
+    const node = /^\/__rf\/operator\/([a-zA-Z0-9_-]{1,64})$/.exec(url.pathname);
+    if (node && request.method === "POST") {
+      const target = new URL(`/dashboard/api/fleet/nodes/${node[1]}/actions`, url);
+      const response = await handleFleetDashboardRequest(request, env, target, crypto.randomUUID(), {
+        githubUserId: "1", githubLogin: "local-conformance-fixture",
+      });
+      return response ?? new Response(null, { status: 404 });
+    }
+    if (url.pathname === "/__rf/submit" && request.method === "POST") {
+      return handleRequest(new Request(new URL("/v1/runs", url), {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.CLIENT_API_TOKEN}`,
+          "content-type": "application/json",
+          "idempotency-key": crypto.randomUUID(),
+        },
+        body: await request.text(),
+      }), env, context);
+    }
+    const receipt = /^\/__rf\/receipt\/([0-9a-f-]{36})$/.exec(url.pathname);
+    if (receipt && request.method === "GET") {
+      const row = await env.DB.prepare("SELECT run_id FROM run_intake_receipts WHERE run_id = ?")
+        .bind(receipt[1]).first();
+      const events = await env.DB.prepare(
+        "SELECT type, COUNT(*) AS count FROM run_events WHERE run_id = ? GROUP BY type",
+      ).bind(receipt[1]).all();
+      return Response.json({ received: Boolean(row), events: events.results });
+    }
+    const expire = /^\/__rf\/expire-rotation\/([a-zA-Z0-9_-]{1,64})$/.exec(url.pathname);
+    if (expire && request.method === "POST") {
+      await env.DB.prepare("UPDATE fleet_rotation_requests SET created_at = 1, expires_at = 2 WHERE node_id = ?")
+        .bind(expire[1]).run();
+      return Response.json({ expired: true });
+    }
+    const expireClaim = /^\/__rf\/expire-claim\/([0-9a-f-]{36})$/.exec(url.pathname);
+    if (expireClaim && request.method === "POST") {
+      await env.DB.prepare("UPDATE runs SET claim_expires_at = ? WHERE id = ? AND status = 'claimed'")
+        .bind(new Date(Date.now() - 1000).toISOString(), expireClaim[1]).run();
+      return Response.json({ expired: true });
+    }
+    if (url.pathname === "/__rf/reconcile" && request.method === "POST") {
+      await reconcileAdmissions(env);
+      return Response.json({ reconciled: true });
+    }
+    return new Response(null, { status: 404 });
+  },
+  queue: soyuz.queue,
+};

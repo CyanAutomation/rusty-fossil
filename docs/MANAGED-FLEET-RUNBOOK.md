@@ -62,13 +62,45 @@ The key is written with mode `0600`; its parent directory must be `0700` and own
 
 Only the heartbeat state `enabled` admits a new claim. Heartbeats default to 60 seconds and are bounded to 15–300 seconds. Paused, draining, pending, rejected, revoked, or failed-heartbeat states do not open new claim requests. Soyuz remains authoritative for existing reservations, callback authorization, cancellation, and execution-gate checks. Keep server-side stale-generation and revoked-key rejection enabled; a successful local heartbeat is not an execution proof.
 
-## Soyuz fleet lifecycle client parity
+## Staged identity rotation and signed lifecycle
 
-Read-only review of Soyuz PR [#197](https://github.com/CyanAutomation/soyuz/pull/197) at head `b176755cf6a8fed51e3d6aec4bde0da54558d2dd` found these contract edges. Its signed enrollment request is `POST /v1/worker/fleet/enroll` with `{ "publicKey": "<lowercase raw Ed25519 hex>" }`; the existing `enroll` command sends this proof and requires a returned `data.state`. Operator approval and enablement remain separate. Its heartbeat request requires `{ "active": 0|1, "capabilities": ["task:patch"|"task:inspect", ...] }` and may include `softwareVersion` and `architecture`. Rusty-Fossil currently sends only `active`; the client needs an explicit, locally trusted capability policy before it can satisfy this server request. Do not derive capabilities from a Queue envelope or an assignment.
+The pinned Soyuz #197 merge is `e6daaf795155542f81176ac816e599db070e16bf`.
+Enrollment and rotation proofs require a UUID `idempotency-key` covered by the
+fleet signature. Run reads and lifecycle callbacks require the exact worker
+and claim fence in signed headers. The Rust client supplies those headers for
+reconciliation, execution-gate checks, callbacks, and supervisor monitoring.
+Heartbeat sends the locally reported active count. Soyuz remains authoritative
+for the capabilities approved by its operator.
 
-At the reviewed Soyuz PR head, heartbeat success returns `accepted`, `recorded`, and `lastHeartbeatAt`, but omits `data.state` on both the durable-write and throttled-read paths. Rusty-Fossil's parser strictly requires a recognized `data.state`; HTTP 200 alone therefore cannot enable claims. The server owner has been asked to include the authoritative state on both paths. Keep fail-closed parsing until that server change is present and tested.
+Stage a new identity on the same node using the private identity directory.
 
-Soyuz PR #197 also adds signed `POST /v1/worker/fleet/rotate-request` with `{ "publicKey": "<next-generation lowercase raw Ed25519 hex>" }`; final rotation is a separate exact-fingerprint operator action and returns the node paused at the new generation. Rusty-Fossil has no staged next-generation identity or rotation-request client method yet. A follow-up client contract should add a per-node identity staging API, a signed rotation proof at the proposed generation, and tests for wrong key/generation, expired proof, and strict paused-state result. No enrollment, heartbeat, or rotation is sent to deployed Soyuz by this code-only work.
+```sh
+rusty-fossil stage-rotation --origin "$SOYUZ_API_ORIGIN" \
+  --worker-id "$SOYUZ_WORKER_ID" --directory /var/lib/rusty-fossil/fleet-identity \
+  --current-generation "$SOYUZ_FLEET_GENERATION"
+```
+
+The current key must already exist. The command creates or reopens only the
+next generation, rejects a reused key, and submits a signed proof. It prints
+the public fingerprint and proof expiry. It does not enable the node, rotate
+the registry, or switch the running services. Use the same service UID and
+private directory as the current identity. Keep private key bytes out of logs.
+
+Drain the node and reconcile all active reservations, then pause it. An
+operator must compare the exact staged fingerprint and approve rotation
+before its proof expires. Rotation leaves the node paused. Stop both services,
+switch both to the new file and generation, verify the new signed heartbeat,
+and obtain separate enablement. Retain the retired key securely for audit
+according to the operator's retention policy. Never re-enable it as a
+rollback. If reverting an identity, stage and approve a fresh higher
+generation. A binary rollback also requires state-format compatibility.
+
+The [signed conformance harness](../qualification/fleet-conformance/README.md)
+exercises the Rust client against the actual pinned Soyuz Worker, local D1
+and local Queue. It verifies replay and tamper rejection, two reservations,
+lease expiry and readmission, idempotent completion, drain, revocation and
+forward identity rollback. It does not launch Docker workers or qualify
+physical hosts. Production enrollment and rotation remain operator actions.
 
 ## Durable retry and recovery
 
@@ -84,10 +116,10 @@ On restart, follow these checks:
 
 For `managed_claim_manual_reconciliation_required`, stop the service and take a read-only copy of the SQLite database and the matching node identity file. Inspect only the request and hold metadata with `SELECT request_id, state, hold_reason, created_at_ms, updated_at_ms FROM managed_claim_outbox WHERE singleton = 1;`. Have the Soyuz operator reconcile that exact request ID against canonical owner, assignment, lease, start, and cancellation state. Keep the row held while any part is ambiguous. There is no supported in-place unhold command: do not delete or edit the row, clear a reservation, rotate the identity, or switch transports. Resume only after an independently reviewed repair can restore the exact authorized assignment and local state from verified evidence; otherwise leave the node stopped and escalate. `/ready` remains unready until that repair is complete.
 
-Migration from local SQLite schema v8 through v9 to v10 runs automatically at startup and adds only local managed-claim outbox support and its held state. No Soyuz D1 migration is added or reapplied; Soyuz 0013/0014 are already applied. Schema migration is forward-only: an older v9 binary rejects a v10 database. For rollback, keep the v10-capable binary with managed mode disabled, or restore the verified pre-migration database backup before starting an older binary. Never restore an identity from another node or generation.
+Migration from local SQLite schema v8 through v9 to v10 runs automatically at startup and adds only local managed-claim outbox support and its held state. No Soyuz D1 migration is added or reapplied; Soyuz 0013–0015 are already applied. Schema migration is forward-only: an older v9 binary rejects a v10 database. For rollback, keep the v10-capable binary with managed mode disabled, or restore the verified pre-migration database backup before starting an older binary. Never restore an identity from another node or generation.
 
 ## Offline qualification and remaining gates
 
-The Rust tests use signed-request v1 golden vectors plus a local bearer-authenticated Soyuz lifecycle simulator and in-process managed-assignment fakes. They cover assignment body/hash validation, stable request IDs after lost replies and restart, two independent identities and state stores, race/replay protection, held-state restart behavior, bounded persistence retry backoff, and no second claim or `/started` callback. The two-node and lost-reply scenarios are mock managed transport tests, not signed Soyuz assignment HTTPS end-to-end tests. These tests do not exercise Soyuz D1, signed HTTPS against the deployed server, Cloudflare Queue, Docker, live inference, a real worker, or physical hosts.
+The Rust tests use signed-request v1 golden vectors plus a local bearer-authenticated Soyuz lifecycle simulator and in-process managed-assignment fakes. They cover assignment body/hash validation, stable request IDs after lost replies and restart, two independent identities and state stores, race/replay protection, held-state restart behavior, bounded persistence retry backoff, and no second claim or `/started` callback. The separate signed conformance harness runs the Rust client against the pinned actual Soyuz Worker over loopback HTTPS with local D1 and Queue bindings. It exercises the signed API contract, including rotation and expiry. Neither suite proves a deployed server, Cloudflare Queue, live inference, Docker worker launch or physical hosts.
 
 After a separate approval, use an isolated nonproduction Soyuz environment and follow the two-host steps in [Fleet qualification](FLEET-QUALIFICATION.md). Before any install, verify current Rust/Soyuz source SHAs, new signed runtime and worker release digests, architecture, UTC clock synchronization, key approval and generation rotation. Exercise pause, drain, revoke, stale generation, expiry, restart, cancellation, uncertain `/started`, and no-duplicate-launch behavior with a bounded synthetic task. Capture only redacted identifiers and state transitions. Do not use production Queue, credentials, inference, publication, or repository writes in that qualification.
