@@ -10,8 +10,8 @@ and its compatible worker pin.
 ## Proposed change
 
 - Repository `CyanAutomation/testacoda`, ref `main`, PR mode, patch mode.
-- Base `5b38c8c012db19d0e5b8056914610b6653858df8`, README blob
-  `c1b22d2dd4fc06686133a881a655534d97cd2dc8`, verified 26 December 2026.
+- Refreshed 27 December 2026 base `9200507a83857756d7474dc7a6abc204da79f77d`, README blob
+  `c1b22d2dd4fc06686133a881a655534d97cd2dc8`, verified 27 December 2026.
 - In the Portfolio backup section, link the opening
   `portfolio-backup/index.html` reference as
   `[portfolio-backup/index.html](portfolio-backup/index.html)`. Preserve every
@@ -44,7 +44,7 @@ canonical UUIDv7 from Soyuz. The example is deliberately unusable.
 {
   "schemaVersion": 2,
   "runId": "<approved canonical UUIDv7>",
-  "commit": "5b38c8c012db19d0e5b8056914610b6653858df8",
+  "commit": "9200507a83857756d7474dc7a6abc204da79f77d",
   "readmeBlob": "c1b22d2dd4fc06686133a881a655534d97cd2dc8"
 }
 ```

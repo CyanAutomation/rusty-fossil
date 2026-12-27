@@ -204,10 +204,35 @@ impl SoyuzClient {
         &self,
         path: String,
         body: &B,
+        worker_id: &WorkerId,
+        claim_callback_id: Option<ClaimCallbackId>,
     ) -> Result<OperationReceipt, SoyuzClientError> {
-        let request = self.request(Method::POST, &path).json(body);
+        let request = match claim_callback_id {
+            Some(claim) => self.fenced_request(Method::POST, &path, worker_id, claim),
+            None => self.request(Method::POST, &path),
+        }
+        .json(body);
         let (_data, request_id): (Value, String) = self.send(request).await?;
         Ok(OperationReceipt { request_id })
+    }
+
+    async fn read_fenced_run(
+        &self,
+        run_id: RunId,
+        worker_id: &WorkerId,
+        claim_callback_id: ClaimCallbackId,
+    ) -> Result<SoyuzRunRead, SoyuzClientError> {
+        let request = self.fenced_request(
+            Method::GET,
+            &Self::run_path(run_id, ""),
+            worker_id,
+            claim_callback_id,
+        );
+        let (run, _): (SoyuzRunRead, String) = self.send(request).await?;
+        if run.run_id != run_id {
+            return Err(SoyuzClientError::Protocol);
+        }
+        Ok(run)
     }
 
     pub async fn reconcile_started(
@@ -217,7 +242,9 @@ impl SoyuzClient {
         worker_id: WorkerId,
         claim_callback_id: ClaimCallbackId,
     ) -> Result<StartedAuthorization, SoyuzClientError> {
-        let run = self.get_run(run_id).await?;
+        let run = self
+            .read_fenced_run(run_id, &worker_id, claim_callback_id)
+            .await?;
         if run.status != SoyuzRunStatus::Running
             || run.cancellation_requested()
             || run.worker_id.as_ref() != Some(&worker_id)
@@ -240,7 +267,9 @@ impl SoyuzClient {
         worker_id: WorkerId,
         callback_id: ClaimCallbackId,
     ) -> Result<ClaimAuthorization, SoyuzClientError> {
-        let run = self.get_run(run_id).await?;
+        let run = self
+            .read_fenced_run(run_id, &worker_id, callback_id)
+            .await?;
         if run.status != SoyuzRunStatus::Claimed
             || run.cancellation_requested()
             || run.worker_id.as_ref() != Some(&worker_id)
@@ -262,7 +291,13 @@ impl SoyuzClient {
         &self,
         authorization: &StartedAuthorization,
     ) -> Result<ExecutionGateAuthorization, SoyuzClientError> {
-        let run = self.get_run(authorization.run_id()).await?;
+        let run = self
+            .read_fenced_run(
+                authorization.run_id(),
+                authorization.worker_id(),
+                authorization.claim_callback_id(),
+            )
+            .await?;
         if run.status != SoyuzRunStatus::Running
             || run.cancellation_requested()
             || run.worker_id.as_ref() != Some(authorization.worker_id())
@@ -1048,6 +1083,14 @@ impl CancelledCallback {
 #[async_trait]
 pub trait SoyuzApi: Send + Sync {
     async fn get_run(&self, run_id: RunId) -> Result<SoyuzRunRead, SoyuzClientError>;
+    async fn get_fenced_run(
+        &self,
+        run_id: RunId,
+        _worker_id: &WorkerId,
+        _claim_callback_id: ClaimCallbackId,
+    ) -> Result<SoyuzRunRead, SoyuzClientError> {
+        self.get_run(run_id).await
+    }
     async fn reconcile_claim(
         &self,
         run_id: RunId,
@@ -1125,6 +1168,16 @@ pub trait ManagedFleetAssignmentApi: Send + Sync {
 
 #[async_trait]
 impl SoyuzApi for SoyuzClient {
+    async fn get_fenced_run(
+        &self,
+        run_id: RunId,
+        worker_id: &WorkerId,
+        claim_callback_id: ClaimCallbackId,
+    ) -> Result<SoyuzRunRead, SoyuzClientError> {
+        self.read_fenced_run(run_id, worker_id, claim_callback_id)
+            .await
+    }
+
     async fn get_run(&self, run_id: RunId) -> Result<SoyuzRunRead, SoyuzClientError> {
         let path = Self::run_path(run_id, "");
         let request = self.request(Method::GET, &path);
@@ -1167,7 +1220,8 @@ impl SoyuzApi for SoyuzClient {
         request: WorkerClaimRequest,
     ) -> Result<ClaimAuthorization, SoyuzClientError> {
         let path = Self::run_path(request.run_id, "/claim");
-        self.operation(path, &request.body()?).await?;
+        self.operation(path, &request.body()?, &request.worker_id, None)
+            .await?;
         Ok(ClaimAuthorization {
             run_id: request.run_id,
             callback_id: request.callback_id,
@@ -1201,8 +1255,13 @@ impl SoyuzApi for SoyuzClient {
         };
         let (_data, _request_id): (Value, String) = self
             .send(
-                self.request(Method::POST, &Self::run_path(request.run_id, "/started"))
-                    .json(&body),
+                self.fenced_request(
+                    Method::POST,
+                    &Self::run_path(request.run_id, "/started"),
+                    &request.worker_id,
+                    claim_callback_id,
+                )
+                .json(&body),
             )
             .await?;
         Ok(StartedAuthorization {
@@ -1219,8 +1278,13 @@ impl SoyuzApi for SoyuzClient {
         event: OperationalEvent,
     ) -> Result<CallbackDeliveryAuthorization, SoyuzClientError> {
         let body = event.body()?;
-        self.operation(Self::run_path(event.run_id, "/events"), &body)
-            .await?;
+        self.operation(
+            Self::run_path(event.run_id, "/events"),
+            &body,
+            &event.worker_id,
+            event.claim_callback_id,
+        )
+        .await?;
         Ok(callback_authorization(
             event.run_id,
             event.event_id,
@@ -1244,8 +1308,13 @@ impl SoyuzApi for SoyuzClient {
         callback: CompletedCallback,
     ) -> Result<CallbackDeliveryAuthorization, SoyuzClientError> {
         let body = callback.body()?;
-        self.operation(Self::run_path(callback.run_id, "/completed"), &body)
-            .await?;
+        self.operation(
+            Self::run_path(callback.run_id, "/completed"),
+            &body,
+            &callback.worker_id,
+            callback.claim_callback_id,
+        )
+        .await?;
         Ok(callback_authorization(
             callback.run_id,
             callback.callback_id,
@@ -1258,8 +1327,13 @@ impl SoyuzApi for SoyuzClient {
         callback: FailedCallback,
     ) -> Result<CallbackDeliveryAuthorization, SoyuzClientError> {
         let body = callback.body()?;
-        self.operation(Self::run_path(callback.run_id, "/failed"), &body)
-            .await?;
+        self.operation(
+            Self::run_path(callback.run_id, "/failed"),
+            &body,
+            &callback.worker_id,
+            callback.claim_callback_id,
+        )
+        .await?;
         Ok(callback_authorization(
             callback.run_id,
             callback.callback_id,
@@ -1272,8 +1346,13 @@ impl SoyuzApi for SoyuzClient {
         callback: CancelledCallback,
     ) -> Result<CallbackDeliveryAuthorization, SoyuzClientError> {
         let body = callback.body()?;
-        self.operation(Self::run_path(callback.run_id, "/cancelled"), &body)
-            .await?;
+        self.operation(
+            Self::run_path(callback.run_id, "/cancelled"),
+            &body,
+            &callback.worker_id,
+            callback.claim_callback_id,
+        )
+        .await?;
         Ok(callback_authorization(
             callback.run_id,
             callback.callback_id,

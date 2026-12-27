@@ -152,10 +152,17 @@ pub struct PublicationIntentSnapshot {
 
 impl SoyuzSimulator {
     pub async fn start(token: impl Into<String>) -> Result<Self, std::io::Error> {
+        Self::start_on(token, "127.0.0.1:0".parse().expect("loopback address")).await
+    }
+
+    pub async fn start_on(
+        token: impl Into<String>,
+        address: std::net::SocketAddr,
+    ) -> Result<Self, std::io::Error> {
         let token: Arc<str> = Arc::from(token.into());
         let inner = Arc::new(Mutex::new(SimulatorState::new()));
         let app = router(Arc::clone(&inner), Arc::clone(&token));
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;

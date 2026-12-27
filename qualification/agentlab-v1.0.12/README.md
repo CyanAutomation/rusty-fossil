@@ -1,9 +1,9 @@
 # v1.0.12 released-image qualification
 
 **NO-GO for live publication.** Registry provenance has been verified for the
-pinned runtime and compatible worker. Native released-image execution,
-isolated Soyuz/Kirisame preflight, and the exact-run and dispatch gates remain
-open. No candidate approval is included in the release.
+pinned runtime and compatible worker. Isolated synthetic released-image execution passed with a corrected Compose
+overlay. Isolated Soyuz/Kirisame preflight and the exact-run and dispatch gates
+remain open. No candidate approval is included in the release.
 
 The [registry evidence](registry-evidence.json) records platform manifests,
 supervisor hashes, embedded worker pins and BuildKit attestation digests.
@@ -34,6 +34,23 @@ mock with no real provider or fallback. Do not weaken TLS or use production
 credentials. Record exact diff, denied approval, one launch and completion,
 restart, redelivery, acknowledgement and scoped cleanup. The test-support
 broker does not qualify the released broker.
+
+See the [27 December preparation record](2026-12-27-preparation.md) for the
+isolated resources, read-only host inventory, refreshed proposed pins and
+remaining gates. A synthetic gateway probe passed. The initial isolated attempt failed before
+worker start due to a CA bind-path mismatch and a broker signing-key path
+mismatch. A separately approved retry with the local path correction overlay
+proved one released-image launch and completion, restart and replay without a
+duplicate launch, and pinned v1.0.7 paused rollback. Both projects are stopped.
+The frozen release still contains the path defects and needs a reviewed
+correction before ordinary deployment.
+The qualification-only overlay corrects the supervisor CA bind and broker
+signing-key paths. The rendered Compose regression test can be run with
+`node --test qualification/agentlab-v1.0.12/test-ca-host-path.test.mjs`.
+The mock provider tests run with
+`node --test qualification/agentlab-v1.0.12/mock-provider.test.mjs`.
+Private one-off host provisioning and activation scripts are not distributed.
+Any further activation requires a fresh isolated project and separate approval.
 
 ## Isolated control plane
 

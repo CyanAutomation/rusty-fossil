@@ -44,37 +44,87 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         generation: u32,
     },
+    /// Stage the next identity and request operator rotation approval without starting a worker.
+    StageRotation {
+        #[arg(long)]
+        origin: url::Url,
+        #[arg(long)]
+        worker_id: String,
+        /// Existing private directory containing the current identity.
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long)]
+        current_generation: u32,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    if let Some(Command::Enroll {
-        origin,
-        worker_id,
-        directory,
-        generation,
-    }) = args.command
-    {
-        if origin.scheme() != "https" {
-            return Err("HTTPS required".into());
-        }
-        if fossil_soyuz::fleet::validate_origin(&origin).is_err() {
-            return Err(
+    match args.command {
+        Some(Command::Enroll {
+            origin,
+            worker_id,
+            directory,
+            generation,
+        }) => {
+            if origin.scheme() != "https" {
+                return Err("HTTPS required".into());
+            }
+            if fossil_soyuz::fleet::validate_origin(&origin).is_err() {
+                return Err(
                 "HTTPS origin must not include credentials, a non-root path, a query, or a fragment"
                     .into(),
             );
+            }
+            let node = fossil_core::ids::WorkerId::parse(worker_id)?;
+            let path = directory.join(format!("{}-{generation}.pk8", node.as_str()));
+            let identity = fossil_soyuz::fleet::Identity::open(&path, node, generation)?;
+            println!(
+                "Compare this public key in Soyuz Fleet before approval: {}",
+                identity.public_key()
+            );
+            let client = fossil_soyuz::SoyuzClient::signed(origin, identity)?;
+            println!("Enrollment state: {}", client.enroll().await?);
+            return Ok(());
         }
-        let node = fossil_core::ids::WorkerId::parse(worker_id)?;
-        let path = directory.join(format!("{}-{generation}.pk8", node.as_str()));
-        let identity = fossil_soyuz::fleet::Identity::open(&path, node, generation)?;
-        println!(
-            "Compare this public key in Soyuz Fleet before approval: {}",
-            identity.public_key()
-        );
-        let client = fossil_soyuz::SoyuzClient::signed(origin, identity)?;
-        println!("Enrollment state: {}", client.enroll().await?);
-        return Ok(());
+        Some(Command::StageRotation {
+            origin,
+            worker_id,
+            directory,
+            current_generation,
+        }) => {
+            fossil_soyuz::fleet::validate_origin(&origin)?;
+            let next_generation = current_generation
+                .checked_add(1)
+                .filter(|value| *value <= 999_999_999)
+                .ok_or("invalid next generation")?;
+            let node = fossil_core::ids::WorkerId::parse(worker_id)?;
+            let current_path =
+                directory.join(format!("{}-{current_generation}.pk8", node.as_str()));
+            let current = fossil_soyuz::fleet::Identity::open_existing(
+                &current_path,
+                node.clone(),
+                current_generation,
+            )?;
+            let next_path = directory.join(format!("{}-{next_generation}.pk8", node.as_str()));
+            let staged = fossil_soyuz::fleet::Identity::open(&next_path, node, next_generation)?;
+            if staged.fingerprint() == current.fingerprint() {
+                return Err("staged identity must differ from the current identity".into());
+            }
+            println!(
+                "Staged generation {next_generation} fingerprint: {}",
+                staged.fingerprint()
+            );
+            let client = fossil_soyuz::SoyuzClient::signed(origin, staged)?;
+            let receipt = client.request_rotation().await?;
+            println!(
+                "Rotation proof pending operator approval until {}",
+                receipt.expires_at
+            );
+            return Ok(());
+        }
+        None => {}
     }
     let mut config = AppConfig::from_env()?;
     if let Some(bind) = args.bind {

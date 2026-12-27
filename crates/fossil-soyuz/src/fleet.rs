@@ -161,7 +161,7 @@ fn load_or_create(path: &Path) -> io::Result<Ed25519KeyPair> {
 
 fn load_or_create_with_directory_sync(
     path: &Path,
-    mut sync_directory: impl FnMut(&Path) -> io::Result<()>,
+    sync_directory: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<Ed25519KeyPair> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let meta = dir.symlink_metadata()?;
@@ -201,6 +201,18 @@ fn load_or_create_with_directory_sync(
             return Err(error);
         }
     }
+    load_existing_with_directory_sync(path, sync_directory)
+}
+
+fn load_existing_with_directory_sync(
+    path: &Path,
+    mut sync_directory: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<Ed25519KeyPair> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let file = open_single_link_identity(dir, path, meta.uid())?;
     // Any opener may be the first to observe a single-link key while its
     // creator is still between unlink and directory fsync. Sync unconditionally
@@ -236,6 +248,27 @@ impl Identity {
     pub fn public_key(&self) -> String {
         hex(self.key.public_key().as_ref())
     }
+    /// Open an existing identity without creating a replacement on a missing file.
+    pub fn open_existing(path: &Path, node: WorkerId, generation: u32) -> Result<Self, Error> {
+        if !(1..=999999999).contains(&generation) {
+            return Err(Error::InvalidConfiguration);
+        }
+        Ok(Self {
+            key: load_existing_with_directory_sync(path, sync_identity_directory)
+                .map_err(|_| Error::InvalidConfiguration)?,
+            node,
+            generation,
+        })
+    }
+    pub fn fingerprint(&self) -> String {
+        hex(digest(&SHA256, self.key.public_key().as_ref()).as_ref())
+    }
+    /// Sign a request for the loopback-only cross-repository conformance harness.
+    #[cfg(feature = "conformance-test")]
+    pub fn sign_local_conformance(&self, request: &mut reqwest::Request) -> Result<(), Error> {
+        validate_local_conformance_url(request.url())?;
+        self.sign(request)
+    }
     pub(super) fn sign(&self, req: &mut reqwest::Request) -> Result<(), Error> {
         if req.url().scheme() != "https"
             || req.headers().contains_key("authorization")
@@ -265,6 +298,30 @@ impl Identity {
     }
 }
 impl SoyuzClient {
+    /// Trust a harness CA exclusively for loopback HTTPS conformance tests.
+    #[cfg(feature = "conformance-test")]
+    pub fn signed_for_local_conformance(
+        origin: url::Url,
+        identity: Identity,
+        ca_pem: &[u8],
+    ) -> Result<Self, Error> {
+        validate_origin(&origin)?;
+        validate_local_conformance_url(&origin)?;
+        let ca = reqwest::Certificate::from_pem(ca_pem).map_err(|_| Error::InvalidConfiguration)?;
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(ca)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|_| Error::InvalidConfiguration)?;
+        Ok(Self {
+            origin,
+            client,
+            auth: Auth::Fleet(std::sync::Arc::new(identity)),
+        })
+    }
     pub fn signed(origin: url::Url, identity: Identity) -> Result<Self, Error> {
         Self::signed_with_timeout(origin, identity, Duration::from_secs(15))
     }
@@ -306,13 +363,82 @@ impl SoyuzClient {
         self.fleet_status("heartbeat", serde_json::json!({"active":active}))
             .await
     }
+    /// Submit proof of the staged key. Operator approval and runtime switching remain separate.
+    pub async fn request_rotation(&self) -> Result<RotationReceipt, Error> {
+        let Auth::Fleet(identity) = &self.auth else {
+            return Err(Error::InvalidConfiguration);
+        };
+        let request = self
+            .request(reqwest::Method::POST, "/v1/worker/fleet/rotate-request")
+            .header("idempotency-key", Uuid::new_v4().to_string())
+            .json(&serde_json::json!({ "publicKey": identity.public_key() }));
+        let (data, _): (serde_json::Value, String) = self.send(request).await?;
+        parse_rotation_receipt(&data, identity, time::OffsetDateTime::now_utc())
+    }
     async fn fleet_status(&self, path: &str, body: serde_json::Value) -> Result<String, Error> {
-        let req = self
+        let mut req = self
             .request(reqwest::Method::POST, &format!("/v1/worker/fleet/{path}"))
             .json(&body);
+        if path == "enroll" {
+            req = req.header("idempotency-key", Uuid::new_v4().to_string());
+        }
         let (data, _): (serde_json::Value, String) = self.send(req).await?;
         parse_fleet_state(&data)
     }
+}
+
+#[cfg(feature = "conformance-test")]
+fn validate_local_conformance_url(url: &url::Url) -> Result<(), Error> {
+    if url.scheme() != "https"
+        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationReceipt {
+    pub generation: u32,
+    pub fingerprint: String,
+    pub expires_at: String,
+}
+
+fn parse_rotation_receipt(
+    data: &serde_json::Value,
+    identity: &Identity,
+    now: time::OffsetDateTime,
+) -> Result<RotationReceipt, Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Receipt {
+        node_id: String,
+        generation: u32,
+        state: String,
+        fingerprint: String,
+        expires_at: String,
+    }
+    let receipt: Receipt = serde_json::from_value(data.clone()).map_err(|_| Error::Protocol)?;
+    let expiry = time::OffsetDateTime::parse(
+        &receipt.expires_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| Error::Protocol)?;
+    if receipt.node_id != identity.node.as_str()
+        || receipt.generation != identity.generation
+        || receipt.state != "pending_rotation"
+        || receipt.fingerprint != identity.fingerprint()
+        || expiry <= now
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(RotationReceipt {
+        generation: receipt.generation,
+        fingerprint: receipt.fingerprint,
+        expires_at: receipt.expires_at,
+    })
 }
 
 fn parse_fleet_state(data: &serde_json::Value) -> Result<String, Error> {
@@ -438,6 +564,40 @@ fn signed_only() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_receipt_requires_the_exact_staged_identity_and_fresh_expiry() {
+        let identity = Identity {
+            key: Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap(),
+            node: WorkerId::parse("node1").unwrap(),
+            generation: 2,
+        };
+        let now = time::OffsetDateTime::parse(
+            "2026-12-27T18:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let receipt = serde_json::json!({
+            "nodeId": "node1", "generation": 2, "state": "pending_rotation",
+            "fingerprint": identity.fingerprint(), "expiresAt": "2026-12-27T18:10:00Z"
+        });
+        assert!(parse_rotation_receipt(&receipt, &identity, now).is_ok());
+        for (field, value) in [
+            ("nodeId", serde_json::json!("node2")),
+            ("generation", serde_json::json!(1)),
+            ("state", serde_json::json!("paused")),
+            ("fingerprint", serde_json::json!("00")),
+            ("expiresAt", serde_json::json!("2026-12-27T17:59:59Z")),
+            ("expiresAt", serde_json::json!("invalid")),
+        ] {
+            let mut invalid = receipt.clone();
+            invalid[field] = value;
+            assert_eq!(
+                parse_rotation_receipt(&invalid, &identity, now),
+                Err(Error::Protocol)
+            );
+        }
+    }
 
     #[test]
     fn claim_body_matches_soyuz_fleet_v1_contract() {

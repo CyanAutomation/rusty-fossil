@@ -405,7 +405,10 @@ impl AuthorizationCoordinator {
             return Err(GatewayCostReportError::Unauthorized);
         }
 
-        let canonical = self.soyuz.get_run(run_id).await?;
+        let canonical = self
+            .soyuz
+            .get_fenced_run(run_id, &self.worker_id, claim_callback_id)
+            .await?;
         if canonical.run_id != run_id
             || !matches!(
                 canonical.status,
@@ -899,7 +902,19 @@ impl AuthorizationCoordinator {
             return self.recover_and_retry(run_id, attempts, "intake_slot_reservation_failed");
         }
 
-        let canonical = match self.soyuz.get_run(run_id).await {
+        let fence = managed_assignment
+            .as_ref()
+            .map(|assignment| assignment.claim_callback_id)
+            .or(record.claim_callback_id);
+        let canonical_result = match fence {
+            Some(claim) => {
+                self.soyuz
+                    .get_fenced_run(run_id, &self.worker_id, claim)
+                    .await
+            }
+            None => self.soyuz.get_run(run_id).await,
+        };
+        let canonical = match canonical_result {
             Ok(run) if run.run_id == run_id => run,
             _ => return self.recover_and_retry(run_id, attempts, "soyuz_run_lookup_failed"),
         };
@@ -1295,7 +1310,11 @@ impl AuthorizationCoordinator {
                 "claim_authorization_persist_failed",
             );
         }
-        let canonical = match self.soyuz.get_run(run_id).await {
+        let canonical = match self
+            .soyuz
+            .get_fenced_run(run_id, &self.worker_id, claim_callback_id)
+            .await
+        {
             Ok(run) if run.run_id == run_id => run,
             _ => return self.recover_and_retry(run_id, attempts, "claimed_run_lookup_failed"),
         };
@@ -1560,7 +1579,11 @@ impl AuthorizationCoordinator {
         let gate = match self.soyuz.verify_execution_gate(&started).await {
             Ok(proof) => proof,
             Err(_) => {
-                let canonical = match self.soyuz.get_run(run_id).await {
+                let canonical = match self
+                    .soyuz
+                    .get_fenced_run(run_id, started.worker_id(), started.claim_callback_id())
+                    .await
+                {
                     Ok(run) if run.run_id == run_id => run,
                     _ => {
                         return self.recover_and_retry(
