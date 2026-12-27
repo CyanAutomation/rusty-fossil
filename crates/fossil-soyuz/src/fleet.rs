@@ -70,15 +70,11 @@ fn open_identity_file(path: &Path, owner_uid: u32) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn open_single_link_identity(
-    dir: &Path,
-    path: &Path,
-    owner_uid: u32,
-) -> io::Result<(fs::File, bool)> {
+fn open_single_link_identity(dir: &Path, path: &Path, owner_uid: u32) -> io::Result<fs::File> {
     let file = open_identity_file(path, owner_uid)?;
     let metadata = file.metadata()?;
     if metadata.nlink() == 1 {
-        return Ok((file, false));
+        return Ok(file);
     }
     // A completed hard-link commit can have exactly one leftover temp link.
     // Any other hard-link count remains a fail-closed identity error.
@@ -127,7 +123,7 @@ fn open_single_link_identity(
             && current_metadata.ino() == metadata.ino()
             && current_metadata.nlink() == 1
         {
-            return Ok((current, false));
+            return Ok(current);
         }
         return Err(io::ErrorKind::PermissionDenied.into());
     };
@@ -146,16 +142,26 @@ fn open_single_link_identity(
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok((current, true))
+    Ok(current)
+}
+
+fn sync_identity_directory(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
 }
 
 fn load_or_create(path: &Path) -> io::Result<Ed25519KeyPair> {
+    load_or_create_with_directory_sync(path, sync_identity_directory)
+}
+
+fn load_or_create_with_directory_sync(
+    path: &Path,
+    mut sync_directory: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<Ed25519KeyPair> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let meta = dir.symlink_metadata()?;
     if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let mut directory_changed = false;
     if !path.try_exists()? {
         let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| io::ErrorKind::Other)?;
@@ -182,7 +188,6 @@ fn load_or_create(path: &Path) -> io::Result<Ed25519KeyPair> {
             }
         };
         let cleanup_result = fs::remove_file(&tmp);
-        directory_changed = linked;
         if let Err(error) = cleanup_result
             && error.kind() != io::ErrorKind::NotFound
             && !linked
@@ -190,10 +195,11 @@ fn load_or_create(path: &Path) -> io::Result<Ed25519KeyPair> {
             return Err(error);
         }
     }
-    let (file, recovered_interrupted_link) = open_single_link_identity(dir, path, meta.uid())?;
-    if directory_changed || recovered_interrupted_link {
-        fs::File::open(dir)?.sync_all()?;
-    }
+    let file = open_single_link_identity(dir, path, meta.uid())?;
+    // Any opener may be the first to observe a single-link key while its
+    // creator is still between unlink and directory fsync. Sync unconditionally
+    // before exposing the loaded identity to enrollment.
+    sync_directory(dir)?;
     let mut buf = Vec::new();
     file.take(256).read_to_end(&mut buf)?;
     Ed25519KeyPair::from_pkcs8(&buf).map_err(|_| io::ErrorKind::InvalidData.into())
@@ -404,6 +410,32 @@ mod tests {
         let metadata = std::fs::metadata(&path).unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o600);
         assert_eq!(metadata.nlink(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_single_link_key_is_directory_synced_before_return() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("identity");
+        let committed = load_or_create(&path).unwrap();
+        let mut sync_calls = 0;
+
+        let reopened = load_or_create_with_directory_sync(&path, |synced_dir| {
+            sync_calls += 1;
+            assert_eq!(synced_dir, dir);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(sync_calls, 1);
+        assert_eq!(
+            reopened.public_key().as_ref(),
+            committed.public_key().as_ref()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
