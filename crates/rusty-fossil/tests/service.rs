@@ -224,7 +224,7 @@ async fn health_ready_and_metrics_are_distinct_and_task_routes_do_not_exist() {
 #[tokio::test]
 async fn ready_reports_durable_managed_claim_reconciliation_hold() {
     let directory = tempdir().unwrap();
-    let path = directory.path().join("state.sqlite3");
+    let path = directory.path().join("private-state").join("state.sqlite3");
     let store = SqliteStore::open(&path).unwrap();
     let request = store.prepare_managed_claim().unwrap();
     drop(store);
