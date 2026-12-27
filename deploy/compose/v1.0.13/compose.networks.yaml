@@ -1,0 +1,23 @@
+# Optional overlay for a new project only. All four subnets are checked before
+# installation; no Docker daemon settings are changed.
+networks:
+  controller_internal:
+    ipam:
+      config:
+        - subnet: ${RUSTY_FOSSIL_CONTROLLER_INTERNAL_SUBNET:?Set the reviewed subnet}
+  controller_egress:
+    ipam:
+      config:
+        - subnet: ${RUSTY_FOSSIL_CONTROLLER_EGRESS_SUBNET:?Set the reviewed subnet}
+  supervisor_egress:
+    ipam:
+      config:
+        - subnet: ${RUSTY_FOSSIL_SUPERVISOR_EGRESS_SUBNET:?Set the reviewed subnet}
+  pi_worker_internal:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
+    ipam:
+      config:
+        - subnet: ${RUSTY_FOSSIL_PI_WORKER_SUBNET:?Set the reviewed subnet}

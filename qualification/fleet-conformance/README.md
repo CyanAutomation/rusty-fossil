@@ -29,3 +29,12 @@ rotation, drain, revocation and forward key rollback. Event counts are checked
 in local D1. A started event is a control-plane event and does not prove a
 Docker launch. Native two-host execution, crash recovery and binary rollback
 remain separate qualification gates. Native Queue cutover remains disabled.
+
+The fixture reports its local Worker invocation count, handler elapsed-time
+sum/max, D1 run-event counts and intake receipt count. `run.sh` also samples
+the Wrangler/Miniflare process CPU-tick delta while the conformance run is
+active. Those are local workload-shape observations: handler elapsed time
+includes awaited D1 work, and process CPU includes Wrangler and Miniflare
+overhead. Neither is Cloudflare billed Worker CPU or evidence of actual
+account quota/headroom. Use the counts and CPU seconds only as a fixture
+estimate when sizing a separately approved account check.

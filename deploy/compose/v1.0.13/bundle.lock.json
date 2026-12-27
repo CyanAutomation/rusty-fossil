@@ -1,0 +1,96 @@
+{
+  "formatVersion": 1,
+  "bundleVersion": "1.0.13",
+  "releaseStatus": "candidate_qualification_pending",
+  "stateFormat": "rusty-fossil-sqlite-v10",
+  "sourceCommit": "4461d1d253c4aeaaec08988f80905d5881db64ac",
+  "images": {
+    "runtime": {
+      "reference": "cyanautomation/rusty-fossil@sha256:22a58021a2752de87588f24844793e3f01aa012feea393e9ac3837341ab0b3e6",
+      "platforms": ["linux/amd64", "linux/arm64"],
+      "digestKind": "registry index",
+      "platformDigests": {
+        "linux/amd64": "sha256:6bae79725c16a2b32cd14672ef6b2f6a9558e0e9e0f9e58b370d6469853a896a",
+        "linux/arm64": "sha256:52a69f59f0dbdb1d02e40d68241bff8d48add7e2f125f552873de27a4fc18f79"
+      },
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/52174111476",
+      "provenance": "BuildKit SLSA v1; registry attestation source revision verified",
+      "sbom": "SPDX",
+      "trustedPiWorkerReference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "embeddedWorkerVerifiedOn": ["linux/amd64", "linux/arm64"]
+    },
+    "piWorker": {
+      "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597",
+      "publishedRepository": "docker.io/cyanautomation/rusty-fossil-pi-worker",
+      "sourceCommit": "923ebebcd56431d8ab9116fb82149b503727d479",
+      "platforms": ["linux/amd64", "linux/arm64"],
+      "platformDigests": {
+        "linux/amd64": "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+        "linux/arm64": "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45"
+      },
+      "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/51191100261",
+      "workflowJob": "https://github.com/CyanAutomation/rusty-fossil/runs/158110302537",
+      "provenance": "BuildKit SLSA v1; registry attestation source revision verified",
+      "sbom": true,
+      "executionEnabled": false
+    }
+  },
+  "execution": {
+    "enabled": false,
+    "managedFleetDefault": false,
+    "queueIntake": "paused",
+    "supervisorMode": "disabled",
+    "optionalCredentialsIncluded": false,
+    "piWorkerPulledAtInstall": true,
+    "dockerSocketMountedBy": ["fossil-supervisord"]
+  },
+  "managedFleet": {
+    "transport": "signed HTTPS fleet v1",
+    "composeFile": "compose.managed-fleet.yaml",
+    "requires": ["SOYUZ_API_ORIGIN", "SOYUZ_WORKER_ID", "SOYUZ_FLEET_GENERATION", "private identity file"],
+    "bearerTokenMounted": false,
+    "cloudflareQueueCredentialMounted": false,
+    "fallback": "none"
+  },
+  "latestMainPiWorkerPublication": {
+    "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:c46bc66a28cd5ab63f00fe8b39cf6cc59fbe1b08013f2376d927f599bff4550e",
+    "sourceCommit": "4461d1d253c4aeaaec08988f80905d5881db64ac",
+    "platformDigests": {
+      "linux/amd64": "sha256:224bf90d261933623f57f9c97a7d2e7fef56a76471bb342ba7e764b0aa5dee34",
+      "linux/arm64": "sha256:1041815b206da45a924a2839a3d1de39bc1ff9fe8a90ea3f5c2fa7afa34ba864"
+    },
+    "workflowRun": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/52174111506",
+    "note": "Verified current main publication but not used: the runtime source and registry provenance pin a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597. Pairing c46bc66a requires a reviewed runtime pin change and a subsequent normal main publication."
+  },
+  "qualification": {
+    "hostInstall": "pending_separate_approval",
+    "positiveExecution": "pending_separate_approval",
+    "signedFleetConformance": "passed_on_main_4461d1d",
+    "physicalTwoHostQualification": "pending"
+  },
+  "rollback": {
+    "compatibleStateFormat": "rusty-fossil-sqlite-v10",
+    "legacyBundles": ["1.0.11", "1.0.12"],
+    "legacyStateFormat": "rusty-fossil-sqlite-v8",
+    "legacyBinaryRollback": "blocked_after_v10_migration_without_verified_v8_database_restore",
+    "safeAction": "pause node in Soyuz, drain claims, keep this v10-capable runtime with execution disabled, preserve state and evidence"
+  },
+  "releaseEvidence": {
+    "sourceCommit": "4461d1d253c4aeaaec08988f80905d5881db64ac",
+    "rustCi": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/52174111555",
+      "conclusion": "success"
+    },
+    "runtimePublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/52174111476",
+      "conclusion": "success",
+      "reference": "cyanautomation/rusty-fossil@sha256:22a58021a2752de87588f24844793e3f01aa012feea393e9ac3837341ab0b3e6"
+    },
+    "piWorkerPublish": {
+      "run": "https://github.com/CyanAutomation/rusty-fossil/actions/runs/52174111506",
+      "conclusion": "success",
+      "reference": "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:c46bc66a28cd5ab63f00fe8b39cf6cc59fbe1b08013f2376d927f599bff4550e"
+    },
+    "managedFleetConformance": "qualification/fleet-conformance; exact Soyuz #197 source and local D1/Queue over HTTPS"
+  }
+}

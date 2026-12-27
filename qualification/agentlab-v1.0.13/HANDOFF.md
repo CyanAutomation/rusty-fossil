@@ -1,0 +1,219 @@
+# v1.0.13 physical-host handoff
+
+**Cloud preparation only.** No host was contacted, provisioned, enrolled or
+started from this environment. The candidate is not signed or released yet.
+The version is free in the checked-out Git tags; confirm again in the
+`publish-v1013-candidate` workflow immediately before any release action.
+
+## Candidate identity
+
+Source is main commit
+`4461d1d253c4aeaaec08988f80905d5881db64ac`. Successful post-merge runs are
+Rust CI `52174111555`, runtime publish `52174111476`, and Pi worker publish
+`52174111506`.
+
+| Artifact | Immutable identity | Signature status |
+| --- | --- | --- |
+| Runtime index | `cyanautomation/rusty-fossil@sha256:22a58021a2752de87588f24844793e3f01aa012feea393e9ac3837341ab0b3e6` | Registry BuildKit SLSA v1 provenance and SPDX SBOM verified; source 4461d1d |
+| Runtime AMD64 | `sha256:6bae79725c16a2b32cd14672ef6b2f6a9558e0e9e0f9e58b370d6469853a896a` | SLSA source 4461d1d |
+| Runtime ARM64 | `sha256:52a69f59f0dbdb1d02e40d68241bff8d48add7e2f125f552873de27a4fc18f79` | SLSA source 4461d1d |
+| Compatible Pi worker index | `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597` | Existing runtime trust pin; provenance source `923ebebcd56431d8ab9116fb82149b503727d479` |
+| Compatible Pi worker AMD64 | `sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f` | Registry manifest inspected |
+| Compatible Pi worker ARM64 | `sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45` | Registry manifest inspected |
+| Newer main worker, not paired | `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:c46bc66a28cd5ab63f00fe8b39cf6cc59fbe1b08013f2376d927f599bff4550e` | Run `52174111506`, source 4461d1d; do not substitute without a reviewed runtime pin and publication |
+
+The deterministic archive is
+`deploy/compose/releases/rusty-fossil-compose-v1.0.13.tar.gz`; its SHA-256
+and the installer/manifest digests are in the adjacent checksum file and
+release manifest after packaging. The archive and manifest do not have a
+Sigstore signature yet. The manual release workflow must be separately
+approved, run from main with `publish_release=true`, then its installer,
+manifest and archive attestations must verify before host work.
+
+Candidate artifact digests at this revision:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `install-rusty-fossil.sh` | `884bf63813b4f18eb5429918d46cc419b3ad722a89c7c28aaf062f954609dc00` |
+| `rusty-fossil-release-manifest-v1.0.13.json` | `ce6baff77ac9bbe671cb93de76636acc9bdf91982d4bb4a9c6b83f6ed2f4749b` |
+| `rusty-fossil-compose-v1.0.13.tar.gz` | `d6a1d232954512cfd3643a7aa3b7c3763805e96440a817b608236b4a3039cbb4` |
+
+These are unsigned candidate hashes, not signatures or official release
+identities. Compare them again to the attested assets after the separately
+approved release workflow succeeds.
+
+## Scope and proposed isolation
+
+Use a Marc-coordinated, separately approved local qualification window. The
+prior inventory is only a snapshot: Agentlab is ARM64/Docker 29.9.2, 4 CPUs,
+about 3.98 GB RAM and 9.6 GB free (83% used), with 61 containers, 48 networks,
+6 volumes and an exited v1.0.12 project. Rurilab is ARM64/Docker
+26.1.5+dfsg1, 4 CPUs, about 3.98 GB RAM and 51 GB free (10% used), with one
+unrelated container, four networks and one volume. Do not clean or reuse any
+of them by count alone.
+
+| Host | Compose project | Data directory | Worker ID | Port |
+| --- | --- | --- | --- | --- |
+| Agentlab | `rf-fleet-v1013-agentlab` | `$HOME/.local/share/rusty-fossil-v1.0.13-agentlab` | `lab_arm_1` | `18081` |
+| Rurilab | `rf-fleet-v1013-rurilab` | `$HOME/.local/share/rusty-fossil-v1.0.13-rurilab` | `lab_arm_2` | `18082` |
+
+The approval scope must name these exact projects, paths, ports, two worker
+IDs, candidate digests, and the fixture origin. Use only a local fake Soyuz
+with local D1/Queue bindings and mock inference. Managed fleet itself uses
+signed HTTPS assignments and no Queue credential; no bearer/direct-pull
+fallback is allowed. The controller and supervisor remain paused/disabled
+until a separate execution approval. No external model or real repository
+write is permitted.
+
+## Marc's preflight and install sequence
+
+Do not run the following until the signed release identities and a scoped
+provisioning approval are available. Run from a local checkout of the
+reviewed release on each host, as the approved non-root service account.
+
+1. Recheck host and daemon architecture, UTC clock, disk/image headroom,
+   project collisions, Docker network capacity, routes and selected loopback
+   port. Record redacted output only:
+
+   ```sh
+   date -u
+   uname -m
+   docker info --format '{{.Architecture}} {{.ServerVersion}}'
+   docker compose version
+   df -h "$HOME"
+   docker system df
+   docker ps --all --format '{{.Names}} {{.Status}} {{.Label "com.docker.compose.project"}}'
+   docker network ls
+   docker volume ls
+   ip route
+   ss -ltnp
+   ```
+
+   Stop if host and daemon are not ARM64, clock is not synchronized, the
+   proposed port is occupied, any same-name project exists, the selected
+   fixture route is not isolated, or available disk cannot cover the exact
+   pinned images plus measured state/log growth. Rurilab's unrelated resources
+   stay untouched. Agentlab's v1.0.12 project stays stopped and preserved.
+
+2. Verify the official release's Sigstore attestations and the independently
+   delivered installer digest before running it. The workflow identity is
+   `.github/workflows/publish-v1013-candidate.yml`; use its exact main source
+   commit from the approved release record:
+
+   ```sh
+   gh attestation verify install-rusty-fossil.sh --repo CyanAutomation/rusty-fossil \
+     --signer-workflow CyanAutomation/rusty-fossil/.github/workflows/publish-v1013-candidate.yml \
+     --source-ref refs/heads/main --source-digest "$APPROVED_RELEASE_COMMIT" --deny-self-hosted-runners
+   gh attestation verify rusty-fossil-release-manifest-v1.0.13.json \
+     --repo CyanAutomation/rusty-fossil \
+     --signer-workflow CyanAutomation/rusty-fossil/.github/workflows/publish-v1013-candidate.yml \
+     --source-ref refs/heads/main --source-digest "$APPROVED_RELEASE_COMMIT" --deny-self-hosted-runners
+   gh attestation verify rusty-fossil-compose-v1.0.13.tar.gz \
+     --repo CyanAutomation/rusty-fossil \
+     --signer-workflow CyanAutomation/rusty-fossil/.github/workflows/publish-v1013-candidate.yml \
+     --source-ref refs/heads/main --source-digest "$APPROVED_RELEASE_COMMIT" --deny-self-hosted-runners
+   sha256sum --check --strict SHA256SUMS
+   ```
+
+3. After a distinct provisioning approval, create only the named private
+   paths and pull the exact pins. Compare the reported child platform digests
+   with this handoff before proceeding:
+
+   ```sh
+   install -d -m 0700 "$DATA_DIR/state/fleet-identity" "$DATA_DIR/run"
+   docker pull --platform linux/arm64 \
+     cyanautomation/rusty-fossil@sha256:22a58021a2752de87588f24844793e3f01aa012feea393e9ac3837341ab0b3e6
+   docker pull --platform linux/arm64 \
+     docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597
+   docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' \
+     cyanautomation/rusty-fossil@sha256:22a58021a2752de87588f24844793e3f01aa012feea393e9ac3837341ab0b3e6
+   docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' \
+     docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597
+   ```
+
+4. After a separate enrollment approval naming the local fake Soyuz origin,
+   create a pending generation-1 identity. This one-shot pinned controller
+   has only the private state bind; it receives no Docker socket, bearer,
+   Queue credential or inference secret. Compare the printed public key with
+   the local fake Soyuz record out of band before enabling the node:
+
+   ```sh
+   docker run --rm --pull never --user "$(id -u):$(id -g)" \
+     --mount "type=bind,source=$DATA_DIR/state,target=/var/lib/rusty-fossil" \
+     cyanautomation/rusty-fossil@sha256:22a58021a2752de87588f24844793e3f01aa012feea393e9ac3837341ab0b3e6 \
+     enroll --origin "$SOYUZ_API_ORIGIN" --worker-id "$SOYUZ_WORKER_ID" \
+     --generation 1 --directory /var/lib/rusty-fossil/fleet-identity
+   chmod 0600 "$DATA_DIR/state/fleet-identity/$SOYUZ_WORKER_ID-1.pk8"
+   ```
+
+5. Run the real installer entry point in dry-run first, then inspect its
+   output. Only after a distinct install approval, repeat with `--install`:
+
+   ```sh
+   ./install-rusty-fossil.sh --version 1.0.13 \
+     --manifest-sha256 "$APPROVED_MANIFEST_SHA256" \
+     --manifest-file ./rusty-fossil-release-manifest-v1.0.13.json \
+     --archive-file ./rusty-fossil-compose-v1.0.13.tar.gz \
+     --project-name "$PROJECT_NAME" --data-dir "$DATA_DIR" --host-port "$HOST_PORT" \
+     --soyuz-endpoint "$SOYUZ_API_ORIGIN" --worker-id "$SOYUZ_WORKER_ID" \
+     --transport managed-fleet --fleet-generation 1 --allow-candidate --dry-run
+   ```
+
+   Dry-run must report the exact digest, project, data path and managed
+   identity, with no bearer or Queue credential, and must not create files or
+   containers. The install remains paused and execution-disabled. Verify
+   `fossil-release.sh status`, `preflight`, rendered Compose, health/readiness,
+   container labels, and that only the supervisor has the Docker socket.
+
+## Execution acceptance and stop conditions
+
+The signed cross-repository HTTPS conformance harness is run in Cloud against
+the pinned Soyuz #197 source with local D1/Queue; it proves control-plane
+signatures, outbox/replay, lease fencing, revocation and rotation, not Docker
+execution. The production runtime currently has no managed-fleet synthetic
+workload switch. Therefore **do not claim the requested two physical synthetic
+jobs are executable from stock v1.0.13**. Before a host execution window,
+Marc must identify an already reviewed local fixture path or request a
+separate test-only implementation and review. It must use mock inference,
+local fixtures, two nodes, one slot per node and a global cap of two. No
+manual Compose edit or `testacoda_pr_v4` enablement substitutes for that gate.
+
+The local instrumented harness run observed 80 Worker invocations, 470 ms
+aggregate handler elapsed time, a 68 ms maximum handler elapsed time, and
+0.06 CPU seconds for the Wrangler/Miniflare process. Local D1 recorded 3
+`run.admitting`, 4 `run.claimed`, 3 `run.started`, 3 `run.completed`, 4
+`run.queued`, and 1 `run.claim_expired` event across 3 intake receipts. This
+is a request-shape and local process-cost estimate. Handler time includes
+awaited D1 work, and Wrangler CPU includes runtime overhead. The fixture uses
+local bindings only; actual account quotas, billed Worker CPU, and account
+headroom were not measured.
+
+When that separately approved fixture path exists, acceptance requires:
+
+- A denied worker/generation and stale signature are rejected with zero
+  launches. Replay the exact same logical request after lost reply/restart;
+  preserve the outbox ID and prove at most one launch.
+- Admit two synthetic jobs concurrently, one per node; prove global active
+  count never exceeds two and no host identity, Docker socket, bearer, Queue
+  credential, or host path enters a worker.
+- Drain one node during its active job; it finishes once and takes no new
+  claim. Revoke the other; all new signed requests fail. Stage generation 2,
+  reject replay of its proof, approve rotation while paused, switch both
+  services together, then verify the new signed heartbeat and stale-key
+  rejection.
+- Preserve SQLite and identity evidence. A v1.0.12/v1.0.11 binary rollback
+  after v10 migration is blocked unless restoring a verified matching v8 DB.
+  With no prior v10 candidate, keep v1.0.13 installed but disabled; test the
+  helper's same-format rollback guard with fixtures only.
+- Stop only the two named projects. Keep state, keys and logs until evidence
+  review; remove only approved project containers/networks, then reconcile
+  local Soyuz/D1/Queue/mock resources under a separate cleanup approval. Never
+  prune Docker globally.
+
+Capture timestamped redacted command output, manifest/installer/archive
+attestation results, image IDs/platforms, compose render, readiness, request
+IDs, audit transitions, counters, launch/replay/drain/revocation/rotation
+evidence, resource headroom and cleanup inventory. Do not record private keys,
+token values, prompt contents or full sensitive logs. Live v4 canary, native
+Queue cutover, production fleet assignment/publication and real inference
+remain separate approvals.
