@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use url::Url;
 
-const SCHEMA_VERSION: u32 = 9;
+const SCHEMA_VERSION: u32 = 10;
 const MAXIMUM_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 const MAX_CALLBACK_PAYLOAD_BYTES: usize = 12 * 1024;
 const MAX_PENDING_CALLBACKS: u32 = 1_000;
@@ -609,6 +609,27 @@ pub enum ManagedClaimOutboxState {
     Pending,
     Empty,
     Assigned,
+    Held,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedClaimHoldReason {
+    AssignedPayloadInvalid,
+}
+
+impl ManagedClaimHoldReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AssignedPayloadInvalid => "assigned_payload_invalid",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "assigned_payload_invalid" => Ok(Self::AssignedPayloadInvalid),
+            _ => Err(StoreError::InvalidStoredValue("managed claim hold reason")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -617,6 +638,7 @@ pub struct ManagedClaimOutboxRecord {
     pub state: ManagedClaimOutboxState,
     pub assignment: Option<FleetAssignment>,
     pub retry_after_seconds: Option<u16>,
+    pub hold_reason: Option<ManagedClaimHoldReason>,
     pub updated_at_ms: i64,
 }
 
@@ -1029,6 +1051,43 @@ impl SqliteStore {
                 PRAGMA user_version = 9;",
             )?;
             transaction.commit()?;
+            return Self::migrate(connection);
+        }
+
+        if version == 9 {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(
+                "ALTER TABLE managed_claim_outbox RENAME TO managed_claim_outbox_v9;
+                CREATE TABLE managed_claim_outbox (
+                    singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+                    request_id TEXT NOT NULL UNIQUE,
+                    state TEXT NOT NULL CHECK (state IN ('pending', 'empty', 'assigned', 'held')),
+                    assignment_json TEXT CHECK (state = 'held' OR assignment_json IS NULL OR length(assignment_json) <= 98304),
+                    retry_after_seconds INTEGER CHECK (retry_after_seconds IS NULL OR retry_after_seconds BETWEEN 1 AND 300),
+                    hold_reason TEXT CHECK (hold_reason IS NULL OR hold_reason = 'assigned_payload_invalid'),
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    CHECK (
+                        (state = 'assigned' AND assignment_json IS NOT NULL)
+                        OR (state IN ('pending', 'empty') AND assignment_json IS NULL)
+                        OR state = 'held'
+                    ),
+                    CHECK ((state = 'empty' AND retry_after_seconds IS NOT NULL) OR (state != 'empty' AND retry_after_seconds IS NULL)),
+                    CHECK ((state = 'held' AND hold_reason IS NOT NULL) OR (state != 'held' AND hold_reason IS NULL))
+                );
+                INSERT INTO managed_claim_outbox (
+                    singleton, request_id, state, assignment_json, retry_after_seconds,
+                    hold_reason, created_at_ms, updated_at_ms
+                )
+                SELECT singleton, request_id, state, assignment_json, retry_after_seconds,
+                       NULL, created_at_ms, updated_at_ms
+                FROM managed_claim_outbox_v9;
+                DROP TABLE managed_claim_outbox_v9;
+                INSERT INTO schema_migrations(version, applied_at_ms) VALUES (10, 0);
+                PRAGMA user_version = 10;",
+            )?;
+            transaction.commit()?;
             return Ok(());
         }
 
@@ -1166,8 +1225,42 @@ impl SqliteStore {
     }
 
     pub fn managed_claim_outbox(&self) -> Result<Option<ManagedClaimOutboxRecord>, StoreError> {
+        let mut connection = self.lock()?;
+        match load_managed_claim_outbox(&connection) {
+            Err(StoreError::InvalidStoredValue("managed claim assignment")) => {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let changed = transaction.execute(
+                    "UPDATE managed_claim_outbox
+                     SET state = 'held', hold_reason = ?1, updated_at_ms = ?2
+                     WHERE singleton = 1 AND state = 'assigned'",
+                    params![
+                        ManagedClaimHoldReason::AssignedPayloadInvalid.as_str(),
+                        now_ms()
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(StoreError::InvalidStoredValue("managed claim assignment"));
+                }
+                let record = load_managed_claim_outbox(&transaction)?
+                    .ok_or(StoreError::ManagedClaimOutboxNotFound)?;
+                transaction.commit()?;
+                Ok(Some(record))
+            }
+            result => result,
+        }
+    }
+
+    /// Reports whether managed assignment intake is stopped for manual review.
+    pub fn managed_claim_reconciliation_required(&self) -> Result<bool, StoreError> {
         let connection = self.lock()?;
-        load_managed_claim_outbox(&connection)
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_claim_outbox WHERE state = 'held')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
     }
 
     /// Records a single response for the exact persisted claim request. A
@@ -1208,6 +1301,7 @@ impl SqliteStore {
             ManagedClaimOutboxState::Pending => "pending",
             ManagedClaimOutboxState::Empty => "empty",
             ManagedClaimOutboxState::Assigned => "assigned",
+            ManagedClaimOutboxState::Held => "held",
         };
 
         let mut connection = self.lock()?;
@@ -1255,7 +1349,12 @@ impl SqliteStore {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_managed_claim_outbox(&transaction)?
             .ok_or(StoreError::ManagedClaimOutboxNotFound)?;
-        if current.request_id != request_id || current.state == ManagedClaimOutboxState::Pending {
+        if current.request_id != request_id
+            || !matches!(
+                current.state,
+                ManagedClaimOutboxState::Empty | ManagedClaimOutboxState::Assigned
+            )
+        {
             return Err(StoreError::ManagedClaimOutboxConflict);
         }
         let changed = transaction.execute(
@@ -3437,6 +3536,8 @@ impl SqliteStore {
                  SELECT 1 FROM run_records WHERE lifecycle_state != 'execution_terminal'
              ) OR EXISTS(
                  SELECT 1 FROM execution_slot
+             ) OR EXISTS(
+                 SELECT 1 FROM managed_claim_outbox WHERE state = 'held'
              )",
             [],
             |row| row.get(0),
@@ -3502,14 +3603,21 @@ impl SqliteStore {
     }
 }
 
-type ManagedClaimOutboxRow = (String, String, Option<String>, Option<i64>, i64);
+type ManagedClaimOutboxRow = (
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    i64,
+);
 
 fn load_managed_claim_outbox(
     connection: &Connection,
 ) -> Result<Option<ManagedClaimOutboxRecord>, StoreError> {
     let row: Option<ManagedClaimOutboxRow> = connection
         .query_row(
-            "SELECT request_id, state, assignment_json, retry_after_seconds, updated_at_ms
+            "SELECT request_id, state, assignment_json, retry_after_seconds, hold_reason, updated_at_ms
              FROM managed_claim_outbox WHERE singleton = 1",
             [],
             |row| {
@@ -3519,11 +3627,14 @@ fn load_managed_claim_outbox(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((request_id, state, assignment_json, retry_after_seconds, updated_at_ms)) = row else {
+    let Some((request_id, state, assignment_json, retry_after_seconds, hold_reason, updated_at_ms)) =
+        row
+    else {
         return Ok(None);
     };
     let request_id = uuid::Uuid::parse_str(&request_id)
@@ -3532,11 +3643,23 @@ fn load_managed_claim_outbox(
         "pending" => ManagedClaimOutboxState::Pending,
         "empty" => ManagedClaimOutboxState::Empty,
         "assigned" => ManagedClaimOutboxState::Assigned,
+        "held" => ManagedClaimOutboxState::Held,
         _ => return Err(StoreError::InvalidStoredValue("managed claim outbox state")),
     };
-    let assignment = assignment_json
-        .map(|json| serde_json::from_str::<FleetAssignment>(&json))
+    let hold_reason = hold_reason
+        .as_deref()
+        .map(ManagedClaimHoldReason::parse)
         .transpose()?;
+    let assignment = if state == ManagedClaimOutboxState::Held {
+        None
+    } else {
+        assignment_json
+            .map(|json| {
+                serde_json::from_str::<FleetAssignment>(&json)
+                    .map_err(|_| StoreError::InvalidStoredValue("managed claim assignment"))
+            })
+            .transpose()?
+    };
     let retry_after_seconds = retry_after_seconds
         .map(|seconds| {
             u16::try_from(seconds)
@@ -3547,6 +3670,7 @@ fn load_managed_claim_outbox(
         .transpose()?;
     if (state == ManagedClaimOutboxState::Assigned) != assignment.is_some()
         || (state == ManagedClaimOutboxState::Empty) != retry_after_seconds.is_some()
+        || (state == ManagedClaimOutboxState::Held) != hold_reason.is_some()
         || assignment
             .as_ref()
             .is_some_and(|value| value.clone().into_queue_envelope().is_err())
@@ -3558,6 +3682,7 @@ fn load_managed_claim_outbox(
         state,
         assignment,
         retry_after_seconds,
+        hold_reason,
         updated_at_ms,
     }))
 }

@@ -604,7 +604,7 @@ impl AppConfig {
         let identity =
             fossil_soyuz::fleet::Identity::open(identity_file, worker_id.clone(), generation)
                 .map_err(|_| ConfigError::InvalidSecretFile("SOYUZ_FLEET_IDENTITY_FILE"))?;
-        SoyuzClient::signed(origin.clone(), identity)
+        SoyuzClient::signed_with_timeout(origin.clone(), identity, self.request_timeout)
             .map(Some)
             .map_err(|_| ConfigError::InvalidValue("SOYUZ_API_CONFIGURATION"))
     }

@@ -11,6 +11,7 @@ use fossil_soyuz::{
 };
 use fossil_storage::{ManagedClaimOutboxState, SqliteStore};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
+use rusty_fossil::managed_fleet::ManagedFleetRuntime;
 use secrecy::SecretString;
 use std::path::Path;
 use std::sync::Arc;
@@ -305,6 +306,116 @@ async fn lost_assignment_reply_reuses_durable_request_and_never_claims_twice() {
     assert_eq!(replay.request_count("claim"), 1);
     assert_eq!(replay.request_count("started"), 1);
     assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+}
+
+struct HeldOutboxProbe {
+    claim_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ManagedFleetAssignmentApi for HeldOutboxProbe {
+    async fn claim_assignment(
+        &self,
+        _request_id: Uuid,
+    ) -> Result<ManagedFleetClaimResponse, SoyuzClientError> {
+        self.claim_calls.fetch_add(1, Ordering::SeqCst);
+        Err(SoyuzClientError::Protocol)
+    }
+
+    async fn managed_heartbeat(&self, _active: u16) -> Result<String, SoyuzClientError> {
+        Ok("enabled".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn held_assigned_outbox_survives_restart_without_claim_or_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node/state.sqlite3");
+    let worker_id = WorkerId::parse("fleet_node_held").unwrap();
+    let store = SqliteStore::open(&path).unwrap();
+    let pending = store.prepare_managed_claim().unwrap();
+    let envelope = fresh_envelope();
+    let claim_callback_id = ClaimCallbackId::new();
+    let assignment = FleetAssignment {
+        run_id: envelope.run_id,
+        contract_version: ContractVersion::V1,
+        created_at: envelope.created_at.clone(),
+        correlation_id: envelope.correlation_id.clone(),
+        request_id: envelope.request_id.clone(),
+        request_hash: FleetAssignment::canonical_request_hash(&envelope.request).unwrap(),
+        claim_callback_id,
+        claim_expires_at: (OffsetDateTime::now_utc() + time::Duration::minutes(2))
+            .format(&Rfc3339)
+            .unwrap(),
+        scope: FleetAssignmentScope {
+            repo_url: envelope.request.repo_url.clone(),
+            git_ref: envelope.request.git_ref.clone(),
+            task_mode: envelope.request.task_mode.clone(),
+            publish_mode: envelope.request.publish_mode.clone(),
+        },
+        request: envelope.request,
+    };
+    store
+        .record_managed_claim_response(pending.request_id, Some(assignment), None)
+        .unwrap();
+    drop(store);
+
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE managed_claim_outbox SET assignment_json = NULL WHERE singleton = 1;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let restarted_store = SqliteStore::open(&path).unwrap();
+    let held = restarted_store.managed_claim_outbox().unwrap().unwrap();
+    assert_eq!(held.request_id, pending.request_id);
+    assert_eq!(held.state, ManagedClaimOutboxState::Held);
+    assert!(
+        restarted_store
+            .managed_claim_reconciliation_required()
+            .unwrap()
+    );
+    assert!(!restarted_store.intake_capacity_available().unwrap());
+
+    let simulator = SoyuzSimulator::start(SOYUZ_TOKEN).await.unwrap();
+    let soyuz = SoyuzClient::new(
+        SoyuzClientConfig::new(
+            Url::parse(&simulator.uri()).unwrap(),
+            SecretString::from(SOYUZ_TOKEN),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let coordinator = Arc::new(AuthorizationCoordinator::new(
+        Arc::new(soyuz),
+        restarted_store.clone(),
+        worker_id.clone(),
+    ));
+    let api = Arc::new(HeldOutboxProbe {
+        claim_calls: AtomicUsize::new(0),
+    });
+    let runtime = ManagedFleetRuntime::new(
+        worker_id,
+        api.clone(),
+        coordinator,
+        restarted_store.clone(),
+        Duration::from_secs(15),
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let runtime_task = tokio::spawn(runtime.run(shutdown_rx));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    shutdown_tx.send(true).unwrap();
+    runtime_task.await.unwrap();
+
+    assert_eq!(api.claim_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(restarted_store.run_count().unwrap(), 0);
+    let still_held = restarted_store.prepare_managed_claim().unwrap();
+    assert_eq!(still_held.request_id, pending.request_id);
+    assert_eq!(still_held.state, ManagedClaimOutboxState::Held);
 }
 
 #[tokio::test]

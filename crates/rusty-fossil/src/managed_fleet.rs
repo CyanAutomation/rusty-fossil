@@ -124,7 +124,7 @@ async fn run_assignments(
     enabled: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut backoff_seconds = 1u64;
+    let mut retry_backoff = RetryBackoff::default();
     loop {
         if *shutdown.borrow() {
             return;
@@ -142,11 +142,9 @@ async fn run_assignments(
                 match store.prepare_managed_claim() {
                     Ok(record) => record,
                     Err(_) => {
-                        if !sleep_or_shutdown(jitter_seconds(backoff_seconds), &mut shutdown).await
-                        {
+                        if !sleep_or_shutdown(retry_backoff.next_delay(), &mut shutdown).await {
                             return;
                         }
-                        backoff_seconds = backoff_seconds.saturating_mul(2).min(60);
                         continue;
                     }
                 }
@@ -158,10 +156,9 @@ async fn run_assignments(
                 continue;
             }
             Err(_) => {
-                if !sleep_or_shutdown(jitter_seconds(backoff_seconds), &mut shutdown).await {
+                if !sleep_or_shutdown(retry_backoff.next_delay(), &mut shutdown).await {
                     return;
                 }
-                backoff_seconds = backoff_seconds.saturating_mul(2).min(60);
                 continue;
             }
         };
@@ -188,23 +185,24 @@ async fn run_assignments(
                         } else {
                             None
                         };
-                        if store
+                        let persisted = store
                             .record_managed_claim_response(
                                 outbox.request_id,
                                 response.assignment,
                                 retry_after,
                             )
-                            .is_err()
-                        {
+                            .is_ok();
+                        if persisted {
+                            retry_backoff.reset_after_durable_success();
+                        } else {
                             tracing::error!(
                                 request_id = %outbox.request_id,
-                                "managed assignment response could not be persisted"
+                                "managed assignment response could not be durably persisted; retrying the same logical request"
                             );
-                            if !sleep_or_shutdown(5, &mut shutdown).await {
+                            if !sleep_or_shutdown(retry_backoff.next_delay(), &mut shutdown).await {
                                 return;
                             }
                         }
-                        backoff_seconds = 1;
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -212,12 +210,20 @@ async fn run_assignments(
                             "managed assignment claim failed; the same durable request ID will be retried"
                         );
                         let delay = if error.is_retryable() {
-                            backoff_seconds
+                            retry_backoff.next_delay()
                         } else {
                             DEFAULT_IDLE_RETRY_SECONDS
                         };
-                        backoff_seconds = backoff_seconds.saturating_mul(2).min(60);
-                        if !sleep_or_shutdown(jitter_seconds(delay), &mut shutdown).await {
+                        if !sleep_or_shutdown(
+                            if error.is_retryable() {
+                                delay
+                            } else {
+                                jitter_seconds(delay)
+                            },
+                            &mut shutdown,
+                        )
+                        .await
+                        {
                             return;
                         }
                     }
@@ -245,12 +251,13 @@ async fn run_assignments(
                     }
                     continue;
                 }
-                if store.finish_managed_claim(outbox.request_id).is_err()
-                    && !sleep_or_shutdown(5, &mut shutdown).await
-                {
-                    return;
+                if store.finish_managed_claim(outbox.request_id).is_err() {
+                    if !sleep_or_shutdown(retry_backoff.next_delay(), &mut shutdown).await {
+                        return;
+                    }
+                } else {
+                    retry_backoff.reset_after_durable_success();
                 }
-                backoff_seconds = 1;
             }
             ManagedClaimOutboxState::Assigned => {
                 let Some(assignment) = outbox.assignment else {
@@ -274,11 +281,11 @@ async fn run_assignments(
                     QueueDisposition::Acknowledge => {
                         if store.finish_managed_claim(outbox.request_id).is_err() {
                             tracing::error!("managed assignment completion could not be persisted");
-                            if !sleep_or_shutdown(5, &mut shutdown).await {
+                            if !sleep_or_shutdown(retry_backoff.next_delay(), &mut shutdown).await {
                                 return;
                             }
                         } else {
-                            backoff_seconds = 1;
+                            retry_backoff.reset_after_durable_success();
                         }
                     }
                     QueueDisposition::Retry { delay_seconds } => {
@@ -293,7 +300,50 @@ async fn run_assignments(
                     }
                 }
             }
+            ManagedClaimOutboxState::Held => {
+                tracing::error!(
+                    request_id = %outbox.request_id,
+                    hold_reason = ?outbox.hold_reason,
+                    "managed assignment is durably held; stop claims and reconcile Soyuz ownership and start state before recovery"
+                );
+                if !sleep_or_shutdown(DEFAULT_IDLE_RETRY_SECONDS, &mut shutdown).await {
+                    return;
+                }
+            }
         }
+    }
+}
+
+#[derive(Debug)]
+struct RetryBackoff {
+    next_base_seconds: u64,
+}
+
+impl Default for RetryBackoff {
+    fn default() -> Self {
+        Self {
+            next_base_seconds: 1,
+        }
+    }
+}
+
+impl RetryBackoff {
+    fn next_delay(&mut self) -> u64 {
+        self.next_delay_with_entropy(Uuid::new_v4().as_u128() as u64)
+    }
+
+    fn next_delay_with_entropy(&mut self, entropy: u64) -> u64 {
+        const MAX_BACKOFF_SECONDS: u64 = 60;
+        let base = self.next_base_seconds.clamp(1, MAX_BACKOFF_SECONDS);
+        self.next_base_seconds = base.saturating_mul(2).min(MAX_BACKOFF_SECONDS);
+        let spread = (base / 5).max(1);
+        let width = spread.saturating_add(1);
+        let jitter = ((u128::from(entropy) * u128::from(width)) >> 64) as u64;
+        base.saturating_add(jitter).min(MAX_BACKOFF_SECONDS)
+    }
+
+    fn reset_after_durable_success(&mut self) {
+        self.next_base_seconds = 1;
     }
 }
 
@@ -319,6 +369,29 @@ async fn sleep_or_shutdown(seconds: u64, shutdown: &mut watch::Receiver<bool>) -
     tokio::select! {
         _ = tokio::time::sleep(Duration::from_secs(seconds.clamp(1, MAX_RETRY_SECONDS))) => true,
         changed = shutdown.changed() => changed.is_ok() && !*shutdown.borrow(),
+    }
+}
+
+#[cfg(test)]
+mod retry_backoff_tests {
+    use super::RetryBackoff;
+
+    #[test]
+    fn storage_failure_backoff_increases_with_jitter_and_resets_after_recovery() {
+        let mut backoff = RetryBackoff::default();
+        let minimum_jitter_delays: Vec<_> =
+            (0..8).map(|_| backoff.next_delay_with_entropy(0)).collect();
+        assert_eq!(minimum_jitter_delays, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+
+        backoff.reset_after_durable_success();
+        assert_eq!(backoff.next_delay_with_entropy(0), 1);
+
+        let mut maximum_jitter = RetryBackoff::default();
+        let delayed = (0..8)
+            .map(|_| maximum_jitter.next_delay_with_entropy(u64::MAX))
+            .collect::<Vec<_>>();
+        assert_eq!(delayed, vec![2, 3, 5, 9, 19, 38, 60, 60]);
+        assert!(delayed.iter().all(|delay| (1..=60).contains(delay)));
     }
 }
 

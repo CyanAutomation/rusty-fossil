@@ -1538,6 +1538,7 @@ dependencies = [
  "fossil-workspace",
  "http-body-util",
  "ring",
+ "rusqlite",
  "secrecy",
  "serde",
  "serde_json",

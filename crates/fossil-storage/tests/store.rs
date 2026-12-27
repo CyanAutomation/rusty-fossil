@@ -158,6 +158,104 @@ fn managed_claim_outbox_retires_no_work_response_before_the_next_request() {
 }
 
 #[test]
+fn failed_managed_claim_response_persistence_reuses_request_after_restart() {
+    let directory = tempdir().unwrap();
+    let path = state_path(directory.path());
+    let store = SqliteStore::open(&path).unwrap();
+    let pending = store.prepare_managed_claim().unwrap();
+    drop(store);
+
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_managed_assignment_response
+             BEFORE UPDATE ON managed_claim_outbox
+             WHEN NEW.state = 'assigned'
+             BEGIN SELECT RAISE(ABORT, 'injected durable response failure'); END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let reopened = SqliteStore::open(&path).unwrap();
+    assert!(
+        reopened
+            .record_managed_claim_response(pending.request_id, Some(managed_assignment()), None)
+            .is_err()
+    );
+    assert_eq!(
+        reopened.prepare_managed_claim().unwrap().request_id,
+        pending.request_id
+    );
+    drop(reopened);
+
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch("DROP TRIGGER reject_managed_assignment_response;")
+        .unwrap();
+    drop(connection);
+
+    let recovered = SqliteStore::open(&path).unwrap();
+    let replay = recovered.prepare_managed_claim().unwrap();
+    assert_eq!(replay.request_id, pending.request_id);
+    let persisted = recovered
+        .record_managed_claim_response(replay.request_id, Some(managed_assignment()), None)
+        .unwrap();
+    assert_eq!(persisted.request_id, pending.request_id);
+    assert_eq!(
+        persisted.state,
+        fossil_storage::ManagedClaimOutboxState::Assigned
+    );
+}
+
+#[test]
+fn invalid_assigned_managed_claim_is_held_durably_for_reconciliation() {
+    let directory = tempdir().unwrap();
+    let path = state_path(directory.path());
+    let store = SqliteStore::open(&path).unwrap();
+    let pending = store.prepare_managed_claim().unwrap();
+    store
+        .record_managed_claim_response(pending.request_id, Some(managed_assignment()), None)
+        .unwrap();
+    drop(store);
+
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE managed_claim_outbox SET assignment_json = NULL WHERE singleton = 1;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let reopened = SqliteStore::open(&path).unwrap();
+    let held = reopened.managed_claim_outbox().unwrap().unwrap();
+    assert_eq!(held.request_id, pending.request_id);
+    assert_eq!(held.state, fossil_storage::ManagedClaimOutboxState::Held);
+    assert_eq!(
+        held.hold_reason,
+        Some(fossil_storage::ManagedClaimHoldReason::AssignedPayloadInvalid)
+    );
+    assert!(matches!(
+        reopened.finish_managed_claim(pending.request_id),
+        Err(StoreError::ManagedClaimOutboxConflict)
+    ));
+    drop(reopened);
+
+    let after_restart = SqliteStore::open(&path).unwrap();
+    let held_after_restart = after_restart.managed_claim_outbox().unwrap().unwrap();
+    assert_eq!(held_after_restart.request_id, pending.request_id);
+    assert_eq!(
+        held_after_restart.state,
+        fossil_storage::ManagedClaimOutboxState::Held
+    );
+    assert_eq!(
+        held_after_restart.hold_reason,
+        Some(fossil_storage::ManagedClaimHoldReason::AssignedPayloadInvalid)
+    );
+    assert!(!after_restart.intake_capacity_available().unwrap());
+}
+
+#[test]
 fn unstarted_managed_reservation_can_be_retired_after_canonical_stale_proof() {
     let directory = tempdir().unwrap();
     let store = SqliteStore::open(state_path(directory.path())).unwrap();
@@ -1407,7 +1505,7 @@ async fn v4_launch_rows_migrate_without_inventing_missing_identity_or_deadline()
              ALTER TABLE run_records DROP COLUMN expires_at_ms;
              DROP TABLE publication_artifacts;
              DROP TABLE managed_claim_outbox;
-             DELETE FROM schema_migrations WHERE version IN (5, 6, 7, 8, 9);
+             DELETE FROM schema_migrations WHERE version IN (5, 6, 7, 8, 9, 10);
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -2436,7 +2534,7 @@ fn schema_v2_callback_outbox_migrates_retry_state_without_losing_rows() {
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let publication_table: String = connection
         .query_row(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'publication_artifacts'",
