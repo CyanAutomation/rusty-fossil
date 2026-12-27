@@ -1,15 +1,21 @@
-use super::SoyuzClientError as Error;
+use super::{
+    Auth, FleetAssignment, ManagedFleetAssignmentApi, ManagedFleetClaimResponse,
+    SoyuzClientError as Error,
+};
+use async_trait::async_trait;
 use ring::{
     digest::{SHA256, digest},
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
 };
+use std::time::Duration;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
+use uuid::Uuid;
 fn hex(data: &[u8]) -> String {
     use std::fmt::Write;
     let mut s = String::new();
@@ -300,6 +306,79 @@ impl SoyuzClient {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignmentClaimRequest {
+    request_id: Uuid,
+    available: u8,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssignmentClaimResponse {
+    request_id: String,
+    assignment: FleetAssignment,
+}
+
+#[async_trait]
+impl ManagedFleetAssignmentApi for SoyuzClient {
+    async fn claim_assignment(&self, request_id: Uuid) -> Result<ManagedFleetClaimResponse, Error> {
+        if !matches!(&self.auth, Auth::Fleet(_)) {
+            return Err(Error::InvalidConfiguration);
+        }
+        let request = self
+            .request(reqwest::Method::POST, "/v1/worker/assignments/claim")
+            .header("idempotency-key", request_id.to_string())
+            .json(&AssignmentClaimRequest {
+                request_id,
+                available: 1,
+            });
+        let response = self.execute_signed(request).await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| (1..=300).contains(seconds))
+                .map(Duration::from_secs);
+            if !super::read_limited_body(response).await?.is_empty() {
+                return Err(Error::Protocol);
+            }
+            return Ok(ManagedFleetClaimResponse {
+                assignment: None,
+                retry_after,
+            });
+        }
+
+        let body = super::read_limited_body(response).await?;
+        if !status.is_success() {
+            return Err(super::classify_response_error(status, &body));
+        }
+        let response: super::ApiSuccess<AssignmentClaimResponse> =
+            serde_json::from_slice(&body).map_err(|_| Error::Protocol)?;
+        if response.data.request_id != request_id.to_string()
+            || response
+                .data
+                .assignment
+                .clone()
+                .into_queue_envelope()
+                .is_err()
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(ManagedFleetClaimResponse {
+            assignment: Some(response.data.assignment),
+            retry_after: None,
+        })
+    }
+
+    async fn managed_heartbeat(&self, active: u16) -> Result<String, Error> {
+        self.heartbeat(active).await
+    }
+}
+
 pub fn validate_origin(origin: &url::Url) -> Result<(), Error> {
     if origin.scheme() != "https"
         || origin.host_str().is_none()
@@ -341,6 +420,41 @@ fn signed_only() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_body_matches_soyuz_fleet_v1_contract() {
+        let request_id = Uuid::parse_str("01923456-1234-7000-8000-012345678902").unwrap();
+        let body = serde_json::to_string(&AssignmentClaimRequest {
+            request_id,
+            available: 1,
+        })
+        .unwrap();
+        assert_eq!(
+            body,
+            r#"{"requestId":"01923456-1234-7000-8000-012345678902","available":1}"#
+        );
+    }
+
+    #[test]
+    fn canonical_request_hash_excludes_admission_trace_metadata() {
+        let envelope = fossil_core::queue::QueueEnvelope::parse(include_bytes!(
+            "../../fossil-core/tests/fixtures/queue-v1-valid.json"
+        ))
+        .unwrap();
+        let expected = FleetAssignment::canonical_request_hash(&envelope.request).unwrap();
+        let mut replay = envelope.request;
+        replay.idempotency_key =
+            Some(Uuid::parse_str("01923456-1234-7000-8000-012345678902").unwrap());
+        replay.tracing = Some(fossil_core::queue::TracingMetadata {
+            correlation_id: Some(Uuid::parse_str("01923456-1234-7000-8000-012345678901").unwrap()),
+            request_id: None,
+        });
+        assert_eq!(
+            FleetAssignment::canonical_request_hash(&replay).unwrap(),
+            expected
+        );
+    }
+
     #[test]
     fn soyuz_vectors() {
         let vectors: Vec<serde_json::Value> =

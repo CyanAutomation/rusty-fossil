@@ -122,6 +122,10 @@ pub struct AppConfig {
     pub testacoda_pr_v4_enabled: bool,
     pub testacoda_approval_file: Option<PathBuf>,
     pub queue_intake_mode: QueueIntakeMode,
+    pub managed_fleet_enabled: bool,
+    pub fleet_identity_file: Option<PathBuf>,
+    pub fleet_generation: Option<u32>,
+    pub managed_fleet_heartbeat_interval: Duration,
     pub polling_interval: Duration,
     pub request_timeout: Duration,
     pub state_dir: PathBuf,
@@ -171,6 +175,16 @@ impl fmt::Debug for AppConfig {
                 &self.supervisor_ipc_token_file.is_some(),
             )
             .field("queue_intake_mode", &self.queue_intake_mode)
+            .field("managed_fleet_enabled", &self.managed_fleet_enabled)
+            .field(
+                "fleet_identity_file_configured",
+                &self.fleet_identity_file.is_some(),
+            )
+            .field("fleet_generation", &self.fleet_generation)
+            .field(
+                "managed_fleet_heartbeat_interval",
+                &self.managed_fleet_heartbeat_interval,
+            )
             .field("testacoda_pilot_enabled", &self.testacoda_pilot_enabled)
             .field("testacoda_pr_enabled", &self.testacoda_pr_enabled)
             .field("testacoda_pr_v2_enabled", &self.testacoda_pr_v2_enabled)
@@ -248,19 +262,36 @@ impl AppConfig {
                 .filter(|v| !v.trim().is_empty())
         };
         let mode = DeploymentMode::parse(get("RUSTY_FOSSIL_ENV"))?;
+        let managed_fleet_enabled = match get("RUSTY_FOSSIL_MANAGED_FLEET_ENABLED") {
+            None | Some("false") => false,
+            Some("true") => true,
+            _ => {
+                return Err(ConfigError::InvalidValue(
+                    "RUSTY_FOSSIL_MANAGED_FLEET_ENABLED",
+                ));
+            }
+        };
         let soyuz_api_origin = get("SOYUZ_API_ORIGIN")
             .map(|value| parse_api_origin(value, mode))
             .transpose()?;
-        let worker_api_token = read_secret(
-            &values,
-            "SOYUZ_WORKER_API_TOKEN_FILE",
-            "SOYUZ_WORKER_API_TOKEN",
-        )?;
-        let cloudflare_queue_token = read_secret(
-            &values,
-            "CLOUDFLARE_QUEUE_TOKEN_FILE",
-            "CLOUDFLARE_QUEUE_TOKEN",
-        )?;
+        let worker_api_token = if managed_fleet_enabled {
+            None
+        } else {
+            read_secret(
+                &values,
+                "SOYUZ_WORKER_API_TOKEN_FILE",
+                "SOYUZ_WORKER_API_TOKEN",
+            )?
+        };
+        let cloudflare_queue_token = if managed_fleet_enabled {
+            None
+        } else {
+            read_secret(
+                &values,
+                "CLOUDFLARE_QUEUE_TOKEN_FILE",
+                "CLOUDFLARE_QUEUE_TOKEN",
+            )?
+        };
         let cloudflare_account_id = get("CLOUDFLARE_ACCOUNT_ID")
             .map(|value| parse_resource_id(value, "CLOUDFLARE_ACCOUNT_ID"))
             .transpose()?;
@@ -273,6 +304,12 @@ impl AppConfig {
         let worker_id = get("SOYUZ_WORKER_ID")
             .map(|value| {
                 WorkerId::parse(value).map_err(|_| ConfigError::InvalidValue("SOYUZ_WORKER_ID"))
+            })
+            .transpose()?;
+        let fleet_identity_file = get("SOYUZ_FLEET_IDENTITY_FILE").map(PathBuf::from);
+        let fleet_generation = get("SOYUZ_FLEET_GENERATION")
+            .map(|value| {
+                parse_bounded_u32(Some(value), 1, 1, 999_999_999, "SOYUZ_FLEET_GENERATION")
             })
             .transpose()?;
         let senku_api_origin = get("SENKU_API_ORIGIN")
@@ -359,6 +396,13 @@ impl AppConfig {
             300,
             "RUSTY_FOSSIL_REQUEST_TIMEOUT_SECONDS",
         )?;
+        let managed_fleet_heartbeat_interval = parse_seconds(
+            get("RUSTY_FOSSIL_MANAGED_HEARTBEAT_SECONDS"),
+            60,
+            15,
+            300,
+            "RUSTY_FOSSIL_MANAGED_HEARTBEAT_SECONDS",
+        )?;
         let state_dir = PathBuf::from(get("RUSTY_FOSSIL_STATE_DIR").unwrap_or("./state"));
         let log_level = LogLevel::parse(get("RUSTY_FOSSIL_LOG_LEVEL"))?;
         let bind = get("RUSTY_FOSSIL_BIND")
@@ -387,26 +431,64 @@ impl AppConfig {
             testacoda_pr_v4_enabled,
             testacoda_approval_file: get("RUSTY_FOSSIL_TESTACODA_APPROVAL_FILE").map(PathBuf::from),
             queue_intake_mode,
+            managed_fleet_enabled,
+            fleet_identity_file,
+            fleet_generation,
+            managed_fleet_heartbeat_interval,
             polling_interval,
             request_timeout,
             state_dir,
             log_level,
             bind,
         };
+        if managed_fleet_enabled {
+            if config.soyuz_api_origin.is_none()
+                || config.worker_id.is_none()
+                || config.fleet_identity_file.is_none()
+                || config.fleet_generation.is_none()
+                || config.supervisor_socket_path.is_none()
+                || config.supervisor_ipc_token_file.is_none()
+            {
+                return Err(ConfigError::MissingRequiredConfiguration(
+                    "managed fleet requires signed Soyuz identity and authenticated supervisor IPC configuration".to_owned(),
+                ));
+            }
+            if config
+                .soyuz_api_origin
+                .as_ref()
+                .is_some_and(|origin| fossil_soyuz::fleet::validate_origin(origin).is_err())
+            {
+                return Err(ConfigError::InvalidValue("SOYUZ_API_ORIGIN"));
+            }
+            if config
+                .fleet_identity_file
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+            {
+                return Err(ConfigError::InvalidValue("SOYUZ_FLEET_IDENTITY_FILE"));
+            }
+            if config.queue_intake_mode == QueueIntakeMode::Controlled {
+                return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_QUEUE_INTAKE"));
+            }
+        }
         if config.testacoda_pilot_enabled
             || config.testacoda_pr_enabled
             || config.testacoda_pr_v2_enabled
             || config.testacoda_pr_v3_enabled
             || config.testacoda_pr_v4_enabled
         {
-            let soyuz_configured = config.soyuz_api_origin.is_some()
-                && config.worker_api_token.is_some()
-                && config.worker_id.is_some();
+            let soyuz_identity_configured = config.soyuz_api_origin.is_some()
+                && config.worker_id.is_some()
+                && if config.managed_fleet_enabled {
+                    config.fleet_identity_file.is_some() && config.fleet_generation.is_some()
+                } else {
+                    config.worker_api_token.is_some()
+                };
             let supervisor_configured = config.supervisor_socket_path.is_some()
                 && config.supervisor_ipc_token_file.is_some();
-            if !(soyuz_configured && supervisor_configured) {
+            if !(soyuz_identity_configured && supervisor_configured) {
                 return Err(ConfigError::MissingRequiredConfiguration(
-                    "Testacoda profiles require Soyuz credentials and authenticated supervisor IPC"
+                    "Testacoda profiles require Soyuz identity and authenticated supervisor IPC"
                         .to_owned(),
                 ));
             }
@@ -455,6 +537,9 @@ impl AppConfig {
     }
 
     pub fn cloudflare_queue_config(&self) -> Result<Option<CloudflareQueueConfig>, ConfigError> {
+        if self.managed_fleet_enabled {
+            return Ok(None);
+        }
         let queue_id = match self.queue_intake_mode {
             QueueIntakeMode::Paused => self.cloudflare_queue_id.as_ref(),
             QueueIntakeMode::Controlled => self.controlled_queue_id.as_ref(),
@@ -489,12 +574,37 @@ impl AppConfig {
     }
 
     pub fn soyuz_client(&self) -> Result<Option<SoyuzClient>, ConfigError> {
+        if self.managed_fleet_enabled {
+            return Ok(None);
+        }
         let (Some(origin), Some(token)) = (&self.soyuz_api_origin, &self.worker_api_token) else {
             return Ok(None);
         };
         let config = SoyuzClientConfig::new(origin.clone(), token.clone(), self.request_timeout)
             .map_err(|_| ConfigError::InvalidValue("SOYUZ_API_CONFIGURATION"))?;
         SoyuzClient::new(config)
+            .map(Some)
+            .map_err(|_| ConfigError::InvalidValue("SOYUZ_API_CONFIGURATION"))
+    }
+
+    pub fn managed_fleet_client(&self) -> Result<Option<SoyuzClient>, ConfigError> {
+        if !self.managed_fleet_enabled {
+            return Ok(None);
+        }
+        let (Some(origin), Some(worker_id), Some(identity_file), Some(generation)) = (
+            &self.soyuz_api_origin,
+            &self.worker_id,
+            &self.fleet_identity_file,
+            self.fleet_generation,
+        ) else {
+            return Err(ConfigError::MissingRequiredConfiguration(
+                "managed fleet identity is incomplete".to_owned(),
+            ));
+        };
+        let identity =
+            fossil_soyuz::fleet::Identity::open(identity_file, worker_id.clone(), generation)
+                .map_err(|_| ConfigError::InvalidSecretFile("SOYUZ_FLEET_IDENTITY_FILE"))?;
+        SoyuzClient::signed(origin.clone(), identity)
             .map(Some)
             .map_err(|_| ConfigError::InvalidValue("SOYUZ_API_CONFIGURATION"))
     }
@@ -535,9 +645,14 @@ impl AppConfig {
         queue_transport_healthy: Option<bool>,
         runtime: RuntimeStatus,
     ) -> ReadinessReport {
-        let soyuz_configured = self.soyuz_api_origin.is_some()
-            && self.worker_api_token.is_some()
-            && self.worker_id.is_some();
+        let soyuz_identity_configured = self.soyuz_api_origin.is_some()
+            && self.worker_id.is_some()
+            && if self.managed_fleet_enabled {
+                self.fleet_identity_file.is_some() && self.fleet_generation.is_some()
+            } else {
+                self.worker_api_token.is_some()
+            };
+        let soyuz_configured = soyuz_identity_configured;
         let queue_id_configured = match self.queue_intake_mode {
             QueueIntakeMode::Paused => self.cloudflare_queue_id.is_some(),
             QueueIntakeMode::Controlled => self.controlled_queue_id.is_some(),
@@ -546,20 +661,34 @@ impl AppConfig {
             && queue_id_configured
             && self.cloudflare_queue_token.is_some();
         let mut missing_dependencies = Vec::new();
-        for (configured, name) in [
+        let mut required_configuration = vec![
             (self.soyuz_api_origin.is_some(), "soyuz_api_origin"),
-            (self.worker_api_token.is_some(), "soyuz_worker_api_token"),
             (self.worker_id.is_some(), "soyuz_worker_id"),
-            (
-                self.cloudflare_account_id.is_some(),
-                "cloudflare_account_id",
-            ),
-            (queue_id_configured, "cloudflare_queue_id"),
-            (
-                self.cloudflare_queue_token.is_some(),
-                "cloudflare_queue_token",
-            ),
-        ] {
+        ];
+        if self.managed_fleet_enabled {
+            required_configuration.extend([
+                (
+                    self.fleet_identity_file.is_some(),
+                    "soyuz_fleet_identity_file",
+                ),
+                (self.fleet_generation.is_some(), "soyuz_fleet_generation"),
+            ]);
+        } else {
+            required_configuration
+                .push((self.worker_api_token.is_some(), "soyuz_worker_api_token"));
+            required_configuration.extend([
+                (
+                    self.cloudflare_account_id.is_some(),
+                    "cloudflare_account_id",
+                ),
+                (queue_id_configured, "cloudflare_queue_id"),
+                (
+                    self.cloudflare_queue_token.is_some(),
+                    "cloudflare_queue_token",
+                ),
+            ]);
+        }
+        for (configured, name) in required_configuration {
             if !configured {
                 missing_dependencies.push(name.to_owned());
             }
@@ -834,6 +963,11 @@ mod tests {
         let default = AppConfig::from_pairs([]).unwrap();
         assert_eq!(default.cloudflare_queue_visibility_timeout_ms, 60_000);
         assert_eq!(default.queue_intake_mode, QueueIntakeMode::Paused);
+        assert!(!default.managed_fleet_enabled);
+        assert_eq!(
+            default.managed_fleet_heartbeat_interval,
+            Duration::from_secs(60)
+        );
         assert!(!default.testacoda_pilot_enabled);
 
         let configured = AppConfig::from_pairs([(
@@ -851,6 +985,108 @@ mod tests {
                 "CLOUDFLARE_QUEUE_VISIBILITY_TIMEOUT_MS"
             ))
         ));
+    }
+
+    #[test]
+    fn managed_fleet_is_explicit_default_off_and_ignores_legacy_transport_secrets() {
+        let incomplete = AppConfig::from_pairs([(
+            "RUSTY_FOSSIL_MANAGED_FLEET_ENABLED".to_owned(),
+            "true".to_owned(),
+        )]);
+        assert!(matches!(
+            incomplete,
+            Err(ConfigError::MissingRequiredConfiguration(_))
+        ));
+
+        let managed = AppConfig::from_pairs([
+            (
+                "RUSTY_FOSSIL_MANAGED_FLEET_ENABLED".to_owned(),
+                "true".to_owned(),
+            ),
+            (
+                "SOYUZ_API_ORIGIN".to_owned(),
+                "https://soyuz.example".to_owned(),
+            ),
+            ("SOYUZ_WORKER_ID".to_owned(), "node_lab_1".to_owned()),
+            (
+                "SOYUZ_FLEET_IDENTITY_FILE".to_owned(),
+                "/var/lib/rusty-fossil/fleet/node_lab_1-1.pk8".to_owned(),
+            ),
+            ("SOYUZ_FLEET_GENERATION".to_owned(), "1".to_owned()),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_SOCKET".to_owned(),
+                "/run/rusty-fossil/supervisor.sock".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE".to_owned(),
+                "/run/secrets/fossil_supervisor_ipc_token".to_owned(),
+            ),
+            (
+                "SOYUZ_WORKER_API_TOKEN".to_owned(),
+                "legacy-token-must-not-be-read-or-used".to_owned(),
+            ),
+            (
+                "CLOUDFLARE_QUEUE_TOKEN_FILE".to_owned(),
+                "/does/not/exist".to_owned(),
+            ),
+        ])
+        .unwrap();
+        assert!(managed.managed_fleet_enabled);
+        assert!(managed.worker_api_token.is_none());
+        assert!(managed.cloudflare_queue_token.is_none());
+        assert!(managed.soyuz_client().unwrap().is_none());
+        assert!(managed.cloudflare_queue_config().unwrap().is_none());
+        assert_eq!(managed.fleet_generation, Some(1));
+        assert_eq!(
+            managed.managed_fleet_heartbeat_interval,
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn managed_fleet_rejects_http_and_conflicting_queue_intake() {
+        let base = [
+            (
+                "RUSTY_FOSSIL_MANAGED_FLEET_ENABLED".to_owned(),
+                "true".to_owned(),
+            ),
+            ("SOYUZ_WORKER_ID".to_owned(), "node_lab_1".to_owned()),
+            (
+                "SOYUZ_FLEET_IDENTITY_FILE".to_owned(),
+                "/var/lib/rusty-fossil/fleet/node_lab_1-1.pk8".to_owned(),
+            ),
+            ("SOYUZ_FLEET_GENERATION".to_owned(), "1".to_owned()),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_SOCKET".to_owned(),
+                "/run/rusty-fossil/supervisor.sock".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE".to_owned(),
+                "/run/secrets/fossil_supervisor_ipc_token".to_owned(),
+            ),
+        ];
+        let mut http = base.to_vec();
+        http.push((
+            "SOYUZ_API_ORIGIN".to_owned(),
+            "http://127.0.0.1:8787".to_owned(),
+        ));
+        assert!(matches!(
+            AppConfig::from_pairs(http),
+            Err(ConfigError::InvalidValue("SOYUZ_API_ORIGIN"))
+        ));
+
+        let mut queue = base.to_vec();
+        queue.extend([
+            (
+                "SOYUZ_API_ORIGIN".to_owned(),
+                "https://soyuz.example".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_QUEUE_INTAKE".to_owned(),
+                "controlled".to_owned(),
+            ),
+        ]);
+        assert!(AppConfig::from_pairs(queue).is_err());
     }
 
     #[test]

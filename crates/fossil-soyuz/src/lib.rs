@@ -3,6 +3,7 @@ use fossil_core::contract::{ApiSuccess, ContractVersion, SoyuzRunStatus};
 use fossil_core::ids::{ClaimCallbackId, DisplayId, EventId, RunId, WorkerId};
 use fossil_core::queue::{QueueEnvelope, SoyuzRunRequest};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
+use ring::digest::{SHA256, digest};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -160,6 +161,18 @@ impl SoyuzClient {
         &self,
         request: RequestBuilder,
     ) -> Result<(T, String), SoyuzClientError> {
+        let response = self.execute_signed(request).await?;
+        let status = response.status();
+        let body = read_limited_body(response).await?;
+        if !status.is_success() {
+            return Err(classify_response_error(status, &body));
+        }
+        let envelope: ApiSuccess<T> =
+            serde_json::from_slice(&body).map_err(|_| SoyuzClientError::Protocol)?;
+        Ok((envelope.data, envelope.request_id))
+    }
+
+    async fn execute_signed(&self, request: RequestBuilder) -> Result<Response, SoyuzClientError> {
         let mut request = request.build().map_err(classify_transport)?;
         match &self.auth {
             Auth::Legacy(token) => {
@@ -180,14 +193,7 @@ impl SoyuzClient {
             .execute(request)
             .await
             .map_err(classify_transport)?;
-        let status = response.status();
-        let body = read_limited_body(response).await?;
-        if !status.is_success() {
-            return Err(classify_response_error(status, &body));
-        }
-        let envelope: ApiSuccess<T> =
-            serde_json::from_slice(&body).map_err(|_| SoyuzClientError::Protocol)?;
-        Ok((envelope.data, envelope.request_id))
+        Ok(response)
     }
 
     fn run_path(run_id: RunId, suffix: &str) -> String {
@@ -474,7 +480,7 @@ pub struct SoyuzRunRead {
 /// endpoint. The signed HTTP client is intentionally supplied by the caller:
 /// enrollment keys and fleet-v1 signing remain owned by the fleet identity
 /// implementation rather than this shared worker-token client.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FleetAssignment {
     pub run_id: RunId,
@@ -495,10 +501,17 @@ pub struct FleetAssignment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedQueueAssignment {
     pub envelope: QueueEnvelope,
+    pub claim_callback_id: ClaimCallbackId,
     pub claim_expires_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedFleetClaimResponse {
+    pub assignment: Option<FleetAssignment>,
+    pub retry_after: Option<Duration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FleetAssignmentScope {
     pub repo_url: url::Url,
@@ -513,6 +526,7 @@ impl FleetAssignment {
     /// its summary scope has drifted from the immutable request. The parsed
     /// claim expiry remains available to the caller for lease enforcement.
     pub fn into_queue_envelope(self) -> Result<ManagedQueueAssignment, SoyuzClientError> {
+        let claim_callback_id = self.claim_callback_id;
         let claim_expires_at = OffsetDateTime::parse(&self.claim_expires_at, &Rfc3339)
             .map_err(|_| SoyuzClientError::Protocol)?;
         if self.request_hash.len() != 64
@@ -520,6 +534,7 @@ impl FleetAssignment {
                 .request_hash
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            || self.request_hash != Self::canonical_request_hash(&self.request)?
             || self.scope.repo_url != self.request.repo_url
             || self.scope.git_ref != self.request.git_ref
             || self.scope.task_mode != self.request.task_mode
@@ -540,8 +555,26 @@ impl FleetAssignment {
             .map_err(|_| SoyuzClientError::Protocol)?;
         Ok(ManagedQueueAssignment {
             envelope,
+            claim_callback_id,
             claim_expires_at,
         })
+    }
+
+    /// Matches Soyuz's `sha256Hex(stableStringify(executionRequest))` rule.
+    /// Admission idempotency and tracing metadata do not change task identity.
+    pub fn canonical_request_hash(request: &SoyuzRunRequest) -> Result<String, SoyuzClientError> {
+        let mut value = serde_json::to_value(request).map_err(|_| SoyuzClientError::Protocol)?;
+        let object = value.as_object_mut().ok_or(SoyuzClientError::Protocol)?;
+        object.remove("idempotencyKey");
+        object.remove("tracing");
+        let bytes = serde_json::to_vec(&value).map_err(|_| SoyuzClientError::Protocol)?;
+        let digest = digest(&SHA256, &bytes);
+        let mut output = String::with_capacity(64);
+        for byte in digest.as_ref() {
+            use std::fmt::Write as _;
+            write!(output, "{byte:02x}").map_err(|_| SoyuzClientError::Protocol)?;
+        }
+        Ok(output)
     }
 }
 
@@ -1085,7 +1118,9 @@ pub trait ManagedFleetAssignmentApi: Send + Sync {
     async fn claim_assignment(
         &self,
         request_id: Uuid,
-    ) -> Result<Option<FleetAssignment>, SoyuzClientError>;
+    ) -> Result<ManagedFleetClaimResponse, SoyuzClientError>;
+
+    async fn managed_heartbeat(&self, active: u16) -> Result<String, SoyuzClientError>;
 }
 
 #[async_trait]

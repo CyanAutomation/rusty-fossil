@@ -4,8 +4,9 @@ use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_core::lifecycle::{CallbackDeliveryState, LocalLifecycleState};
 use fossil_core::queue::{PublishMode, QueueEnvelope};
 use fossil_soyuz::{
-    CallbackDeliveryAuthorization, ClaimAuthorization, CompletedCallback, SoyuzApi, SoyuzClient,
-    SoyuzClientConfig, StartedAuthorization, StartedRequest, WorkerClaimRequest,
+    CallbackDeliveryAuthorization, ClaimAuthorization, CompletedCallback, FleetAssignment,
+    SoyuzApi, SoyuzClient, SoyuzClientConfig, StartedAuthorization, StartedRequest,
+    WorkerClaimRequest,
 };
 use fossil_storage::{
     CallbackEnqueueResult, CallbackOutboxRecord, CallbackPayload, ContainerLaunchProfile,
@@ -97,6 +98,165 @@ fn local_retention_uses_canonical_creation_time_and_expires_exactly_at_deadline(
         store.get_run(run_id()),
         Err(StoreError::RunNotFound)
     ));
+}
+
+#[test]
+fn managed_claim_outbox_reuses_pending_id_and_persists_assignment_until_acknowledged() {
+    let directory = tempdir().unwrap();
+    let store = SqliteStore::open(state_path(directory.path())).unwrap();
+
+    let first = store.prepare_managed_claim().unwrap();
+    let reopened = SqliteStore::open(state_path(directory.path())).unwrap();
+    let after_restart = reopened.prepare_managed_claim().unwrap();
+    assert_eq!(first.request_id, after_restart.request_id);
+    assert_eq!(
+        after_restart.state,
+        fossil_storage::ManagedClaimOutboxState::Pending
+    );
+
+    let assignment = managed_assignment();
+    reopened
+        .record_managed_claim_response(first.request_id, Some(assignment.clone()), None)
+        .unwrap();
+    let replay = store.prepare_managed_claim().unwrap();
+    assert_eq!(replay.request_id, first.request_id);
+    assert_eq!(
+        replay.state,
+        fossil_storage::ManagedClaimOutboxState::Assigned
+    );
+    assert_eq!(replay.assignment, Some(assignment));
+
+    store.finish_managed_claim(first.request_id).unwrap();
+    let next = store.prepare_managed_claim().unwrap();
+    assert_ne!(next.request_id, first.request_id);
+    assert_eq!(next.state, fossil_storage::ManagedClaimOutboxState::Pending);
+}
+
+#[test]
+fn managed_claim_outbox_retires_no_work_response_before_the_next_request() {
+    let directory = tempdir().unwrap();
+    let store = SqliteStore::open(state_path(directory.path())).unwrap();
+    let request = store.prepare_managed_claim().unwrap();
+
+    store
+        .record_managed_claim_response(request.request_id, None, Some(60))
+        .unwrap();
+    let no_work = store.prepare_managed_claim().unwrap();
+    assert_eq!(no_work.request_id, request.request_id);
+    assert_eq!(
+        no_work.state,
+        fossil_storage::ManagedClaimOutboxState::Empty
+    );
+    assert!(no_work.assignment.is_none());
+    assert_eq!(no_work.retry_after_seconds, Some(60));
+
+    store.finish_managed_claim(request.request_id).unwrap();
+    assert_ne!(
+        store.prepare_managed_claim().unwrap().request_id,
+        request.request_id
+    );
+}
+
+#[test]
+fn unstarted_managed_reservation_can_be_retired_after_canonical_stale_proof() {
+    let directory = tempdir().unwrap();
+    let store = SqliteStore::open(state_path(directory.path())).unwrap();
+    let envelope = QueueEnvelope::parse(include_bytes!(
+        "../../fossil-core/tests/fixtures/queue-v1-valid.json"
+    ))
+    .unwrap();
+    store.observe_run(run_id(), worker_id()).unwrap();
+    store
+        .persist_execution_descriptor(ExecutionDescriptor::from(&envelope))
+        .unwrap();
+    store
+        .transition(run_id(), LocalLifecycleState::MessageValidated)
+        .unwrap();
+    store
+        .transition(run_id(), LocalLifecycleState::CanonicalRunChecked)
+        .unwrap();
+    assert!(store.reserve_intake_slot(run_id()).unwrap());
+    let claim_callback_id = ClaimCallbackId::new();
+    store
+        .begin_claim_intent(run_id(), claim_callback_id)
+        .unwrap();
+
+    store
+        .retire_unstarted_managed_assignment(run_id(), claim_callback_id)
+        .unwrap();
+
+    assert!(matches!(
+        store.get_run(run_id()),
+        Err(StoreError::RunNotFound)
+    ));
+    assert!(store.intake_capacity_available().unwrap());
+}
+
+#[tokio::test]
+async fn managed_reservation_with_persisted_start_intent_cannot_be_retired() {
+    let directory = tempdir().unwrap();
+    let store = SqliteStore::open(state_path(directory.path())).unwrap();
+    let envelope = QueueEnvelope::parse(include_bytes!(
+        "../../fossil-core/tests/fixtures/queue-v1-valid.json"
+    ))
+    .unwrap();
+    store.observe_run(run_id(), worker_id()).unwrap();
+    store
+        .persist_execution_descriptor(ExecutionDescriptor::from(&envelope))
+        .unwrap();
+    store
+        .transition(run_id(), LocalLifecycleState::MessageValidated)
+        .unwrap();
+    store
+        .transition(run_id(), LocalLifecycleState::CanonicalRunChecked)
+        .unwrap();
+    assert!(store.reserve_intake_slot(run_id()).unwrap());
+    let claim_callback_id = ClaimCallbackId::new();
+    store
+        .begin_claim_intent(run_id(), claim_callback_id)
+        .unwrap();
+    let claim_authorization =
+        claim_authorization_for(run_id(), worker_id(), claim_callback_id).await;
+    store
+        .record_claim_authorization(run_id(), claim_authorization)
+        .unwrap();
+    let start_callback_id = EventId::new();
+    store
+        .begin_start_intent(run_id(), start_callback_id)
+        .unwrap();
+
+    assert!(matches!(
+        store.retire_unstarted_managed_assignment(run_id(), claim_callback_id),
+        Err(StoreError::ManagedAssignmentRetirementDenied)
+    ));
+    assert_eq!(
+        store.get_run(run_id()).unwrap().start_callback_id,
+        Some(start_callback_id)
+    );
+}
+
+fn managed_assignment() -> FleetAssignment {
+    let envelope = QueueEnvelope::parse(include_bytes!(
+        "../../fossil-core/tests/fixtures/queue-v1-valid.json"
+    ))
+    .unwrap();
+    FleetAssignment {
+        run_id: envelope.run_id,
+        contract_version: envelope.contract_version,
+        created_at: envelope.created_at,
+        correlation_id: envelope.correlation_id,
+        request_id: envelope.request_id,
+        request_hash: FleetAssignment::canonical_request_hash(&envelope.request).unwrap(),
+        claim_callback_id: ClaimCallbackId::new(),
+        claim_expires_at: "2027-01-01T00:02:00Z".to_owned(),
+        scope: fossil_soyuz::FleetAssignmentScope {
+            repo_url: envelope.request.repo_url.clone(),
+            git_ref: envelope.request.git_ref.clone(),
+            task_mode: envelope.request.task_mode.clone(),
+            publish_mode: envelope.request.publish_mode.clone(),
+        },
+        request: envelope.request,
+    }
 }
 
 #[test]
@@ -1246,7 +1406,8 @@ async fn v4_launch_rows_migrate_without_inventing_missing_identity_or_deadline()
              DROP INDEX run_records_expiration_idx;
              ALTER TABLE run_records DROP COLUMN expires_at_ms;
              DROP TABLE publication_artifacts;
-             DELETE FROM schema_migrations WHERE version IN (5, 6, 7, 8);
+             DROP TABLE managed_claim_outbox;
+             DELETE FROM schema_migrations WHERE version IN (5, 6, 7, 8, 9);
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -2275,7 +2436,7 @@ fn schema_v2_callback_outbox_migrates_retry_state_without_losing_rows() {
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let publication_table: String = connection
         .query_row(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'publication_artifacts'",

@@ -23,11 +23,15 @@ services:
       RUSTY_FOSSIL_STATE_DIR: /var/lib/rusty-fossil
       RUSTY_FOSSIL_LOG_LEVEL: ${RUSTY_FOSSIL_LOG_LEVEL:-info}
       RUSTY_FOSSIL_QUEUE_INTAKE: ${RUSTY_FOSSIL_QUEUE_INTAKE:-paused}
+      RUSTY_FOSSIL_MANAGED_FLEET_ENABLED: ${RUSTY_FOSSIL_MANAGED_FLEET_ENABLED:-false}
+      RUSTY_FOSSIL_MANAGED_HEARTBEAT_SECONDS: ${RUSTY_FOSSIL_MANAGED_HEARTBEAT_SECONDS:-60}
       RUSTY_FOSSIL_TESTACODA_PILOT: ${RUSTY_FOSSIL_TESTACODA_PILOT:-false}
       RUSTY_FOSSIL_SUPERVISOR_SOCKET: /run/rusty-fossil/supervisor.sock
       RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE: /run/secrets/fossil_supervisor_ipc_token
       SOYUZ_API_ORIGIN: ${SOYUZ_API_ORIGIN:?Set the Soyuz worker API origin}
       SOYUZ_WORKER_ID: ${SOYUZ_WORKER_ID:-rusty-fossil-agentlab}
+      SOYUZ_FLEET_GENERATION: ${SOYUZ_FLEET_GENERATION:-1}
+      SOYUZ_FLEET_IDENTITY_FILE: ${SOYUZ_FLEET_IDENTITY_FILE:-/var/lib/rusty-fossil/fleet-identity/rusty-fossil-agentlab-1.pk8}
       SOYUZ_WORKER_API_TOKEN_FILE: /run/secrets/soyuz_worker_api_token
     secrets:
       - soyuz_worker_api_token
@@ -82,8 +86,11 @@ services:
       FOSSIL_SUPERVISOR_IMAGE: ${FOSSIL_SUPERVISOR_IMAGE:-}
       FOSSIL_SUPERVISOR_IPC_TOKEN_FILE: /run/secrets/fossil_supervisor_ipc_token
       FOSSIL_SUPERVISOR_SCENARIO: ${FOSSIL_SUPERVISOR_SCENARIO:-success}
+      RUSTY_FOSSIL_MANAGED_FLEET_ENABLED: ${RUSTY_FOSSIL_MANAGED_FLEET_ENABLED:-false}
       SOYUZ_API_ORIGIN: ${SOYUZ_API_ORIGIN:?Set the Soyuz worker API origin}
       SOYUZ_WORKER_ID: ${SOYUZ_WORKER_ID:?Set the canonical Soyuz worker ID}
+      SOYUZ_FLEET_GENERATION: ${SOYUZ_FLEET_GENERATION:-1}
+      SOYUZ_FLEET_IDENTITY_FILE: ${SOYUZ_FLEET_IDENTITY_FILE:-/var/lib/rusty-fossil/fleet-identity/rusty-fossil-agentlab-1.pk8}
       SOYUZ_WORKER_API_TOKEN_FILE: /run/secrets/soyuz_worker_api_token
       RUST_LOG: ${RUSTY_FOSSIL_LOG_LEVEL:-info}
     secrets:

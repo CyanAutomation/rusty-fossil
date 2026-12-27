@@ -1,0 +1,439 @@
+#[allow(dead_code)]
+mod support;
+
+use async_trait::async_trait;
+use fossil_core::contract::{ContractVersion, SoyuzRunStatus};
+use fossil_core::ids::{ClaimCallbackId, RunId, WorkerId};
+use fossil_core::queue::QueueEnvelope;
+use fossil_soyuz::{
+    FleetAssignment, FleetAssignmentScope, ManagedFleetAssignmentApi, ManagedFleetClaimResponse,
+    SoyuzApi, SoyuzClient, SoyuzClientConfig, SoyuzClientError, WorkerClaimRequest,
+};
+use fossil_storage::{ManagedClaimOutboxState, SqliteStore};
+use rusty_fossil::coordinator::AuthorizationCoordinator;
+use secrecy::SecretString;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use support::soyuz_simulator::SoyuzSimulator;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use url::Url;
+use uuid::Uuid;
+
+const SOYUZ_TOKEN: &str = "managed-fleet-offline-simulator-token";
+
+struct LostReplyAssignmentApi {
+    simulator: SoyuzSimulator,
+    soyuz: SoyuzClient,
+    envelope: QueueEnvelope,
+    worker_id: WorkerId,
+    callback_id: ClaimCallbackId,
+    response: tokio::sync::Mutex<Option<FleetAssignment>>,
+    calls: AtomicUsize,
+    request_ids: tokio::sync::Mutex<Vec<Uuid>>,
+}
+
+struct SharedFleetReservation {
+    owner: WorkerId,
+    assignment: FleetAssignment,
+}
+
+struct SimulatedFleetNodeApi {
+    simulator: SoyuzSimulator,
+    soyuz: SoyuzClient,
+    envelope: QueueEnvelope,
+    worker_id: WorkerId,
+    reservation: Arc<tokio::sync::Mutex<Option<SharedFleetReservation>>>,
+}
+
+#[async_trait]
+impl ManagedFleetAssignmentApi for SimulatedFleetNodeApi {
+    async fn claim_assignment(
+        &self,
+        _request_id: Uuid,
+    ) -> Result<ManagedFleetClaimResponse, SoyuzClientError> {
+        let mut reservation = self.reservation.lock().await;
+        if let Some(current) = reservation.as_ref() {
+            return if current.owner == self.worker_id {
+                Ok(ManagedFleetClaimResponse {
+                    assignment: Some(current.assignment.clone()),
+                    retry_after: None,
+                })
+            } else {
+                Ok(ManagedFleetClaimResponse {
+                    assignment: None,
+                    retry_after: Some(Duration::from_secs(2)),
+                })
+            };
+        }
+
+        let callback_id = ClaimCallbackId::new();
+        self.soyuz
+            .claim(WorkerClaimRequest {
+                run_id: self.envelope.run_id,
+                callback_id,
+                worker_id: self.worker_id.clone(),
+                lease_seconds: Some(120),
+            })
+            .await?;
+        let canonical = self
+            .simulator
+            .snapshot(self.envelope.run_id)
+            .await
+            .map_err(|_| SoyuzClientError::Protocol)?;
+        let claim_callback_id = canonical
+            .claim_callback_id
+            .as_deref()
+            .map(ClaimCallbackId::parse)
+            .transpose()
+            .map_err(|_| SoyuzClientError::Protocol)?
+            .ok_or(SoyuzClientError::Protocol)?;
+        let claim_expires_at = canonical
+            .claim_expires_at
+            .clone()
+            .ok_or(SoyuzClientError::Protocol)?;
+        let request = self.envelope.request.clone();
+        let assignment = FleetAssignment {
+            run_id: self.envelope.run_id,
+            contract_version: ContractVersion::V1,
+            created_at: self.envelope.created_at.clone(),
+            correlation_id: self.envelope.correlation_id.clone(),
+            request_id: self.envelope.request_id.clone(),
+            request_hash: FleetAssignment::canonical_request_hash(&request)?,
+            claim_callback_id,
+            claim_expires_at,
+            scope: FleetAssignmentScope {
+                repo_url: request.repo_url.clone(),
+                git_ref: request.git_ref.clone(),
+                task_mode: request.task_mode.clone(),
+                publish_mode: request.publish_mode.clone(),
+            },
+            request,
+        };
+        *reservation = Some(SharedFleetReservation {
+            owner: self.worker_id.clone(),
+            assignment: assignment.clone(),
+        });
+        Ok(ManagedFleetClaimResponse {
+            assignment: Some(assignment),
+            retry_after: None,
+        })
+    }
+
+    async fn managed_heartbeat(&self, _active: u16) -> Result<String, SoyuzClientError> {
+        Ok("enabled".to_owned())
+    }
+}
+
+impl LostReplyAssignmentApi {
+    fn new(
+        simulator: SoyuzSimulator,
+        soyuz: SoyuzClient,
+        envelope: QueueEnvelope,
+        worker_id: WorkerId,
+    ) -> Self {
+        Self {
+            simulator,
+            soyuz,
+            envelope,
+            worker_id,
+            callback_id: ClaimCallbackId::new(),
+            response: tokio::sync::Mutex::new(None),
+            calls: AtomicUsize::new(0),
+            request_ids: tokio::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn reserve_once(&self) -> Result<FleetAssignment, SoyuzClientError> {
+        self.soyuz
+            .claim(WorkerClaimRequest {
+                run_id: self.envelope.run_id,
+                callback_id: self.callback_id,
+                worker_id: self.worker_id.clone(),
+                lease_seconds: Some(120),
+            })
+            .await?;
+        let canonical = self
+            .simulator
+            .snapshot(self.envelope.run_id)
+            .await
+            .map_err(|_| SoyuzClientError::Protocol)?;
+        let claim_callback_id = canonical
+            .claim_callback_id
+            .as_deref()
+            .map(ClaimCallbackId::parse)
+            .transpose()
+            .map_err(|_| SoyuzClientError::Protocol)?
+            .ok_or(SoyuzClientError::Protocol)?;
+        let claim_expires_at = canonical
+            .claim_expires_at
+            .clone()
+            .ok_or(SoyuzClientError::Protocol)?;
+        let request = self.envelope.request.clone();
+        Ok(FleetAssignment {
+            run_id: self.envelope.run_id,
+            contract_version: ContractVersion::V1,
+            created_at: self.envelope.created_at.clone(),
+            correlation_id: self.envelope.correlation_id.clone(),
+            request_id: self.envelope.request_id.clone(),
+            request_hash: FleetAssignment::canonical_request_hash(&request)?,
+            claim_callback_id,
+            claim_expires_at,
+            scope: FleetAssignmentScope {
+                repo_url: request.repo_url.clone(),
+                git_ref: request.git_ref.clone(),
+                task_mode: request.task_mode.clone(),
+                publish_mode: request.publish_mode.clone(),
+            },
+            request,
+        })
+    }
+}
+
+#[async_trait]
+impl ManagedFleetAssignmentApi for LostReplyAssignmentApi {
+    async fn claim_assignment(
+        &self,
+        request_id: Uuid,
+    ) -> Result<ManagedFleetClaimResponse, SoyuzClientError> {
+        self.request_ids.lock().await.push(request_id);
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(assignment) = self.response.lock().await.clone() {
+            return Ok(ManagedFleetClaimResponse {
+                assignment: Some(assignment),
+                retry_after: None,
+            });
+        }
+        let assignment = self.reserve_once().await?;
+        *self.response.lock().await = Some(assignment.clone());
+        if attempt == 0 {
+            // Model Soyuz committing the reservation followed by a lost HTTP reply.
+            return Err(SoyuzClientError::Timeout);
+        }
+        Ok(ManagedFleetClaimResponse {
+            assignment: Some(assignment),
+            retry_after: None,
+        })
+    }
+
+    async fn managed_heartbeat(&self, _active: u16) -> Result<String, SoyuzClientError> {
+        Ok("enabled".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn lost_assignment_reply_reuses_durable_request_and_never_claims_twice() {
+    let directory = tempfile::tempdir().unwrap();
+    let store_path = directory.path().join("node/state.sqlite3");
+    let store = SqliteStore::open(&store_path).unwrap();
+    let envelope = fresh_envelope();
+    let run_id = envelope.run_id;
+    let simulator = SoyuzSimulator::start(SOYUZ_TOKEN).await.unwrap();
+    simulator
+        .seed_queued_run_with_request(
+            envelope.run_id,
+            "managed-offline-1",
+            envelope.request.clone(),
+        )
+        .await;
+    let worker_id = WorkerId::parse("managed_node_a").unwrap();
+    let soyuz = SoyuzClient::new(
+        SoyuzClientConfig::new(
+            Url::parse(&simulator.uri()).unwrap(),
+            SecretString::from(SOYUZ_TOKEN),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let adapter = Arc::new(LostReplyAssignmentApi::new(
+        simulator.clone(),
+        soyuz.clone(),
+        envelope,
+        worker_id.clone(),
+    ));
+
+    let request_id = store.prepare_managed_claim().unwrap().request_id;
+    assert!(matches!(
+        adapter.claim_assignment(request_id).await,
+        Err(SoyuzClientError::Timeout)
+    ));
+    assert_eq!(
+        store.prepare_managed_claim().unwrap().request_id,
+        request_id
+    );
+
+    // Reopen the durable store to exercise process restart between the lost reply and replay.
+    let reopened = SqliteStore::open(&store_path).unwrap();
+    let pending = reopened.prepare_managed_claim().unwrap();
+    assert_eq!(pending.request_id, request_id);
+    let response = adapter.claim_assignment(pending.request_id).await.unwrap();
+    let assigned = reopened
+        .record_managed_claim_response(pending.request_id, response.assignment, None)
+        .unwrap();
+    assert_eq!(assigned.state, ManagedClaimOutboxState::Assigned);
+    assert_eq!(
+        *adapter.request_ids.lock().await,
+        vec![request_id, request_id]
+    );
+
+    let assignment = assigned.assignment.unwrap().into_queue_envelope().unwrap();
+    let coordinator = AuthorizationCoordinator::new(Arc::new(soyuz), reopened.clone(), worker_id);
+    let (first_disposition, racing_disposition) = tokio::join!(
+        coordinator.process_managed_assignment(assignment.clone()),
+        coordinator.process_managed_assignment(assignment.clone())
+    );
+    assert_eq!(
+        first_disposition,
+        fossil_queue::QueueDisposition::Acknowledge
+    );
+    assert_eq!(
+        racing_disposition,
+        fossil_queue::QueueDisposition::Acknowledge
+    );
+    let first = simulator
+        .snapshot(assignment.envelope.run_id)
+        .await
+        .unwrap();
+    assert_eq!(first.status, SoyuzRunStatus::Running);
+    assert_eq!(first.request_count("claim"), 1);
+    assert_eq!(first.request_count("started"), 1);
+
+    // Racing/replaying the persisted assignment only reconciles existing fences.
+    let replay = simulator.snapshot(run_id).await.unwrap();
+    assert_eq!(replay.request_count("claim"), 1);
+    assert_eq!(replay.request_count("started"), 1);
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn two_independent_nodes_race_for_one_assignment_and_only_winner_starts() {
+    let directory = tempfile::tempdir().unwrap();
+    let node_a = WorkerId::parse("fleet_node_a").unwrap();
+    let node_b = WorkerId::parse("fleet_node_b").unwrap();
+    let identity_a = open_identity(directory.path(), "a", node_a.clone());
+    let identity_b = open_identity(directory.path(), "b", node_b.clone());
+    assert_ne!(identity_a.public_key(), identity_b.public_key());
+
+    let store_a = SqliteStore::open(directory.path().join("a/state.sqlite3")).unwrap();
+    let store_b = SqliteStore::open(directory.path().join("b/state.sqlite3")).unwrap();
+    let request_a = store_a.prepare_managed_claim().unwrap().request_id;
+    let request_b = store_b.prepare_managed_claim().unwrap().request_id;
+    assert_ne!(request_a, request_b);
+    let envelope = fresh_envelope();
+    let run_id = envelope.run_id;
+    let simulator = SoyuzSimulator::start(SOYUZ_TOKEN).await.unwrap();
+    simulator
+        .seed_queued_run_with_request(run_id, "managed-two-node-race", envelope.request.clone())
+        .await;
+    let soyuz = SoyuzClient::new(
+        SoyuzClientConfig::new(
+            Url::parse(&simulator.uri()).unwrap(),
+            SecretString::from(SOYUZ_TOKEN),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let reservation = Arc::new(tokio::sync::Mutex::new(None));
+    let api_a = SimulatedFleetNodeApi {
+        simulator: simulator.clone(),
+        soyuz: soyuz.clone(),
+        envelope: envelope.clone(),
+        worker_id: node_a.clone(),
+        reservation: Arc::clone(&reservation),
+    };
+    let api_b = SimulatedFleetNodeApi {
+        simulator: simulator.clone(),
+        soyuz: soyuz.clone(),
+        envelope,
+        worker_id: node_b.clone(),
+        reservation,
+    };
+    let (response_a, response_b) = tokio::join!(
+        api_a.claim_assignment(request_a),
+        api_b.claim_assignment(request_b)
+    );
+    let response_a = response_a.unwrap();
+    let response_b = response_b.unwrap();
+    let assigned_a = store_a
+        .record_managed_claim_response(
+            request_a,
+            response_a.assignment,
+            response_a
+                .retry_after
+                .map(|duration| duration.as_secs().clamp(1, 300) as u16),
+        )
+        .unwrap();
+    let assigned_b = store_b
+        .record_managed_claim_response(
+            request_b,
+            response_b.assignment,
+            response_b
+                .retry_after
+                .map(|duration| duration.as_secs().clamp(1, 300) as u16),
+        )
+        .unwrap();
+    assert_ne!(
+        assigned_a.assignment.is_some(),
+        assigned_b.assignment.is_some()
+    );
+
+    let (winner_store, winner_id, assignment) = if let Some(assignment) = assigned_a.assignment {
+        (store_a, node_a, assignment.into_queue_envelope().unwrap())
+    } else {
+        (
+            store_b,
+            node_b,
+            assigned_b
+                .assignment
+                .unwrap()
+                .into_queue_envelope()
+                .unwrap(),
+        )
+    };
+    let coordinator = AuthorizationCoordinator::new(Arc::new(soyuz), winner_store, winner_id);
+    assert_eq!(
+        coordinator.process_managed_assignment(assignment).await,
+        fossil_queue::QueueDisposition::Acknowledge
+    );
+    let canonical = simulator.snapshot(run_id).await.unwrap();
+    assert_eq!(canonical.status, SoyuzRunStatus::Running);
+    assert_eq!(canonical.request_count("claim"), 1);
+    assert_eq!(canonical.request_count("started"), 1);
+}
+
+fn open_identity(
+    directory: &Path,
+    suffix: &str,
+    worker_id: WorkerId,
+) -> fossil_soyuz::fleet::Identity {
+    let identity_dir = directory.join(format!("identity-{suffix}"));
+    std::fs::create_dir(&identity_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&identity_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = identity_dir.join("node.pk8");
+    fossil_soyuz::fleet::Identity::open(&path, worker_id, 1).unwrap()
+}
+
+fn fresh_envelope() -> QueueEnvelope {
+    let fixture = QueueEnvelope::parse(include_bytes!(
+        "../../fossil-core/tests/fixtures/queue-v1-valid.json"
+    ))
+    .unwrap();
+    let now = OffsetDateTime::now_utc();
+    let run_id = RunId::parse(&Uuid::now_v7().to_string()).unwrap();
+    let trace_id = Uuid::now_v7().to_string();
+    QueueEnvelope {
+        contract_version: ContractVersion::V1,
+        run_id,
+        created_at: now.format(&Rfc3339).unwrap(),
+        correlation_id: trace_id.clone(),
+        request_id: Uuid::now_v7().to_string(),
+        request: fixture.request,
+    }
+}

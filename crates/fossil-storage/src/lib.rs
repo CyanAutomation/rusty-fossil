@@ -3,7 +3,7 @@ use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_core::lifecycle::{CallbackDeliveryState, LifecycleError, LocalLifecycleState};
 use fossil_core::queue::{PublishMode, QueueEnvelope, SoyuzRunRequest, TaskMode};
 use fossil_soyuz::{
-    CallbackDeliveryAuthorization, ClaimAuthorization, ExecutionGateAuthorization,
+    CallbackDeliveryAuthorization, ClaimAuthorization, ExecutionGateAuthorization, FleetAssignment,
     StartAuthorizationSource, StartedAuthorization,
     valid_outcome_summary as valid_soyuz_outcome_summary,
 };
@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use url::Url;
 
-const SCHEMA_VERSION: u32 = 8;
+const SCHEMA_VERSION: u32 = 9;
 const MAXIMUM_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 const MAX_CALLBACK_PAYLOAD_BYTES: usize = 12 * 1024;
 const MAX_PENDING_CALLBACKS: u32 = 1_000;
@@ -604,6 +604,22 @@ pub struct RunRecord {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedClaimOutboxState {
+    Pending,
+    Empty,
+    Assigned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedClaimOutboxRecord {
+    pub request_id: uuid::Uuid,
+    pub state: ManagedClaimOutboxState,
+    pub assignment: Option<FleetAssignment>,
+    pub retry_after_seconds: Option<u16>,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CallbackOutboxStatus {
     pub pending: u64,
@@ -714,6 +730,12 @@ pub enum StoreError {
     InvalidPublicationArtifact,
     #[error("publication artifact identity or bytes conflict with the durable reservation")]
     PublicationArtifactConflict,
+    #[error("managed assignment outbox response conflicts with the durable request")]
+    ManagedClaimOutboxConflict,
+    #[error("managed assignment outbox request was not found")]
+    ManagedClaimOutboxNotFound,
+    #[error("managed assignment cannot be retired after a start or execution side effect")]
+    ManagedAssignmentRetirementDenied,
     #[error("publication artifact is not ready for this operation")]
     PublicationArtifactNotReady,
     #[error("publication validation evidence callback has not been delivered")]
@@ -779,6 +801,7 @@ impl SqliteStore {
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "secure_delete", "ON")?;
         Self::migrate(&mut connection)?;
         Ok(Self {
@@ -981,6 +1004,31 @@ impl SqliteStore {
                 PRAGMA user_version = 8;",
             )?;
             transaction.commit()?;
+            return Self::migrate(connection);
+        }
+
+        if version == 8 {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(
+                "CREATE TABLE managed_claim_outbox (
+                    singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+                    request_id TEXT NOT NULL UNIQUE,
+                    state TEXT NOT NULL CHECK (state IN ('pending', 'empty', 'assigned')),
+                    assignment_json TEXT CHECK (assignment_json IS NULL OR length(assignment_json) <= 98304),
+                    retry_after_seconds INTEGER CHECK (retry_after_seconds IS NULL OR retry_after_seconds BETWEEN 1 AND 300),
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    CHECK (
+                        (state = 'assigned' AND assignment_json IS NOT NULL)
+                        OR (state IN ('pending', 'empty') AND assignment_json IS NULL)
+                    ),
+                    CHECK ((state = 'empty' AND retry_after_seconds IS NOT NULL) OR (state != 'empty' AND retry_after_seconds IS NULL))
+                );
+                INSERT INTO schema_migrations(version, applied_at_ms) VALUES (9, 0);
+                PRAGMA user_version = 9;",
+            )?;
+            transaction.commit()?;
             return Ok(());
         }
 
@@ -1092,6 +1140,195 @@ impl SqliteStore {
     pub fn get_run(&self, run_id: RunId) -> Result<RunRecord, StoreError> {
         let connection = self.lock()?;
         load_run(&connection, run_id)
+    }
+
+    /// Returns the existing logical assignment request, creating and syncing a
+    /// new request ID before any network attempt when the outbox is empty.
+    pub fn prepare_managed_claim(&self) -> Result<ManagedClaimOutboxRecord, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(record) = load_managed_claim_outbox(&transaction)? {
+            transaction.commit()?;
+            return Ok(record);
+        }
+        let request_id = uuid::Uuid::now_v7();
+        let now = now_ms();
+        transaction.execute(
+            "INSERT INTO managed_claim_outbox (
+                singleton, request_id, state, assignment_json, retry_after_seconds, created_at_ms, updated_at_ms
+             ) VALUES (1, ?1, 'pending', NULL, NULL, ?2, ?2)",
+            params![request_id.to_string(), now],
+        )?;
+        let record = load_managed_claim_outbox(&transaction)?
+            .ok_or(StoreError::ManagedClaimOutboxNotFound)?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
+    pub fn managed_claim_outbox(&self) -> Result<Option<ManagedClaimOutboxRecord>, StoreError> {
+        let connection = self.lock()?;
+        load_managed_claim_outbox(&connection)
+    }
+
+    /// Records a single response for the exact persisted claim request. A
+    /// replay after a process crash must match the original response.
+    pub fn record_managed_claim_response(
+        &self,
+        request_id: uuid::Uuid,
+        assignment: Option<FleetAssignment>,
+        retry_after_seconds: Option<u16>,
+    ) -> Result<ManagedClaimOutboxRecord, StoreError> {
+        let assignment_json = if let Some(value) = assignment.as_ref() {
+            value
+                .clone()
+                .into_queue_envelope()
+                .map_err(|_| StoreError::ManagedClaimOutboxConflict)?;
+            Some(serde_json::to_string(value)?)
+        } else {
+            None
+        };
+        if assignment_json
+            .as_ref()
+            .is_some_and(|value| value.len() > 96 * 1024)
+        {
+            return Err(StoreError::ManagedClaimOutboxConflict);
+        }
+        let next_state = if assignment.is_some() {
+            if retry_after_seconds.is_some() {
+                return Err(StoreError::ManagedClaimOutboxConflict);
+            }
+            ManagedClaimOutboxState::Assigned
+        } else {
+            if !retry_after_seconds.is_some_and(|seconds| (1..=300).contains(&seconds)) {
+                return Err(StoreError::ManagedClaimOutboxConflict);
+            }
+            ManagedClaimOutboxState::Empty
+        };
+        let state_text = match next_state {
+            ManagedClaimOutboxState::Pending => "pending",
+            ManagedClaimOutboxState::Empty => "empty",
+            ManagedClaimOutboxState::Assigned => "assigned",
+        };
+
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_managed_claim_outbox(&transaction)?
+            .ok_or(StoreError::ManagedClaimOutboxNotFound)?;
+        if current.request_id != request_id {
+            return Err(StoreError::ManagedClaimOutboxConflict);
+        }
+        if current.state != ManagedClaimOutboxState::Pending {
+            if current.state == next_state
+                && current.assignment == assignment
+                && current.retry_after_seconds == retry_after_seconds
+            {
+                transaction.commit()?;
+                return Ok(current);
+            }
+            return Err(StoreError::ManagedClaimOutboxConflict);
+        }
+        let changed = transaction.execute(
+            "UPDATE managed_claim_outbox
+             SET state = ?2, assignment_json = ?3, retry_after_seconds = ?4, updated_at_ms = ?5
+             WHERE singleton = 1 AND request_id = ?1 AND state = 'pending'",
+            params![
+                request_id.to_string(),
+                state_text,
+                assignment_json,
+                retry_after_seconds,
+                now_ms()
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::ManagedClaimOutboxConflict);
+        }
+        let record = load_managed_claim_outbox(&transaction)?
+            .ok_or(StoreError::ManagedClaimOutboxNotFound)?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
+    /// Clears only a reconciled empty response or an assignment whose local
+    /// lifecycle processing reached an acknowledged disposition.
+    pub fn finish_managed_claim(&self, request_id: uuid::Uuid) -> Result<(), StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_managed_claim_outbox(&transaction)?
+            .ok_or(StoreError::ManagedClaimOutboxNotFound)?;
+        if current.request_id != request_id || current.state == ManagedClaimOutboxState::Pending {
+            return Err(StoreError::ManagedClaimOutboxConflict);
+        }
+        let changed = transaction.execute(
+            "DELETE FROM managed_claim_outbox WHERE singleton = 1 AND request_id = ?1",
+            [request_id.to_string()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::ManagedClaimOutboxConflict);
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Removes only a pre-start managed reservation after the caller has
+    /// reconciled canonical Soyuz state and proved that this claim fence is no
+    /// longer current. A start intent, callback, launch, or publication intent
+    /// makes retirement fail closed so uncertain work can never be relaunched.
+    pub fn retire_unstarted_managed_assignment(
+        &self,
+        run_id: RunId,
+        claim_callback_id: ClaimCallbackId,
+    ) -> Result<(), StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = load_run(&transaction, run_id)?;
+        let eligible_lifecycle = matches!(
+            record.lifecycle_state,
+            LocalLifecycleState::CanonicalRunChecked
+        ) || (record.lifecycle_state
+            == LocalLifecycleState::ClaimIntentPersisted
+            && record.claim_callback_id == Some(claim_callback_id))
+            || (record.lifecycle_state == LocalLifecycleState::ClaimAuthorized
+                && record.claim_callback_id == Some(claim_callback_id));
+        if !eligible_lifecycle
+            || record
+                .claim_callback_id
+                .is_some_and(|existing| existing != claim_callback_id)
+            || record.start_callback_id.is_some()
+            || record.start_authorized
+            || load_container_launch_optional(&transaction, run_id)?.is_some()
+        {
+            return Err(StoreError::ManagedAssignmentRetirementDenied);
+        }
+        let has_callbacks: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM callback_outbox WHERE run_id = ?1)",
+            [run_id.to_string()],
+            |row| row.get(0),
+        )?;
+        let has_publication: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM publication_artifacts WHERE run_id = ?1)",
+            [run_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if has_callbacks || has_publication {
+            return Err(StoreError::ManagedAssignmentRetirementDenied);
+        }
+        transaction.execute(
+            "DELETE FROM execution_slot WHERE slot_id = 1 AND run_id = ?1",
+            [run_id.to_string()],
+        )?;
+        let deleted = transaction.execute(
+            "DELETE FROM run_records
+             WHERE run_id = ?1
+               AND lifecycle_state IN ('canonical_run_checked', 'claim_intent_persisted', 'claim_authorized')
+               AND start_callback_id IS NULL AND start_authorized = 0
+               AND (claim_callback_id IS NULL OR claim_callback_id = ?2)",
+            params![run_id.to_string(), claim_callback_id.to_string()],
+        )?;
+        if deleted != 1 {
+            return Err(StoreError::ManagedAssignmentRetirementDenied);
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn transition(
@@ -3263,6 +3500,66 @@ impl SqliteStore {
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
         self.connection.lock().map_err(|_| StoreError::LockPoisoned)
     }
+}
+
+type ManagedClaimOutboxRow = (String, String, Option<String>, Option<i64>, i64);
+
+fn load_managed_claim_outbox(
+    connection: &Connection,
+) -> Result<Option<ManagedClaimOutboxRecord>, StoreError> {
+    let row: Option<ManagedClaimOutboxRow> = connection
+        .query_row(
+            "SELECT request_id, state, assignment_json, retry_after_seconds, updated_at_ms
+             FROM managed_claim_outbox WHERE singleton = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((request_id, state, assignment_json, retry_after_seconds, updated_at_ms)) = row else {
+        return Ok(None);
+    };
+    let request_id = uuid::Uuid::parse_str(&request_id)
+        .map_err(|_| StoreError::InvalidStoredValue("managed claim request ID"))?;
+    let state = match state.as_str() {
+        "pending" => ManagedClaimOutboxState::Pending,
+        "empty" => ManagedClaimOutboxState::Empty,
+        "assigned" => ManagedClaimOutboxState::Assigned,
+        _ => return Err(StoreError::InvalidStoredValue("managed claim outbox state")),
+    };
+    let assignment = assignment_json
+        .map(|json| serde_json::from_str::<FleetAssignment>(&json))
+        .transpose()?;
+    let retry_after_seconds = retry_after_seconds
+        .map(|seconds| {
+            u16::try_from(seconds)
+                .ok()
+                .filter(|seconds| (1..=300).contains(seconds))
+                .ok_or(StoreError::InvalidStoredValue("managed claim retry hint"))
+        })
+        .transpose()?;
+    if (state == ManagedClaimOutboxState::Assigned) != assignment.is_some()
+        || (state == ManagedClaimOutboxState::Empty) != retry_after_seconds.is_some()
+        || assignment
+            .as_ref()
+            .is_some_and(|value| value.clone().into_queue_envelope().is_err())
+    {
+        return Err(StoreError::InvalidStoredValue("managed claim assignment"));
+    }
+    Ok(Some(ManagedClaimOutboxRecord {
+        request_id,
+        state,
+        assignment,
+        retry_after_seconds,
+        updated_at_ms,
+    }))
 }
 
 fn load_run(connection: &Connection, run_id: RunId) -> Result<RunRecord, StoreError> {
