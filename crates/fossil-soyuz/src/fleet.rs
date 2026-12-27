@@ -155,6 +155,14 @@ fn sync_identity_directory(dir: &Path) -> io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
+fn identity_directory_metadata(dir: &Path) -> io::Result<fs::Metadata> {
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(meta)
+}
+
 fn load_or_create(path: &Path) -> io::Result<Ed25519KeyPair> {
     load_or_create_with_directory_sync(path, sync_identity_directory)
 }
@@ -164,10 +172,7 @@ fn load_or_create_with_directory_sync(
     sync_directory: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<Ed25519KeyPair> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let meta = dir.symlink_metadata()?;
-    if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    let meta = identity_directory_metadata(dir)?;
     if !path.try_exists()? {
         let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| io::ErrorKind::Other)?;
@@ -201,23 +206,44 @@ fn load_or_create_with_directory_sync(
             return Err(error);
         }
     }
-    load_existing_with_directory_sync(path, sync_directory)
+    load_from_directory_snapshot(path, &meta, sync_directory)
 }
 
 fn load_existing_with_directory_sync(
     path: &Path,
+    sync_directory: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<Ed25519KeyPair> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let meta = identity_directory_metadata(dir)?;
+    load_from_directory_snapshot(path, &meta, sync_directory)
+}
+
+fn verify_identity_directory_snapshot(dir: &Path, expected: &fs::Metadata) -> io::Result<()> {
+    let current = identity_directory_metadata(dir)?;
+    if current.dev() != expected.dev()
+        || current.ino() != expected.ino()
+        || current.uid() != expected.uid()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn load_from_directory_snapshot(
+    path: &Path,
+    meta: &fs::Metadata,
     mut sync_directory: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<Ed25519KeyPair> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let meta = dir.symlink_metadata()?;
-    if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    // Retain the checked owner and directory identity across creation and
+    // reopening. Path-based operations still require a trusted parent.
+    verify_identity_directory_snapshot(dir, meta)?;
     let file = open_single_link_identity(dir, path, meta.uid())?;
     // Any opener may be the first to observe a single-link key while its
     // creator is still between unlink and directory fsync. Sync unconditionally
     // before exposing the loaded identity to enrollment.
     sync_directory(dir)?;
+    verify_identity_directory_snapshot(dir, meta)?;
     let mut buf = Vec::new();
     file.take(256).read_to_end(&mut buf)?;
     Ed25519KeyPair::from_pkcs8(&buf).map_err(|_| io::ErrorKind::InvalidData.into())
@@ -767,6 +793,52 @@ mod tests {
             committed.public_key().as_ref()
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_replaced_identity_directory_after_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("identity-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("identity");
+        load_or_create(&path).unwrap();
+        let snapshot = dir.symlink_metadata().unwrap();
+
+        // Replace the directory with another valid directory and key owned by
+        // the same user. Matching permissions and UID alone cannot detect this.
+        std::fs::rename(&dir, root.join("original")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        load_or_create(&path).unwrap();
+
+        let result = load_from_directory_snapshot(&path, &snapshot, |_| Ok(()));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_identity_directory_replaced_during_sync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("identity-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("identity");
+        load_or_create(&path).unwrap();
+        let snapshot = dir.symlink_metadata().unwrap();
+
+        let result = load_from_directory_snapshot(&path, &snapshot, |synced_dir| {
+            assert_eq!(synced_dir, dir);
+            std::fs::rename(&dir, root.join("original"))?;
+            std::fs::create_dir(&dir)?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
