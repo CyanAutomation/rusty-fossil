@@ -192,15 +192,6 @@ function hasDegradedAnalysis(report) {
   return false;
 }
 
-const attributionCounts = [
-  'dead_code_introduced', 'dead_code_inherited',
-  'complexity_introduced', 'complexity_inherited', 'complexity_worsened',
-  'duplication_introduced', 'duplication_inherited', 'duplication_demoted',
-  'styling_introduced', 'styling_inherited', 'diff_risk_introduced',
-  'invalid_suppression_marker_introduced', 'invalid_suppression_marker_inherited',
-  'invalid_threshold_override_introduced', 'invalid_threshold_override_inherited',
-];
-
 export function summarize(result) {
   const lines = ['## Fallow: ' + result.label, '', result.reason];
   if (result.report) {
