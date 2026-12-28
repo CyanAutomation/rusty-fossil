@@ -96,6 +96,10 @@ impl Fixture {
         .await
     }
 
+    async fn metrics(&self) -> Result<Value> {
+        self.control(Method::GET, "/__rf/metrics", None).await
+    }
+
     async fn enroll(&self, node: &str) -> Result<SoyuzClient> {
         let identity = self.identity(node, 1)?;
         let fingerprint = identity.fingerprint();
@@ -392,6 +396,10 @@ async fn main() -> Result<()> {
         .await?;
     assert!(next.heartbeat(0).await.is_err());
     assert_eq!(rollback.heartbeat(0).await?, "paused");
+    println!(
+        "Instrumented local Worker fixture metrics: {}",
+        fixture.metrics().await?
+    );
     println!(
         "Local signed HTTPS conformance passed: two slots, replay and tamper rejection, fenced lifecycle, expiry, rotation, drain and revoke."
     );

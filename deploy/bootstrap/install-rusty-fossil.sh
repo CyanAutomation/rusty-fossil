@@ -28,6 +28,7 @@ FILES = {
 }
 NETWORK_FILES = {"compose.networks.yaml", "network-preflight.py"}
 V4_FILES = {"compose.testacoda-v4.yaml"}
+MANAGED_FLEET_FILES = {"compose.managed-fleet.yaml"}
 MAX_ARCHIVE = 16 * 1024 * 1024
 MAX_FILE = 4 * 1024 * 1024
 MAX_MANIFEST = 64 * 1024
@@ -90,7 +91,10 @@ def validate_manifest(path, version, expected):
         fail("invalid runtime pin")
     if not re.fullmatch(r"docker\.io/cyanautomation/rusty-fossil-pi-worker@sha256:[a-f0-9]{64}", manifest["piWorker"]):
         fail("invalid worker pin")
-    if not local_candidate and manifest["releaseStatus"] not in ("candidate_published_qualification_pending", "qualified"):
+    candidate_statuses = {"candidate_published_qualification_pending"}
+    if version == "1.0.13":
+        candidate_statuses = {"candidate_qualification_pending"}
+    if not local_candidate and manifest["releaseStatus"] not in candidate_statuses | {"qualified"}:
         fail("unsupported release status")
     return manifest
 
@@ -99,9 +103,11 @@ def extract(archive, directory, manifest):
     if digest(archive) != manifest["archiveSha256"]:
         fail("archive SHA-256 mismatch")
     prefix = "v" + manifest["bundleVersion"]
-    files = FILES | NETWORK_FILES if (manifest["bundleVersion"] in ("1.0.10", "1.0.11", "1.0.12")) else FILES
+    files = FILES | NETWORK_FILES if (manifest["bundleVersion"] in ("1.0.10", "1.0.11", "1.0.12", "1.0.13")) else FILES
     if manifest["bundleVersion"] == "1.0.12":
         files = files | V4_FILES
+    if manifest["bundleVersion"] == "1.0.13":
+        files = files | MANAGED_FLEET_FILES
     target = directory / prefix
     target.mkdir(mode=0o700)
     seen = set()
@@ -183,13 +189,37 @@ def check_inputs(args):
         errors.append("provide an HTTPS Soyuz origin without credentials, path, query or fragment")
     if not args.worker_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.worker_id):
         errors.append("provide a valid worker ID")
-    path = args.credential_file
-    if not path or not path.is_absolute() or path.is_symlink() or not path.is_file():
-        errors.append("provide an absolute regular credential file")
-    elif stat.S_IMODE(path.stat().st_mode) not in (0o400, 0o600):
-        errors.append("credential file must have mode 0400 or 0600")
-    if path and any(c in str(path) for c in ("'", "\n", "\r")):
-        errors.append("credential path contains unsupported characters")
+    if args.transport == "direct-pull":
+        path = args.credential_file
+        if not path or not path.is_absolute() or path.is_symlink() or not path.is_file():
+            errors.append("provide an absolute regular credential file")
+        elif stat.S_IMODE(path.stat().st_mode) not in (0o400, 0o600):
+            errors.append("credential file must have mode 0400 or 0600")
+        if path and any(c in str(path) for c in ("'", "\n", "\r")):
+            errors.append("credential path contains unsupported characters")
+        if args.fleet_generation is not None:
+            errors.append("--fleet-generation is only valid with managed-fleet transport")
+    elif args.transport == "managed-fleet":
+        if args.credential_file is not None:
+            errors.append("managed-fleet transport does not accept a bearer credential file")
+        generation = args.fleet_generation
+        if generation is None or not 1 <= generation <= 999_999_999:
+            errors.append("provide a valid fleet generation from 1 to 999999999")
+        if generation is not None and args.worker_id:
+            state = args.data_dir / "state"
+            identity_dir = state / "fleet-identity"
+            identity = identity_dir / f"{args.worker_id}-{generation}.pk8"
+            for directory, label in ((state, "state directory"), (identity_dir, "fleet identity directory")):
+                if not directory.is_dir() or directory.is_symlink():
+                    errors.append(f"managed-fleet {label} must already exist and cannot be a symlink")
+                elif stat.S_IMODE(directory.stat().st_mode) != 0o700:
+                    errors.append(f"managed-fleet {label} must have mode 0700")
+            if identity.is_symlink() or not identity.is_file():
+                errors.append("the exact enrolled fleet identity file must already exist")
+            elif stat.S_IMODE(identity.stat().st_mode) not in (0o400, 0o600):
+                errors.append("fleet identity file must have mode 0400 or 0600")
+    else:
+        errors.append("transport must be direct-pull or managed-fleet")
     if errors:
         fail("; ".join(errors))
 
@@ -206,11 +236,31 @@ def existing_installation(data, identity, staged):
     if journal.exists() or journal.is_symlink():
         fail("an interrupted install requires --recover and operator review")
     if not marker.exists() and not marker.is_symlink():
-        if data.exists() and (not data.is_dir() or any(data.iterdir())):
-            fail("data directory is not empty; refusing to overwrite an existing installation")
+        if data.exists() and not data.is_dir():
+            fail("data path is not a directory; refusing to overwrite an existing installation")
         if data.exists() and (data.stat().st_uid != os.getuid()
                               or stat.S_IMODE(data.stat().st_mode) & 0o077):
             fail("existing data directory must be private and owned by the current user")
+        if data.exists() and any(data.iterdir()):
+            if identity.get("transport") != "managed-fleet":
+                fail("data directory is not empty; refusing to overwrite an existing installation")
+            expected = Path("state/fleet-identity") / f"{identity['workerId']}-{identity['fleetGeneration']}.pk8"
+            allowed_directories = {data, data / "state", data / "state" / "fleet-identity"}
+            all_paths = list(data.rglob("*"))
+            if any(path.is_symlink() for path in all_paths):
+                fail("pre-enrolled data directory cannot contain symlinks")
+            observed_directories = {path for path in all_paths if path.is_dir()}
+            observed_files = {path.relative_to(data) for path in all_paths if path.is_file()}
+            if observed_directories != (allowed_directories - {data}) or observed_files != {expected}:
+                fail("pre-enrolled data directory contains unexpected files; refusing to overwrite it")
+            for directory in observed_directories:
+                if (directory.stat().st_uid != os.getuid()
+                        or stat.S_IMODE(directory.stat().st_mode) != 0o700):
+                    fail("pre-enrolled identity directories must be private and owned by the current user")
+            identity_path = data / expected
+            if (identity_path.stat().st_uid != os.getuid()
+                    or stat.S_IMODE(identity_path.stat().st_mode) not in (0o400, 0o600)):
+                fail("pre-enrolled identity must be private and owned by the current user")
         return False
     if data.stat().st_uid != os.getuid() or stat.S_IMODE(data.stat().st_mode) & 0o077:
         fail("existing data directory must be private and owned by the current user")
@@ -220,9 +270,11 @@ def existing_installation(data, identity, staged):
     destination = data / "bundles" / ("v" + identity["version"])
     if not destination.is_dir() or destination.is_symlink() or (data / "bundles").is_symlink():
         fail("installed bundle is missing or unsafe")
-    files = FILES | NETWORK_FILES if identity["version"] in ("1.0.10", "1.0.11", "1.0.12") else FILES
+    files = FILES | NETWORK_FILES if identity["version"] in ("1.0.10", "1.0.11", "1.0.12", "1.0.13") else FILES
     if identity["version"] == "1.0.12":
         files = files | V4_FILES
+    if identity["version"] == "1.0.13":
+        files = files | MANAGED_FLEET_FILES
     for name in files:
         path = destination / name
         regular(path, MAX_FILE)
@@ -260,8 +312,12 @@ def local_candidate_check(staged, env, manifest):
 def install_identity(args, subnets):
     identity = {"version": args.version, "manifestSha256": args.manifest_sha256,
                 "project": args.project_name, "endpoint": args.soyuz_endpoint,
-                "workerId": args.worker_id, "credentialFile": str(args.credential_file),
+                "workerId": args.worker_id, "transport": args.transport,
                 "hostPort": args.host_port}
+    if args.transport == "managed-fleet":
+        identity["fleetGeneration"] = args.fleet_generation
+    else:
+        identity["credentialFile"] = str(args.credential_file)
     if subnets is not None:
         identity["networkSubnets"] = subnets
     return identity
@@ -336,6 +392,8 @@ def main():
     parser.add_argument("--soyuz-endpoint")
     parser.add_argument("--worker-id")
     parser.add_argument("--credential-file", type=Path)
+    parser.add_argument("--transport", choices=("direct-pull", "managed-fleet"), default="direct-pull")
+    parser.add_argument("--fleet-generation", type=int)
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         fail("version must be an explicit numeric release version")
@@ -343,8 +401,8 @@ def main():
         fail("manifest SHA-256 must be 64 lowercase hexadecimal characters")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", args.project_name):
         fail("invalid Compose project name")
-    if args.version in ("1.0.10", "1.0.11", "1.0.12") and args.project_name == "rusty-fossil":
-        fail("local candidate requires a unique project name")
+    if args.version in ("1.0.10", "1.0.11", "1.0.12", "1.0.13") and args.project_name == "rusty-fossil":
+        fail("candidate qualification requires a unique Compose project name")
     if not 1024 <= args.host_port <= 65535:
         fail("host port must be between 1024 and 65535")
     if not args.data_dir.is_absolute() or args.data_dir.is_symlink():
@@ -353,7 +411,7 @@ def main():
         fail("offline mode requires both manifest and archive files")
     subnets = None
     if args.network_subnets_file:
-        if args.version not in ("1.0.10", "1.0.11", "1.0.12"):
+        if args.version not in ("1.0.10", "1.0.11", "1.0.12", "1.0.13"):
             fail("network overrides require a supported local candidate")
         regular(args.network_subnets_file, MAX_MANIFEST)
         subnets = json.loads(args.network_subnets_file.read_text(encoding="utf-8"))
@@ -394,7 +452,10 @@ def main():
         staged = extract(archive_file, temp, manifest)
         print(f"Verified release {args.version}, archive and pinned images.")
         print(f"Plan: {data}; Compose project {args.project_name}; state format {manifest['stateFormat']}.")
-        print("Required inputs: Soyuz HTTPS origin, worker ID, private credential file.")
+        if args.transport == "managed-fleet":
+            print("Required inputs: Soyuz HTTPS origin, worker ID, fleet generation, private enrolled identity file.")
+        else:
+            print("Required inputs: Soyuz HTTPS origin, worker ID, private credential file.")
         if args.dry_run:
             errors = []
             try:
@@ -444,10 +505,17 @@ def main():
         # Fresh helper preflight reports the not-yet-created host configuration.
         subprocess.run([helper, "preflight"], env=env, check=False)
         options = ["--local-candidate"] if manifest["releaseStatus"] == "candidate_local_arm64" else []
+        if args.allow_candidate:
+            options.append("--allow-candidate")
+        options += ["--transport", args.transport]
+        if args.transport == "managed-fleet":
+            options += ["--fleet-generation", str(args.fleet_generation)]
+        else:
+            options += ["--credential-file", str(args.credential_file)]
         if subnets is not None:
             options += ["--network-subnets", json.dumps(subnets)]
         subprocess.run([helper, "install", "--soyuz-endpoint", args.soyuz_endpoint,
-                        "--worker-id", args.worker_id, "--credential-file", str(args.credential_file), *options],
+                        "--worker-id", args.worker_id, *options],
                        env=env, check=True)
         persist_host_port(data, args.host_port)
         for attempt in range(15):
@@ -459,7 +527,7 @@ def main():
         verify_services(env, args.project_name)
         write_private_json(marker, identity)
         journal.unlink()
-        print("Installed with Queue intake paused and execution disabled.")
+        print("Installed with intake paused and execution disabled.")
         print(f"Status: {helper} status --data-dir {data}")
         print(f"Use HOME={home} and RUSTY_FOSSIL_COMPOSE_PROJECT_NAME={args.project_name} for helper recovery.")
 

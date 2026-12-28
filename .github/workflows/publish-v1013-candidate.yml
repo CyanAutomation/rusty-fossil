@@ -1,0 +1,112 @@
+name: Publish signed v1.0.13 candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Confirm the separately approved candidate signing and release operation
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-rusty-fossil-v1.0.13
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify candidate package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n deploy/bootstrap/install-rusty-fossil.sh
+          bash -n deploy/compose/v1.0.13/fossil-release.sh
+          python3 -m unittest discover -s deploy/bootstrap -p 'test_*.py' -q
+          python3 scripts/package-v1013-candidate.py
+          git diff --exit-code -- deploy/bootstrap/manifests/v1.0.13.json \
+            deploy/compose/releases/rusty-fossil-compose-v1.0.13.tar.gz \
+            deploy/compose/releases/rusty-fossil-compose-v1.0.13.tar.gz.sha256
+          mkdir -p "$RUNNER_TEMP/release"
+          cp deploy/bootstrap/install-rusty-fossil.sh "$RUNNER_TEMP/release/"
+          cp deploy/bootstrap/manifests/v1.0.13.json \
+            "$RUNNER_TEMP/release/rusty-fossil-release-manifest-v1.0.13.json"
+          cp deploy/compose/releases/rusty-fossil-compose-v1.0.13.tar.gz "$RUNNER_TEMP/release/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v1.0.13-release-inputs
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && inputs.publish_release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: v1.0.13-release-inputs
+          path: ${{ runner.temp }}/release
+      - name: Refuse an existing version tag or release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v1.0.13" --jq 'length')" = 0
+          if gh release view v1.0.13 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; inspect it before any retry" >&2
+            exit 1
+          fi
+      - name: Attest installer
+        id: installer
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/release/install-rusty-fossil.sh
+      - name: Attest manifest
+        id: manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/release/rusty-fossil-release-manifest-v1.0.13.json
+      - name: Attest archive
+        id: archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/release/rusty-fossil-compose-v1.0.13.tar.gz
+      - name: Publish attested assets without replacement
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALLER_BUNDLE: ${{ steps.installer.outputs.bundle-path }}
+          MANIFEST_BUNDLE: ${{ steps.manifest.outputs.bundle-path }}
+          ARCHIVE_BUNDLE: ${{ steps.archive.outputs.bundle-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          cp "$INSTALLER_BUNDLE" install-rusty-fossil.sh.sigstore.json
+          cp "$MANIFEST_BUNDLE" rusty-fossil-release-manifest-v1.0.13.json.sigstore.json
+          cp "$ARCHIVE_BUNDLE" rusty-fossil-compose-v1.0.13.tar.gz.sigstore.json
+          sha256sum install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.13.json \
+            rusty-fossil-compose-v1.0.13.tar.gz *.sigstore.json > SHA256SUMS
+          gh release create v1.0.13 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Rusty Fossil v1.0.13 candidate" \
+            --notes "Signed managed-fleet candidate. Host qualification and any execution approval remain pending." \
+            install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.13.json \
+            rusty-fossil-compose-v1.0.13.tar.gz *.sigstore.json SHA256SUMS
