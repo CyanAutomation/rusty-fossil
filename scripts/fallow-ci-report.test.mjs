@@ -313,6 +313,22 @@ test('real locked Fallow audits verify verdicts and expose changed attribution i
     git('add', 'package.json', '.fallowrc.json');
     const baseRef = commit('base', existing);
 
+    const zeroDeltaRun = audit(fallows[0], baseRef);
+    assert.equal(zeroDeltaRun.status, 0, 'v4 zero-delta audit: ' + zeroDeltaRun.stderr);
+    const zeroDeltaReport = JSON.parse(zeroDeltaRun.stdout);
+    assert.equal(zeroDeltaReport.version, '4.0.1');
+    assert.equal(zeroDeltaReport.changed_files_count, 0);
+    assert.equal(zeroDeltaReport.summary.total_findings, 0);
+    for (const section of ['dead_code', 'duplication', 'health', 'architecture']) {
+      assert.equal(Object.hasOwn(zeroDeltaReport, section), false, 'v4 zero-delta report omits ' + section);
+    }
+    const zeroDeltaInput = join(artifacts, 'zero-delta-v4.json');
+    const zeroDeltaArtifact = join(artifacts, 'zero-delta-v4-artifact.json');
+    writeFileSync(zeroDeltaInput, zeroDeltaRun.stdout);
+    const zeroDeltaClassified = runReporter(zeroDeltaInput, zeroDeltaRun.status, baseRef, baseRef, zeroDeltaArtifact);
+    assert.equal(zeroDeltaClassified.status, 0, zeroDeltaClassified.stderr + zeroDeltaClassified.stdout);
+    assert.equal(readFileSync(zeroDeltaArtifact, 'utf8'), zeroDeltaRun.stdout);
+
     const cases = [
       { label: 'clean', expected: 'pass', status: 0, source: existing.replace('console.log', 'console.info') },
       { label: 'warn', expected: 'warn', status: 0, source: existing.replace('  return -1;', '  if (x === 4) return 4;\n  return -1;') },
