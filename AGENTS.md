@@ -1,5 +1,10 @@
 # Rusty Fossil agent guidance
 
+## Programmatic capability parity
+
+- For each meaningful user-visible data read or domain action, provide a documented, typed, tested programmatic equivalent where appropriate. Share domain logic, validation, and authorization across callers. Do not weaken authorization, expose privileged operations outside existing authorization/trust boundaries, or add endpoints for presentation-only behavior. New features should demonstrate parity or document a concise rationale.
+- Keep management, supervisor, and worker callers on the existing signed fleet contract; preserve current identity and queue-credential boundaries.
+
 ## JavaScript and TypeScript quality
 
 - The repository-root npm package is development-only. Install locked tooling with `npm ci --ignore-scripts`; do not alter the runtime packages under `worker/pi` or `docs-ui` simply to run Fallow.
