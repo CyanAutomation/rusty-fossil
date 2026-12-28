@@ -8,29 +8,139 @@ import { pathToFileURL } from 'node:url';
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const sha = /^[0-9a-f]{40}$/;
+const v3Version = '3.59.1';
+const v4Version = '4.0.1';
 
 function matchesHead(value, head) {
   return typeof value === 'string' && /^[0-9a-f]{7,40}$/.test(value) && head.startsWith(value);
 }
 
-function isAudit(report, base, head) {
-  if (!report) return false;
-  return [
+function isCommonAudit(report, base, head) {
+  return record(report) && [
     report.kind === 'audit',
     report.command === 'audit',
-    report.schema_version === 15,
     ['pass', 'warn', 'fail'].includes(report.verdict),
     count(report.changed_files_count),
     report.base_ref === base,
     matchesHead(report.head_sha, head),
-    report.attribution?.gate === 'new-only',
+    record(report.attribution) && report.attribution.gate === 'new-only',
+    report.base_snapshot_skipped !== true,
   ].every(Boolean);
 }
 
-function hasValidAttribution(attribution) {
+const v3AttributionCounts = ['dead_code_introduced', 'dead_code_inherited',
+  'complexity_introduced', 'complexity_inherited', 'duplication_introduced', 'duplication_inherited'];
+const v4AttributionCounts = [...v3AttributionCounts,
+  'invalid_suppression_marker_introduced', 'invalid_suppression_marker_inherited',
+  'invalid_threshold_override_introduced', 'invalid_threshold_override_inherited',
+  'styling_introduced', 'styling_inherited', 'duplication_demoted', 'diff_risk_introduced'];
+
+function hasValidAttribution(attribution, version) {
   if (!record(attribution)) return false;
-  return ['dead_code', 'complexity', 'duplication'].every(key =>
-    ['introduced', 'inherited'].every(suffix => count(attribution[key + '_' + suffix])));
+  const required = version === v4Version ? v4AttributionCounts : v3AttributionCounts;
+  return required.every(key => count(attribution[key]))
+    && (attribution.complexity_worsened === undefined || count(attribution.complexity_worsened))
+    && (attribution.worsened === undefined || ['warn', 'error', 'off'].includes(attribution.worsened));
+}
+
+function hasCountFields(summary) {
+  return record(summary)
+    && ['dead_code_findings', 'complexity_findings', 'duplication_clone_groups',
+      'invalid_suppression_marker_findings', 'invalid_threshold_override_findings', 'total_findings']
+      .every(key => count(summary[key]))
+    && typeof summary.dead_code_has_errors === 'boolean'
+    && record(summary.by_rule)
+    && Object.values(summary.by_rule).every(count)
+    && Object.values(summary.by_rule).reduce((total, value) => total + value, 0) === summary.total_findings;
+}
+
+function isV4Section(section) {
+  return record(section) && section.schema_version === 1;
+}
+
+function hasV4DeadCodeSection(section) {
+  return isV4Section(section) && count(section.total_findings)
+    && record(section.summary) && count(section.summary.total_findings)
+    && Array.isArray(section.findings) && section.total_findings === section.summary.total_findings
+    && section.findings.length === section.total_findings;
+}
+
+function hasV4DuplicationSection(section) {
+  return isV4Section(section) && record(section.summary) && count(section.summary.total_findings)
+    && Array.isArray(section.findings) && record(section.stats) && count(section.stats.clone_groups);
+}
+
+function hasV4HealthSection(section) {
+  return isV4Section(section) && record(section.summary)
+    && count(section.summary.total_findings) && Array.isArray(section.findings);
+}
+
+function hasV4ArchitectureSection(section) {
+  return isV4Section(section) && record(section.summary) && count(section.total_findings)
+    && count(section.summary.total_findings) && Array.isArray(section.findings)
+    && section.total_findings === section.summary.total_findings
+    && section.findings.length === section.total_findings;
+}
+
+const v4SectionChecks = {
+  dead_code: hasV4DeadCodeSection,
+  duplication: hasV4DuplicationSection,
+  health: hasV4HealthSection,
+  architecture: hasV4ArchitectureSection,
+};
+
+function hasV4Section(section, kind) {
+  return v4SectionChecks[kind]?.(section) === true;
+}
+
+function hasV4ZeroDelta(report) {
+  const noSections = ['dead_code', 'duplication', 'health', 'architecture']
+    .every(key => !Object.hasOwn(report, key));
+  const zeroAttribution = Object.values(report.attribution)
+    .every(value => typeof value !== 'number' || value === 0);
+  return report.verdict === 'pass' && report.summary.total_findings === 0 && noSections && zeroAttribution;
+}
+
+function hasNoV4SkippedAnalyses(report) {
+  return report.skipped === undefined
+    || (Array.isArray(report.skipped) && report.skipped.length === 0);
+}
+
+function hasV4RequiredAnalyses(report) {
+  return ['dead_code', 'duplication', 'health'].every(key => hasV4Section(report[key], key));
+}
+
+function hasV4CountsMatch(report) {
+  const { summary } = report;
+  return hasV4RequiredAnalyses(report)
+    && report.dead_code.total_findings === summary.dead_code_findings
+    && report.duplication.stats.clone_groups === summary.duplication_clone_groups
+    && report.health.summary.total_findings >= summary.complexity_findings;
+}
+
+function hasV4ChangedScope(report) {
+  const { summary } = report;
+  const skipped = summary.dead_code_skipped === true || summary.complexity_skipped === true
+    || summary.duplication_skipped === true;
+  const architectureValid = report.architecture === undefined
+    || hasV4Section(report.architecture, 'architecture');
+  return hasNoV4SkippedAnalyses(report) && !skipped
+    && hasV4CountsMatch(report) && architectureValid;
+}
+
+function hasV4Counts(report) {
+  const validEnvelope = report.protocol_version === 1 && report.schema_version === 1
+    && report.version === v4Version && count(report.exit_code) && report.exit_code <= 1
+    && hasCountFields(report.summary) && hasValidAttribution(report.attribution, v4Version);
+  if (!validEnvelope) return false;
+  return report.changed_files_count === 0 ? hasV4ZeroDelta(report) : hasV4ChangedScope(report);
+}
+
+function isAudit(report, base, head) {
+  if (!isCommonAudit(report, base, head)) return false;
+  if (report.version === v4Version) return hasV4Counts(report);
+  return report.version === v3Version && report.schema_version === 15
+    && hasValidAttribution(report.attribution, v3Version);
 }
 
 function isGateOutcome(outcome) {
@@ -46,6 +156,7 @@ function hasConsistentGates(report, status) {
     key !== 'audit-verdict' && ['fail', 'skipped'].includes(outcome.status) && outcome.enforced);
   return [
     status === (report.verdict === 'fail' ? 1 : 0),
+    report.version !== v4Version || report.exit_code === status,
     verdictGate?.status === report.verdict,
     verdictGate?.enforced === true,
     !additionalFailure,
@@ -57,7 +168,6 @@ export function classifyAudit(report, status, base, head) {
   if (status !== 0 && status !== 1) return error('Fallow exited with status ' + (Number.isSafeInteger(status) ? status : 'unknown') + '.');
   if (!sha.test(base) || !sha.test(head)) return error('Invalid comparison SHA.');
   if (!isAudit(report, base, head)) return error('Invalid or incomplete changed-code audit JSON.');
-  if (!hasValidAttribution(report.attribution)) return error('Missing or invalid finding attribution.');
   if (hasDegradedAnalysis(report)) return error('Fallow reported degraded analysis; the audit is unverified.');
   if (!hasConsistentGates(report, status)) return error('Fallow exit status or analysis gates disagree with the audit verdict.');
   return {
@@ -68,116 +178,28 @@ export function classifyAudit(report, status, base, head) {
   };
 }
 
-const list = value => Array.isArray(value) ? value : [];
-
 function hasDegradedAnalysis(report) {
-  return list(report.dead_code?.workspace_diagnostics)
-    .some(diagnostic => diagnostic?.degrades_analysis === true);
+  const pending = [report];
+  const seen = new Set();
+  while (pending.length) {
+    const value = pending.pop();
+    if (!record(value) && !Array.isArray(value)) continue;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    if (record(value) && value.degrades_analysis === true) return true;
+    for (const child of Array.isArray(value) ? value : Object.values(value)) pending.push(child);
+  }
+  return false;
 }
-const maxExamples = 10;
-const maxArtifactFindings = 200;
+
 const attributionCounts = [
   'dead_code_introduced', 'dead_code_inherited',
   'complexity_introduced', 'complexity_inherited', 'complexity_worsened',
   'duplication_introduced', 'duplication_inherited', 'duplication_demoted',
   'styling_introduced', 'styling_inherited', 'diff_risk_introduced',
+  'invalid_suppression_marker_introduced', 'invalid_suppression_marker_inherited',
+  'invalid_threshold_override_introduced', 'invalid_threshold_override_inherited',
 ];
-
-// Encode punctuation/control characters rather than letting PR-controlled
-// identifiers inject Markdown or workflow commands.
-function displayIdentifier(value) {
-  if (typeof value !== 'string' || !value) return 'unknown';
-  return value.slice(0, 160).replace(/[^A-Za-z0-9_./ -]/gu,
-    character => '\\u{' + character.codePointAt(0).toString(16) + '}');
-}
-
-function location(file, line) {
-  return { path: displayIdentifier(file), line: count(line) ? line : null };
-}
-
-function formatLocation({ path, line }) {
-  return '`' + path + (line === null ? '' : ':' + line) + '`';
-}
-
-function* complexityIdentities(report) {
-  for (const finding of list(report.complexity?.findings)) {
-    if (finding?.introduced === true || finding?.attribution === 'worsened') {
-      yield {
-        kind: 'complexity',
-        attribution: finding.attribution === 'worsened' ? 'worsened' : 'introduced',
-        name: displayIdentifier(finding.name),
-        ...location(finding.path, finding.line),
-      };
-    }
-  }
-}
-
-function* duplicationIdentities(report) {
-  for (const group of list(report.duplication?.clone_groups)) {
-    if (group?.introduced !== true) continue;
-    const locations = list(group.instances).filter(instance => typeof instance?.file === 'string').slice(0, 2);
-    if (locations.length) {
-      yield { kind: 'duplication', attribution: 'introduced', locations: locations.map(instance =>
-        location(instance.file, instance.start_line)) };
-    }
-  }
-}
-
-function* deadCodeIdentities(report) {
-  for (const [rule, issues] of Object.entries(record(report.dead_code) ? report.dead_code : {})) {
-    for (const issue of list(issues)) {
-      if (issue?.introduced !== true || typeof (issue.path ?? issue.file) !== 'string') continue;
-      yield {
-        kind: 'dead_code', attribution: 'introduced', rule: displayIdentifier(rule),
-        ...location(issue.path ?? issue.file, issue.line),
-      };
-    }
-  }
-}
-
-function* findingIdentities(report) {
-  yield* complexityIdentities(report);
-  yield* duplicationIdentities(report);
-  yield* deadCodeIdentities(report);
-}
-
-function formatFinding(finding) {
-  switch (finding.kind) {
-    case 'complexity':
-      return (finding.attribution === 'worsened' ? 'Worsened' : 'Introduced')
-        + ' complexity: ' + formatLocation(finding) + ' — `' + finding.name + '`';
-    case 'duplication':
-      return 'Introduced duplication: ' + finding.locations.map(formatLocation).join(' and ');
-    case 'dead_code':
-      return 'Introduced dead code (`' + finding.rule + '`): ' + formatLocation(finding);
-  }
-}
-
-// Retain a bounded structured projection rather than copying source fragments,
-// arbitrary diagnostics or suggested commands into a downloadable artifact.
-export function artifactReport(result, base, head) {
-  const { report } = result;
-  if (!report) throw new Error('Cannot retain an invalid audit.');
-  const findings = [];
-  let truncated = false;
-  for (const finding of findingIdentities(report)) {
-    if (findings.length === maxArtifactFindings) {
-      truncated = true;
-      break;
-    }
-    findings.push(finding);
-  }
-  return {
-    kind: 'fallow-ci-audit-summary', schema_version: 1,
-    source_schema_version: report.schema_version,
-    fallow_version: typeof report.version === 'string' && /^\d+\.\d+\.\d+$/.test(report.version) ? report.version : null,
-    verdict: report.verdict, base_ref: base, head_sha: head,
-    changed_files_count: report.changed_files_count,
-    attribution: Object.fromEntries(attributionCounts.filter(key => count(report.attribution[key]))
-      .map(key => [key, report.attribution[key]])),
-    findings, findings_truncated: truncated,
-  };
-}
 
 export function summarize(result) {
   const lines = ['## Fallow: ' + result.label, '', result.reason];
@@ -191,21 +213,15 @@ export function summarize(result) {
     }
     if (count(attribution.complexity_worsened)) lines.push('', 'Worsened complexity: ' + attribution.complexity_worsened);
     if (count(attribution.diff_risk_introduced)) lines.push('', 'Introduced diff risks: ' + attribution.diff_risk_introduced);
-    const examples = [];
-    for (const finding of findingIdentities(result.report)) {
-      if (examples.length === maxExamples) break;
-      examples.push('- ' + formatFinding(finding));
-    }
-    if (examples.length) lines.push('', 'Examples of introduced or worsened findings (up to 10):', '', ...examples);
-    lines.push('', 'See the audit log for all findings and the CI artifact for bounded structured finding identities; inherited debt is not a merge gate.');
+    lines.push('', 'See the audit log and retained raw Fallow report for complete findings and attribution; inherited debt is not a merge gate.');
   }
   return lines.join('\n') + '\n';
 }
 
 function hasUniqueHead(prefix, expected) {
   try {
-    // Fallow 3.57–3.59 emits an abbreviated SHA. Require it to identify exactly
-    // the checked-out commit, not merely share a textual prefix with the head.
+    // Fallow 3.x and 4.x may emit an abbreviated SHA. Require it to identify
+    // exactly the checked-out commit, not merely share a textual prefix.
     const matches = execFileSync('git', ['rev-parse', '--disambiguate=' + prefix],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     return matches === expected;
@@ -245,12 +261,12 @@ function validatedResult(file, status, base, head) {
   return result;
 }
 
-function retainArtifact(result, artifact, base, head) {
+function retainArtifact(result, reportFile, artifact) {
   if (!result.report || !artifact) return result;
   try {
-    // Only validated, exact-head reports are retained. An existing path is
-    // not overwritten, since it might contain stale or untrusted content.
-    writeFileSync(artifact, JSON.stringify(artifactReport(result, base, head), null, 2) + '\n', {
+    // Retain the exact validated Fallow JSON. An existing path is not
+    // overwritten, since it might contain stale or untrusted content.
+    writeFileSync(artifact, readFileSync(reportFile), {
       mode: 0o600, flag: 'wx',
     });
     return result;
@@ -273,7 +289,7 @@ function logDiagnostics(file) {
 function main() {
   const [file, status, base, head, artifact, diagnostics] = process.argv.slice(2);
   const result = logDiagnostics(diagnostics)
-    ? retainArtifact(validatedResult(file, status, base, head), artifact, base, head)
+    ? retainArtifact(validatedResult(file, status, base, head), file, artifact)
     : { label: 'Audit execution error', reason: 'Cannot read audit diagnostics.', exit: 2 };
   logSummary(summarize(result));
   if (result.report) logProtected(JSON.stringify(result.report, null, 2));

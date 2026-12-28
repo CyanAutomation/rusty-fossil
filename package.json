@@ -4,11 +4,13 @@
   "private": true,
   "description": "Development-only JavaScript and TypeScript audit tooling for Rusty Fossil",
   "scripts": {
-    "fallow:audit": "fallow audit",
-    "fallow:staged": "fallow audit --staged --gate new-only",
+    "fallow:audit": "node node_modules/fallow/bin/fallow audit",
+    "fallow:legacy-audit": "node node_modules/fallow-legacy/bin/fallow audit",
+    "fallow:staged": "node node_modules/fallow/bin/fallow audit --staged --gate new-only",
     "test:fallow": "node --test scripts/fallow-ci-report.test.mjs"
   },
   "devDependencies": {
-    "fallow": "3.59.1"
+    "fallow": "4.0.1",
+    "fallow-legacy": "npm:fallow@3.59.1"
   }
 }

@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   audit:
-    name: Fallow changed-code audit (advisory)
+    name: Fallow changed-code audit (legacy gate plus v4 evidence)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -26,30 +26,78 @@ jobs:
           node-version: 22.19.0
           package-manager-cache: false
       - run: npm ci --ignore-scripts
-      - name: Test Fallow verdict reporter
+      - name: Test Fallow report validators and locked CLI parity fixture
         run: node --test scripts/fallow-ci-report.test.mjs
-      - name: Audit new findings
+      - name: Resolve exact PR source, base and unique merge base
         shell: bash
         env:
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          if [[ ! "${PR_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || ! base="$(git merge-base HEAD "$PR_BASE_SHA")"; then
-            printf '## Fallow: Audit execution error\n\nCannot resolve the PR merge base.\n' >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Missing or unresolvable PR merge base; Fallow audit is unverified."
+          if [[ -z "${PR_HEAD_REPO:-}" || "$PR_BASE_REPO" != "$GITHUB_REPOSITORY" ]]; then
+            echo "::error::Cannot verify the PR source repository and target repository."
             exit 2
           fi
-          head="$(git rev-parse HEAD)"
-          report="$(mktemp)"
-          diagnostics="$(mktemp)"
-          trap 'rm -f "$report" "$diagnostics"' EXIT
+          if [[ ! "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ || ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The PR source or base SHA is malformed."
+            exit 2
+          fi
+          analyzed_head="$(git rev-parse HEAD^{commit})"
+          if [[ "$analyzed_head" != "$PR_HEAD_SHA" ]]; then
+            echo "::error::Checkout HEAD does not equal the PR source SHA."
+            exit 2
+          fi
+          if ! git cat-file -e "${PR_BASE_SHA}^{commit}"; then
+            echo "::error::The exact PR base commit is unavailable in the checkout."
+            exit 2
+          fi
+          mapfile -t merge_bases < <(git merge-base --all "$analyzed_head" "$PR_BASE_SHA")
+          if [[ "${#merge_bases[@]}" -ne 1 || ! "${merge_bases[0]}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The PR source and base do not have one unique merge base."
+            exit 2
+          fi
+          merge_base="${merge_bases[0]}"
+          {
+            printf 'FALLOW_PR_HEAD_REPO=%s\n' "$PR_HEAD_REPO"
+            printf 'FALLOW_PR_HEAD_SHA=%s\n' "$analyzed_head"
+            printf 'FALLOW_PR_BASE_REPO=%s\n' "$PR_BASE_REPO"
+            printf 'FALLOW_PR_BASE_SHA=%s\n' "$PR_BASE_SHA"
+            printf 'FALLOW_MERGE_BASE_SHA=%s\n' "$merge_base"
+          } >> "$GITHUB_ENV"
+          FALLOW_PR_HEAD_SHA="$analyzed_head" FALLOW_MERGE_BASE_SHA="$merge_base" node --input-type=module -e 'import fs from "node:fs"; const context = {source_repository: process.env.PR_HEAD_REPO, source_sha: process.env.PR_HEAD_SHA, base_repository: process.env.PR_BASE_REPO, base_sha: process.env.PR_BASE_SHA, analyzed_head_sha: process.env.FALLOW_PR_HEAD_SHA, unique_merge_base_sha: process.env.FALLOW_MERGE_BASE_SHA}; fs.writeFileSync(process.env.RUNNER_TEMP + "/fallow-context.json", JSON.stringify(context, null, 2) + "\n", {mode: 0o600, flag: "wx"});'
+          printf 'PR source: `%s` at `%s`\nPR base: `%s` at `%s`\nUnique merge base: `%s`\nAnalyzed HEAD: `%s`\n' \
+            "$PR_HEAD_REPO" "$PR_HEAD_SHA" "$PR_BASE_REPO" "$PR_BASE_SHA" "$merge_base" "$analyzed_head" >> "$GITHUB_STEP_SUMMARY"
+      - name: Run pinned Fallow 3.59.1 compatibility gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/fallow-v3.raw.json"
+          diagnostics="$RUNNER_TEMP/fallow-v3.stderr"
           status=0
-          npm run --silent fallow:audit -- --base "$base" --gate new-only --format json > "$report" 2> "$diagnostics" || status=$?
-          node scripts/fallow-ci-report.mjs "$report" "$status" "$base" "$head" "$RUNNER_TEMP/fallow-validated-report.json" "$diagnostics"
-      - name: Retain validated Fallow report
+          npm run --silent fallow:legacy-audit -- --base "$FALLOW_MERGE_BASE_SHA" --gate new-only --format json > "$report" 2> "$diagnostics" || status=$?
+          printf '%s\n' "$status" > "$RUNNER_TEMP/fallow-v3.status"
+          node scripts/fallow-ci-report.mjs "$report" "$status" "$FALLOW_MERGE_BASE_SHA" "$FALLOW_PR_HEAD_SHA" "$RUNNER_TEMP/fallow-v3.validated.json" "$diagnostics"
+      - name: Run Fallow 4.0.1 migration comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/fallow-v4.raw.json"
+          diagnostics="$RUNNER_TEMP/fallow-v4.stderr"
+          status=0
+          npm run --silent fallow:audit -- --base "$FALLOW_MERGE_BASE_SHA" --gate new-only --format json > "$report" 2> "$diagnostics" || status=$?
+          printf '%s\n' "$status" > "$RUNNER_TEMP/fallow-v4.status"
+          node scripts/fallow-ci-report.mjs "$report" "$status" "$FALLOW_MERGE_BASE_SHA" "$FALLOW_PR_HEAD_SHA" "$RUNNER_TEMP/fallow-v4.validated.json" "$diagnostics"
+      - name: Retain raw and validated Fallow reports
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fallow-audit-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/fallow-validated-report.json
+          path: |
+            ${{ runner.temp }}/fallow-context.json
+            ${{ runner.temp }}/fallow-v3.*
+            ${{ runner.temp }}/fallow-v4.*
           retention-days: 7
           if-no-files-found: error
