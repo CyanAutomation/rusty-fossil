@@ -118,6 +118,11 @@ jobs:
           bash -n deploy/bootstrap/install-rusty-fossil.sh
       - name: Test the offline release bootstrap
         run: python3 -m unittest discover -s deploy/bootstrap -p 'test_*.py' -v
+      - name: Test managed-fleet signed candidate packaging
+        run: |
+          python3 -m unittest -v qualification/managed-fleet-fixture/test_candidate_build.py \
+            qualification/managed-fleet-fixture/test_signed_candidate.py
+          bash -n qualification/managed-fleet-fixture/verify-feature-runtime.sh
       - name: Test project network preflight
         run: python3 -m unittest discover -s deploy/compose -p 'test_network_preflight.py' -v
 
