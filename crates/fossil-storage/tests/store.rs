@@ -519,7 +519,7 @@ fn managed_fixture_provenance_keeps_v10_schema_and_rejects_legacy_active_run_rec
     assert!(serde_json::from_value::<LegacyV10ExecutionDescriptor>(new_json).is_err());
 
     let directory = tempdir().unwrap();
-    let path = directory.path().join("state.sqlite3");
+    let path = directory.path().join("private-state/state.sqlite3");
     let _store = SqliteStore::open(&path).unwrap();
     let connection = Connection::open(path).unwrap();
     let version: u32 = connection
