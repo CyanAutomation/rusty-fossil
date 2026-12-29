@@ -87,8 +87,14 @@ def prepare(evidence, output):
     }
     contents = {}
     for name in FILES:
-        contents[name] = (TEMPLATE / name).read_text(encoding="utf-8").replace(OLD_RUNTIME, runtime).replace(
-            "1.0.13", VERSION)
+        contents[name] = (TEMPLATE / name).read_text(encoding="utf-8")
+    for name in ("compose.yaml", "compose.pi.yaml", "compose.managed-fleet.yaml"):
+        if contents[name].count(OLD_RUNTIME) != 1:
+            raise ValueError(f"unexpected runtime pin in {name}")
+        contents[name] = contents[name].replace(OLD_RUNTIME, runtime)
+    if contents["release.version"].strip() != "1.0.13":
+        raise ValueError("unexpected template version")
+    contents["release.version"] = VERSION + "\n"
     guard = '  [[ "$transport" == direct-pull || "$transport" == managed-fleet ]] || fail "--transport must be direct-pull or managed-fleet"'
     if contents["fossil-release.sh"].count(guard) != 1:
         raise ValueError("candidate transport guard could not be installed")

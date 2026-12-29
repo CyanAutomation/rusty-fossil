@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -30,6 +31,28 @@ def evidence():
 
 
 class SignedCandidateTests(unittest.TestCase):
+    def test_template_version_changes_only_in_version_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            template = root / "template"
+            shutil.copytree(candidate.TEMPLATE, template)
+            with (template / "network-preflight.py").open("a") as source:
+                source.write("\n# Historical reference to 1.0.13\n")
+            output = root / "output"
+            output.mkdir()
+            with patch.object(candidate, "TEMPLATE", template):
+                archive, _, _ = candidate.prepare(evidence(), output)
+            with tarfile.open(archive) as bundle:
+                source = bundle.extractfile("v1.0.14/network-preflight.py").read().decode()
+                version = bundle.extractfile("v1.0.14/release.version").read().decode()
+            self.assertIn("Historical reference to 1.0.13", source)
+            self.assertEqual(version, "1.0.14\n")
+
+    def test_release_checksums_include_the_archive_sidecar(self):
+        workflow = (ROOT / ".github/workflows/publish-v1014-candidate.yml").read_text()
+        checksums = workflow.split("sha256sum ", 1)[1].split("> SHA256SUMS", 1)[0]
+        self.assertIn("rusty-fossil-compose-v1.0.14.tar.gz.sha256", checksums)
+
     def test_native_feature_verifier_rejects_missing_feature_guard(self):
         script = ROOT / "qualification/managed-fleet-fixture/verify-feature-runtime.sh"
         with tempfile.TemporaryDirectory() as temporary:
@@ -94,6 +117,10 @@ esac
             with patch.object(sys, "argv", args):
                 with self.assertRaisesRegex(ValueError, "supports only v1.0.14"):
                     bootstrap["main"]()
+            args[2] = "main"
+            with patch.object(sys, "argv", args):
+                with self.assertRaisesRegex(ValueError, "explicit numeric release version"):
+                    bootstrap["main"]()
 
     def test_deterministic_archive_and_pins(self):
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
@@ -126,7 +153,8 @@ esac
         with tempfile.TemporaryDirectory() as output:
             data = evidence()
             data["runtimeIndex"] = "sha256:22a58021a2752de87588f24844793e3f01aa012feea393e9ac3837341ab0b3e6"
-            with self.assertRaises(ValueError):
+            self.assertEqual(len(data["runtimeIndex"].split(":")[1]), 64)
+            with self.assertRaisesRegex(ValueError, "ordinary or frozen runtime"):
                 candidate.prepare(data, Path(output))
 
     def test_refuses_to_overwrite_existing_assets(self):

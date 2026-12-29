@@ -400,10 +400,10 @@ def main():
     parser.add_argument("--transport", choices=("direct-pull", "managed-fleet"), default="direct-pull")
     parser.add_argument("--fleet-generation", type=int)
     args = parser.parse_args()
-    if args.version != "1.0.14":
-        fail("this installer supports only v1.0.14")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         fail("version must be an explicit numeric release version")
+    if args.version != "1.0.14":
+        fail("this installer supports only v1.0.14")
     if not re.fullmatch(r"[a-f0-9]{64}", args.manifest_sha256):
         fail("manifest SHA-256 must be 64 lowercase hexadecimal characters")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", args.project_name):

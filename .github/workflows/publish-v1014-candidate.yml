@@ -266,7 +266,8 @@ jobs:
               --source-digest "$GITHUB_SHA" --source-ref refs/heads/main
           done
           sha256sum install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.14.json \
-            rusty-fossil-compose-v1.0.14.tar.gz *.sigstore.json > SHA256SUMS
+            rusty-fossil-compose-v1.0.14.tar.gz rusty-fossil-compose-v1.0.14.tar.gz.sha256 \
+            *.sigstore.json > SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/managed-fleet-v1.0.14" --jq length)" = 0
           gh release create managed-fleet-v1.0.14 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
