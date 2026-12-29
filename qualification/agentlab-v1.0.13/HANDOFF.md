@@ -294,10 +294,11 @@ and standalone supervisor with `managed-fleet-qualification`. The ordinary
 `Dockerfile` and production defaults remain feature-off. The PR-only
 `managed-fleet-qualification-image` workflow validates both native
 architectures, proves the feature-enabled controller and supervisor startup
-guards in disposable containers, checks the embedded Pi worker's exact
-platform manifests, and exports non-published OCI artifacts. The workflow
-artifact's manifest digest and archive hash are local to that run; neither is
-a registry pin or signing evidence.
+guards in disposable containers, and verifies the gateway's fixed mock
+endpoint using the gateway crate's existing `test-support` feature. It checks
+the embedded Pi worker's exact platform manifests and exports non-published
+OCI artifacts. The workflow artifact's manifest digest and archive hash are
+local to that run; neither is a registry pin or signing evidence.
 
 The embedded compatible Pi worker remains the already reviewed index
 `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597`,

@@ -13,9 +13,11 @@ Pi worker pin is retained and must pass the platform-manifest check below.
 [`Dockerfile.managed-fleet-qualification`](../../Dockerfile.managed-fleet-qualification)
 is the separate build path. It compiles `rusty-fossil` and
 `fossil-supervisord` with the non-default `managed-fleet-qualification` Cargo
-feature. The ordinary `Dockerfile` remains feature-off. This path does not
-change the v1.0.13 Compose bundle, bootstrap manifest, release workflow, or
-published image.
+feature. It builds the gateway daemon with its existing `test-support`
+feature, which allows only the fixed internal mock inference endpoint used by
+the synthetic fixture. The ordinary `Dockerfile` remains feature-off. This
+path does not change the v1.0.13 Compose bundle, bootstrap manifest, release
+workflow, or published image.
 
 The PR-only
 [`managed-fleet-qualification-image` workflow](../../.github/workflows/managed-fleet-qualification-image.yml)

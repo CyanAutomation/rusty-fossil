@@ -33,6 +33,11 @@ class CandidateBuildTests(unittest.TestCase):
             "--features managed-fleet-qualification --bin fossil-supervisord",
             command,
         )
+        self.assertIn(
+            "cargo build --locked --release -p fossil-gateway "
+            "--features test-support --bin fossil-gatewayd",
+            command,
+        )
         self.assertIn("fossil-gatewayd", command)
 
     def test_ordinary_runtime_build_stays_default_off(self):
@@ -79,6 +84,14 @@ class CandidateBuildTests(unittest.TestCase):
         self.assertIn("actions/upload-artifact", workflow)
         self.assertIn("Verify the controller's feature-enabled fixture guard", workflow)
         self.assertIn("Verify the supervisor reaches the feature-enabled managed guard", workflow)
+        self.assertIn("Verify the gateway has only the fixed fixture mock support", workflow)
+        self.assertIn("cache-to: type=gha", workflow)
+        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", workflow)
+        self.assertIn("docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069", workflow)
+        self.assertIn("docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc", workflow)
+        self.assertNotIn("actions/checkout@v", workflow)
+        self.assertNotIn("docker/setup-buildx-action@v", workflow)
+        self.assertNotIn("docker/build-push-action@v", workflow)
         self.assertNotIn("docker/login-action", workflow)
         self.assertNotIn("push-by-digest", workflow)
 
