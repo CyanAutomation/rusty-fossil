@@ -5,6 +5,8 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -73,6 +75,9 @@ class CandidateBuildTests(unittest.TestCase):
         self.assertIn("linux/arm64", workflow)
         self.assertIn("push: false", workflow)
         self.assertIn("type=oci", workflow)
+        self.assertIn(".configDigest", workflow)
+        self.assertIn("docker image inspect --format '{{.Id}}'", workflow)
+        self.assertIn('test "$docker_config" = "$oci_config"', workflow)
         self.assertIn(
             "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
             workflow,
@@ -95,7 +100,53 @@ class CandidateBuildTests(unittest.TestCase):
         self.assertNotIn("docker/login-action", workflow)
         self.assertNotIn("push-by-digest", workflow)
 
+    def test_workflow_summary_keeps_architecture_literal_without_command_execution(self):
+        workflow = (
+            ROOT / ".github/workflows/managed-fleet-qualification-image.yml"
+        ).read_text()
+        summary_line = next(
+            line.strip()
+            for line in workflow.splitlines()
+            if line.strip().startswith("The feature-enabled runtime built for ")
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            marker = Path(temp_dir) / "command-ran"
+            bin_dir = Path(temp_dir) / "bin"
+            bin_dir.mkdir()
+            fake_arch_command = bin_dir / "amd64"
+            fake_arch_command.write_text(
+                "#!/bin/sh\nprintf ran > \"$EXEC_MARKER\"\n"
+            )
+            fake_arch_command.chmod(0o755)
+            shell = f"""set -euo pipefail
+summary="$(cat <<EOF
+{summary_line}
+EOF
+)"
+printf '%s\\n' "$summary"
+"""
+            result = subprocess.run(
+                ["bash", "-c", shell],
+                check=False,
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "ARCH": "amd64",
+                    "PLATFORM": "linux/amd64",
+                    "EXEC_MARKER": str(marker),
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                },
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("linux/amd64", result.stdout)
+            self.assertIn("amd64 manifest", result.stdout)
+            self.assertFalse(marker.exists(), "architecture text ran as a command")
+
     def test_oci_inspector_reports_and_verifies_platform_manifest(self):
+        inspector_source = INSPECT_OCI.read_text()
+        self.assertIn("OCI layer digest mismatch", inspector_source)
         spec = importlib.util.spec_from_file_location("inspect_oci_archive", INSPECT_OCI)
         self.assertIsNotNone(spec)
         self.assertIsNotNone(spec.loader)
@@ -104,6 +155,8 @@ class CandidateBuildTests(unittest.TestCase):
 
         config_bytes = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
         config_digest = hashlib.sha256(config_bytes).hexdigest()
+        layer_bytes = b"fixture layer bytes"
+        layer_digest = hashlib.sha256(layer_bytes).hexdigest()
         manifest_bytes = json.dumps(
             {
                 "schemaVersion": 2,
@@ -112,7 +165,13 @@ class CandidateBuildTests(unittest.TestCase):
                     "mediaType": "application/vnd.oci.image.config.v1+json",
                     "size": len(config_bytes),
                 },
-                "layers": [],
+                "layers": [
+                    {
+                        "digest": f"sha256:{layer_digest}",
+                        "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                        "size": len(layer_bytes),
+                    }
+                ],
             }
         ).encode()
         manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -136,6 +195,7 @@ class CandidateBuildTests(unittest.TestCase):
                     ("index.json", index_bytes),
                     (f"blobs/sha256/{manifest_digest}", manifest_bytes),
                     (f"blobs/sha256/{config_digest}", config_bytes),
+                    (f"blobs/sha256/{layer_digest}", layer_bytes),
                 ):
                     info = tarfile.TarInfo(name)
                     info.size = len(contents)
@@ -143,10 +203,26 @@ class CandidateBuildTests(unittest.TestCase):
 
             report = module.inspect_archive(archive_path, "linux/amd64")
             self.assertEqual(report["manifest"], f"sha256:{manifest_digest}")
+            self.assertEqual(report["configDigest"], f"sha256:{config_digest}")
             self.assertEqual(report["platform"], "linux/amd64")
+            self.assertEqual(report["layerDigests"], [f"sha256:{layer_digest}"])
             self.assertTrue(report["archiveSha256"].startswith("sha256:"))
             with self.assertRaisesRegex(ValueError, "does not match"):
                 module.inspect_archive(archive_path, "linux/arm64")
+
+            corrupt_path = Path(temp_dir) / "corrupt.oci.tar"
+            with tarfile.open(corrupt_path, "w") as archive:
+                for name, contents in (
+                    ("index.json", index_bytes),
+                    (f"blobs/sha256/{manifest_digest}", manifest_bytes),
+                    (f"blobs/sha256/{config_digest}", config_bytes),
+                    (f"blobs/sha256/{layer_digest}", b"other layer content"),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(contents)
+                    archive.addfile(info, io.BytesIO(contents))
+            with self.assertRaisesRegex(ValueError, "layer digest mismatch"):
+                module.inspect_archive(corrupt_path, "linux/amd64")
 
 
 if __name__ == "__main__":

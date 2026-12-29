@@ -25,9 +25,11 @@ builds on native AMD64 and ARM64 runners with `push: false`. It verifies the
 controller-only `--fixture-ca-file` option, checks that the supervisor reaches
 the managed-fixture guard without identity material, and verifies the exact
 child manifest for the embedded worker index. It exports each runtime as a
-short-lived GitHub Actions OCI artifact and reports both the OCI image-manifest
-digest and the archive SHA-256. These are workflow-run artifacts, not registry
-references, signatures, or installable release pins.
+short-lived GitHub Actions OCI artifact, verifies every referenced layer,
+records its OCI manifest/config/layer digests and archive SHA-256, then compares
+the exported config digest with the Docker-loaded image ID. These are
+workflow-run artifacts, not registry references, signatures, or installable
+release pins.
 
 The worker pairing used by this source remains the immutable, already reviewed
 index and its platform manifests:

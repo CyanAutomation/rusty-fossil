@@ -62,6 +62,15 @@ jobs:
           cache-to: type=gha,scope=rusty-fossil-managed-fleet-${{ matrix.arch }},mode=max
           sbom: false
           provenance: false
+      - name: Capture the loaded runtime config digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker image inspect --format '{{.Id}}' \
+            rusty-fossil-managed-fleet-qualification:local \
+            > /tmp/managed-fleet-qualification-${{ matrix.arch }}.docker-config
+          grep -Eq '^sha256:[a-f0-9]{64}$' \
+            "/tmp/managed-fleet-qualification-${{ matrix.arch }}.docker-config"
       - name: Verify the controller fixture option is compiled in
         shell: bash
         run: |
@@ -166,8 +175,12 @@ jobs:
           python3 qualification/managed-fleet-fixture/inspect_oci_archive.py \
             "/tmp/managed-fleet-qualification-${ARCH}.oci.tar" "$PLATFORM" \
             | tee /tmp/managed-fleet-qualification-${ARCH}.oci-report.json
+          docker_config="$(cat "/tmp/managed-fleet-qualification-${ARCH}.docker-config")"
+          oci_config="$(jq -er '.configDigest' "/tmp/managed-fleet-qualification-${ARCH}.oci-report.json")"
+          test "$docker_config" = "$oci_config"
+          printf 'Docker-loaded and OCI-exported config digests match: %s\n' "$docker_config"
           cat >> "$GITHUB_STEP_SUMMARY" <<EOF
-          The feature-enabled runtime built for **${PLATFORM}** and the embedded Pi worker index plus its `${ARCH}` manifest matched the reviewed trust pin.
+          The feature-enabled runtime built for **${PLATFORM}** and the embedded Pi worker index plus its ${ARCH} manifest matched the reviewed trust pin.
 
           This is an unpublished, workflow-run OCI archive. It is not a registry pin or signed release.
 
@@ -175,6 +188,7 @@ jobs:
           $(cat "/tmp/managed-fleet-qualification-${ARCH}.oci-report.json")
           \`\`\`
           EOF
+          printf -- '- Docker-loaded image config and exported OCI config match: `%s`\n' "$docker_config" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the non-published OCI artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
