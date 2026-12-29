@@ -12,11 +12,15 @@ use fossil_senku::{
     AgentStageSettings as SenkuStageSettings, DecisionService, ProfileEvaluation,
     PublishMode as SenkuPublishMode, TaskAdmissionInput, TaskMode as SenkuTaskMode,
 };
+#[cfg(feature = "test-support")]
+use fossil_soyuz::FleetAssignment;
 use fossil_soyuz::{
     CallbackDeliveryAuthorization, CancelledCallback, CompletedCallback, FailedCallback,
     ManagedQueueAssignment, OperationalEvent, SoyuzApi, SoyuzClientError, SoyuzRunRead,
     StartedAuthorization, StartedRequest, WorkerClaimRequest,
 };
+#[cfg(feature = "test-support")]
+use fossil_storage::ManagedAssignmentProvenance;
 use fossil_storage::{
     CallbackEnqueueResult, CallbackOutboxRecord, CallbackPayload, ExecutionDescriptor,
     RecoveryAction, SqliteStore, StoreError, WorkloadKind, callback_retry_deadline_ms,
@@ -286,6 +290,46 @@ impl AuthorizationCoordinator {
     pub fn with_supervisor_client(mut self, client: SupervisorIpcClient) -> Self {
         self.supervisor_client = Some(client);
         self
+    }
+
+    #[cfg(feature = "test-support")]
+    fn trusted_managed_fixture_recovery(
+        &self,
+        envelope: &QueueEnvelope,
+        assignment: Option<&ManagedQueueAssignment>,
+    ) -> bool {
+        let Some(assignment) = assignment else {
+            return false;
+        };
+        let Ok(Some(descriptor)) = self.store.execution_descriptor(envelope.run_id) else {
+            return false;
+        };
+        let Some(provenance) = descriptor.managed_assignment_provenance.as_ref() else {
+            return false;
+        };
+        let Ok(claim_expires_at) = OffsetDateTime::parse(&provenance.claim_expires_at, &Rfc3339)
+        else {
+            return false;
+        };
+        let Ok(request_hash) = FleetAssignment::canonical_request_hash(&descriptor.request) else {
+            return false;
+        };
+        let Ok(record) = self.store.get_run(envelope.run_id) else {
+            return false;
+        };
+        descriptor.contract_version == envelope.contract_version
+            && descriptor.run_id == envelope.run_id
+            && descriptor.created_at == envelope.created_at
+            && descriptor.correlation_id == envelope.correlation_id
+            && descriptor.request_id == envelope.request_id
+            && descriptor.request == envelope.request
+            && assignment.envelope == *envelope
+            && assignment.claim_callback_id == provenance.claim_callback_id
+            && assignment.claim_expires_at == claim_expires_at
+            && provenance.request_hash == request_hash
+            && record
+                .claim_callback_id
+                .is_none_or(|claim| claim == provenance.claim_callback_id)
     }
 
     /// Enables only the fixed Testacoda README pilot. Queue values are
@@ -774,14 +818,20 @@ impl AuthorizationCoordinator {
         }
         #[cfg(feature = "test-support")]
         if self.managed_fleet_synthetic_fixture_enabled
-            && (source != EnvelopeSource::ManagedAssignment
-                || managed_assignment.is_none()
-                || !test_pilot_request_matches(
-                    &envelope.request,
-                    fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL,
-                    fossil_workspace::TEST_PI_FIXTURE_TASK_PROMPT,
-                    &PublishMode::None,
-                ))
+            && (!match source {
+                EnvelopeSource::ManagedAssignment => managed_assignment
+                    .as_ref()
+                    .is_some_and(|assignment| assignment.envelope == envelope),
+                EnvelopeSource::Recovery => {
+                    self.trusted_managed_fixture_recovery(&envelope, managed_assignment.as_ref())
+                }
+                EnvelopeSource::QueueDelivery => false,
+            } || !test_pilot_request_matches(
+                &envelope.request,
+                fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL,
+                fossil_workspace::TEST_PI_FIXTURE_TASK_PROMPT,
+                &PublishMode::None,
+            ))
         {
             return ProcessDecision::acknowledge("managed_fleet_fixture_scope_mismatch");
         }
@@ -921,8 +971,44 @@ impl AuthorizationCoordinator {
                 }
             };
         }
-        let mut descriptor = ExecutionDescriptor::from(&envelope);
+        let mut descriptor = if source == EnvelopeSource::Recovery {
+            self.store
+                .execution_descriptor(run_id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| ExecutionDescriptor::from(&envelope))
+        } else {
+            ExecutionDescriptor::from(&envelope)
+        };
         descriptor.workload_kind = self.workload_kind;
+        #[cfg(feature = "test-support")]
+        if self.managed_fleet_synthetic_fixture_enabled
+            && source == EnvelopeSource::ManagedAssignment
+        {
+            let Some(assignment) = managed_assignment.as_ref() else {
+                return ProcessDecision::acknowledge("managed_assignment_provenance_missing");
+            };
+            let Ok(request_hash) = FleetAssignment::canonical_request_hash(&envelope.request)
+            else {
+                return self.require_manual_review(
+                    run_id,
+                    attempts,
+                    "managed_assignment_provenance_hash_failed",
+                );
+            };
+            let Ok(claim_expires_at) = assignment.claim_expires_at.format(&Rfc3339) else {
+                return self.require_manual_review(
+                    run_id,
+                    attempts,
+                    "managed_assignment_provenance_expiry_failed",
+                );
+            };
+            descriptor.managed_assignment_provenance = Some(ManagedAssignmentProvenance {
+                claim_callback_id: assignment.claim_callback_id,
+                claim_expires_at,
+                request_hash,
+            });
+        }
         if self.store.persist_execution_descriptor(descriptor).is_err() {
             return self.require_manual_review(
                 run_id,
@@ -1011,7 +1097,9 @@ impl AuthorizationCoordinator {
                 .claim_expires_at
                 .as_deref()
                 .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
-            if canonical_expiry != Some(assignment.claim_expires_at) {
+            if canonical.status == SoyuzRunStatus::Claimed
+                && canonical_expiry != Some(assignment.claim_expires_at)
+            {
                 return self.require_manual_review(
                     run_id,
                     attempts,
@@ -1965,15 +2053,41 @@ impl RecoveryManager {
             request_id: descriptor.request_id,
             request: descriptor.request,
         };
+        #[cfg(feature = "test-support")]
+        let managed_assignment = if self.coordinator.managed_fleet_synthetic_fixture_enabled {
+            descriptor
+                .managed_assignment_provenance
+                .as_ref()
+                .and_then(|provenance| {
+                    let claim_expires_at =
+                        OffsetDateTime::parse(&provenance.claim_expires_at, &Rfc3339).ok()?;
+                    Some(ManagedQueueAssignment {
+                        envelope: envelope.clone(),
+                        claim_callback_id: provenance.claim_callback_id,
+                        claim_expires_at,
+                    })
+                })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "test-support"))]
+        let managed_assignment = None;
         let disposition = self
             .coordinator
             .process_envelope(
                 envelope,
                 record.recovery_attempts,
                 EnvelopeSource::Recovery,
-                None,
+                managed_assignment,
             )
             .await;
+        if disposition.reason == "managed_fleet_fixture_scope_mismatch" {
+            let _ = self
+                .coordinator
+                .store
+                .record_recovery_action(run_id, RecoveryAction::ManualReview);
+            return RecoveryOutcome::ManualReviewRequired;
+        }
         let latest = match self.coordinator.store.get_run(run_id) {
             Ok(record) => record,
             Err(_) => return RecoveryOutcome::ManualReviewRequired,

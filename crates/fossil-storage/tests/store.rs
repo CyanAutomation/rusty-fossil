@@ -10,8 +10,8 @@ use fossil_soyuz::{
 };
 use fossil_storage::{
     CallbackEnqueueResult, CallbackOutboxRecord, CallbackPayload, ContainerLaunchProfile,
-    ContainerLaunchState, ExecutionDescriptor, RecoveryAction, SqliteStore, StoreError,
-    callback_retry_deadline_ms,
+    ContainerLaunchState, ExecutionDescriptor, ManagedAssignmentProvenance, RecoveryAction,
+    SqliteStore, StoreError, callback_retry_deadline_ms,
 };
 use rusqlite::Connection;
 use secrecy::SecretString;
@@ -478,14 +478,54 @@ fn queue_descriptor_selects_pi_and_legacy_descriptor_defaults_to_pi() {
         descriptor.workload_kind,
         fossil_storage::WorkloadKind::PiCodingV1
     );
+    assert_eq!(descriptor.managed_assignment_provenance, None);
 
     let mut legacy_json = serde_json::to_value(descriptor).unwrap();
     legacy_json.as_object_mut().unwrap().remove("workloadKind");
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("managedAssignmentProvenance");
     let legacy: ExecutionDescriptor = serde_json::from_value(legacy_json).unwrap();
     assert_eq!(
         legacy.workload_kind,
         fossil_storage::WorkloadKind::PiCodingV1
     );
+    assert_eq!(legacy.managed_assignment_provenance, None);
+}
+
+#[test]
+fn managed_fixture_provenance_keeps_v10_schema_and_rejects_legacy_active_run_recovery() {
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LegacyV10ExecutionDescriptor {
+        contract_version: fossil_core::contract::ContractVersion,
+        run_id: RunId,
+        created_at: String,
+        correlation_id: String,
+        request_id: String,
+        request: fossil_core::queue::SoyuzRunRequest,
+        workload_kind: fossil_storage::WorkloadKind,
+    }
+
+    let mut descriptor = execution_descriptor();
+    descriptor.managed_assignment_provenance = Some(ManagedAssignmentProvenance {
+        claim_callback_id: ClaimCallbackId::new(),
+        claim_expires_at: "2026-12-29T12:00:00Z".to_owned(),
+        request_hash: "a".repeat(64),
+    });
+    let new_json = serde_json::to_value(descriptor).unwrap();
+    assert!(serde_json::from_value::<LegacyV10ExecutionDescriptor>(new_json).is_err());
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let _store = SqliteStore::open(&path).unwrap();
+    let connection = Connection::open(path).unwrap();
+    let version: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 10);
 }
 
 fn synthetic_execution_descriptor() -> ExecutionDescriptor {

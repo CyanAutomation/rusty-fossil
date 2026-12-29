@@ -32,7 +32,7 @@ use fossil_workspace::{
     WorkspaceIdentity, testacoda_pr_request_matches,
 };
 use ring::digest::{SHA256, digest};
-use rusty_fossil::coordinator::AuthorizationCoordinator;
+use rusty_fossil::coordinator::{AuthorizationCoordinator, RecoveryManager, RecoveryOutcome};
 use rusty_fossil::managed_fleet::ManagedFleetRuntime;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
@@ -1191,8 +1191,7 @@ async fn managed_fleet_runtime_runs_the_bounded_fixture_once_after_a_lost_claim_
             harness.store.clone(),
             harness.worker_id.clone(),
         )
-        .with_managed_fleet_synthetic_fixture_for_test()
-        .with_supervisor_client(SupervisorIpcClient::new(&harness.socket_path, IPC_TOKEN).unwrap()),
+        .with_managed_fleet_synthetic_fixture_for_test(),
     );
     harness.coordinator = Arc::clone(&coordinator);
     let runtime = ManagedFleetRuntime::new(
@@ -1204,6 +1203,56 @@ async fn managed_fleet_runtime_runs_the_bounded_fixture_once_after_a_lost_claim_
     );
     let (shutdown, receiver) = watch::channel(false);
     let runtime_task = tokio::spawn(runtime.run(receiver));
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if harness.store.get_run(harness.run_id).is_ok_and(|record| {
+                record.lifecycle_state == LocalLifecycleState::StartAuthorizationPersisted
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("managed assignment reached durable start authorization before controller restart");
+    assert!(
+        harness
+            .store
+            .container_launch(harness.run_id)
+            .unwrap()
+            .is_none()
+    );
+    let started_before_recovery = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(started_before_recovery.callback_count("started"), 1);
+    assert_eq!(started_before_recovery.callback_count("completed"), 0);
+    let _ = shutdown.send(true);
+    runtime_task.await.unwrap();
+
+    // Reopen the exact v10 database, then let recovery reconstruct the fixed
+    // managed assignment from durable provenance and perform the one supervisor
+    // handoff. This is the real controller -> supervisor -> worker route.
+    let restarted_store =
+        SqliteStore::open(harness._directory.path().join("state/fossil.sqlite3")).unwrap();
+    harness.store = restarted_store.clone();
+    let supervisor_client = SupervisorIpcClient::new(&harness.socket_path, IPC_TOKEN).unwrap();
+    let coordinator = Arc::new(
+        AuthorizationCoordinator::new(
+            Arc::new(harness.soyuz_client.clone()),
+            restarted_store,
+            harness.worker_id.clone(),
+        )
+        .with_managed_fleet_synthetic_fixture_for_test()
+        .with_supervisor_client(supervisor_client.clone()),
+    );
+    harness.coordinator = Arc::clone(&coordinator);
+    assert_eq!(
+        RecoveryManager::new(Arc::clone(&coordinator))
+            .reconcile_run(harness.run_id)
+            .await,
+        RecoveryOutcome::Recovered
+    );
+    assert_eq!(supervisor_client.metrics().requests, 1);
 
     let launch = harness
         .wait_for_state(ContainerLaunchState::CleanupCompleted)
@@ -1227,7 +1276,17 @@ async fn managed_fleet_runtime_runs_the_bounded_fixture_once_after_a_lost_claim_
         first_replay.retried, 1,
         "lost completion reply stays durable"
     );
-    let second_replay = coordinator.replay_pending_callbacks(100).await;
+    let second_replay = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let replay = coordinator.replay_pending_callbacks(100).await;
+            if replay.delivered > 0 {
+                break replay;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the bounded retry eventually delivers the exact same completion");
     assert_eq!(second_replay.delivered, 1);
     let canonical = harness.simulator.snapshot(harness.run_id).await.unwrap();
     assert_eq!(canonical.status, SoyuzRunStatus::Completed);
@@ -1235,23 +1294,13 @@ async fn managed_fleet_runtime_runs_the_bounded_fixture_once_after_a_lost_claim_
     assert_eq!(canonical.publication_evidence_count, 0);
     assert_eq!(canonical.eligible_publication_intent_count(), 0);
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while api.request_ids.lock().unwrap().len() < 3 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the runtime moved to an empty bounded retry after completing the fixture");
     let request_ids = api.request_ids.lock().unwrap().clone();
+    assert!(request_ids.len() >= 2, "claim reply was lost and retried");
     assert_eq!(
         request_ids[0], request_ids[1],
         "lost reply reuses the durable request ID"
     );
-    assert_ne!(
-        request_ids[1], request_ids[2],
-        "a later empty claim uses a new ID"
-    );
-    assert_eq!(api.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(api.calls.load(Ordering::SeqCst), request_ids.len());
     assert_eq!(harness.store.run_count().unwrap(), 1);
     assert_eq!(
         harness
@@ -1263,8 +1312,6 @@ async fn managed_fleet_runtime_runs_the_bounded_fixture_once_after_a_lost_claim_
         fossil_storage::WorkloadKind::PiCodingV1
     );
 
-    let _ = shutdown.send(true);
-    runtime_task.await.unwrap();
     harness.cleanup_workspace(&launch).await;
     harness.stop_ipc().await;
 }

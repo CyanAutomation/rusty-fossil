@@ -253,6 +253,12 @@ disposable environment before the two-host approval is considered:
   after v10 migration is blocked unless restoring a verified matching v8 DB.
   With no prior v10 candidate, keep v1.0.13 installed but disabled; test the
   helper's same-format rollback guard with fixtures only.
+- The managed-fleet qualification build keeps SQLite user_version 10 and
+  writes a bound `managedAssignmentProvenance` field to active run descriptors.
+  The frozen v1.0.13 decoder rejects active qualification records and stops
+  recovery before launch. Do not downgrade while a fixture run is active; drain
+  to terminal state and keep the matching database backup. This follow-up does
+  not alter any frozen v1.0.13 release pins or assets.
 - Stop only the two named projects. Keep state, keys and logs until evidence
   review; remove only approved project containers/networks, then reconcile
   local Soyuz/D1/Queue/mock resources under a separate cleanup approval. Never
