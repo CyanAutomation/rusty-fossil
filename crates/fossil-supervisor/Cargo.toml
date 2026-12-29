@@ -11,6 +11,10 @@ test-support = [
     "fossil-storage/test-support",
     "fossil-workspace/test-support",
 ]
+managed-fleet-qualification = [
+    "test-support",
+    "fossil-soyuz/managed-fleet-qualification",
+]
 
 [dependencies]
 async-trait.workspace = true

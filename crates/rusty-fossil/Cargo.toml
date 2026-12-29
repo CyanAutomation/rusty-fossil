@@ -12,6 +12,11 @@ test-support = [
     "fossil-gateway/test-support",
     "fossil-storage/test-support",
 ]
+managed-fleet-qualification = [
+    "test-support",
+    "fossil-soyuz/managed-fleet-qualification",
+    "fossil-supervisor/managed-fleet-qualification",
+]
 offline-queue-fixture = ["fossil-queue/offline-queue-fixture"]
 
 [dependencies]

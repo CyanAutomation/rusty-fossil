@@ -65,12 +65,46 @@ fallback is allowed. The controller and supervisor remain paused/disabled
 until a separate execution approval. No external model or real repository
 write is permitted.
 
-The fixture origin must resolve to the isolated fake from both hosts, use a
-matching DNS/IP certificate name, and chain to a root already trusted by the
-pinned runtime. The stock signed-fleet client has no candidate CA override.
-Do not disable TLS verification or mount a test CA. If no trusted local HTTPS
-origin is available, stop before enrollment and request a separately reviewed
-trust-store change.
+The fixture origin must resolve to the isolated fake from both hosts and its
+leaf certificate SAN must match the exact HTTPS origin. The stock v1.0.13
+runtime does not include the source changes described below. This branch adds
+an explicitly compiled, default-off qualification feature with a fixture CA
+override scoped to the configured Soyuz origin. Do not use that feature with
+the stock v1.0.13 pins. It needs a separately reviewed follow-up runtime
+candidate and a newly published, compatible worker/runtime digest pair.
+
+For that follow-up only, place a dedicated fixture root certificate at
+`/run/rusty-fossil-fixture/ca.pem`, read-only in both controller and supervisor.
+Create the root and its server leaf on the isolated fixture host under a new
+0700 directory, retain the root private key there at 0600, and issue the leaf
+with serverAuth and `DNS:soyuz-fixture.test`. Map that reserved `.test` name to the private fixture address only
+on the two hosts or their isolated test DNS. Copy just the root certificate
+to each host. Never install it into the OS or Docker trust stores. TLS
+verification remains enabled; the fixture client is HTTPS-only, has no proxy,
+does not follow redirects, and adds that CA only to its bounded client. The
+worker receives no Soyuz CA or identity. Do not create these keys, DNS records,
+or services during Cloud preparation.
+
+The opt-in requires a build with
+`--features managed-fleet-qualification`,
+`RUSTY_FOSSIL_MANAGED_FLEET_ENABLED=true`,
+`RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE=true`, and
+`SOYUZ_FLEET_FIXTURE_CA_FILE=/run/rusty-fossil-fixture/ca.pem` in both
+controller and supervisor. Queue intake must stay paused. The supervisor must
+use `FOSSIL_SUPERVISOR_EXECUTION_MODE=synthetic` and
+`FOSSIL_SUPERVISOR_SCENARIO=success`. The fixture pins the Pi worker to the
+existing trusted v1.0.13 Pi worker image, the exact local Pi README fixture,
+mock inference, no publication, and fixed resource ceilings. It rejects all
+other assignments before claim/start and rejects a different worker pin.
+Runtime limits are at most 500 mCPU, 256 MiB memory, 32 PIDs, 16 MiB temporary
+storage, 300 seconds, 10 seconds cancellation grace, and 64 KiB captured
+output. The disposable worker must use only the dedicated internal inference
+gateway network; it must not join the fake Soyuz network.
+
+See [managed-fleet fixture qualification](../managed-fleet-fixture/README.md)
+for the exact source-level path, locally observed evidence, fixture-trust
+setup, and the separate release/host gate. The branch code does not rewrite
+the v1.0.13 compose archive, manifest, installer, or their recorded hashes.
 
 ## Marc's preflight and install sequence
 
@@ -174,16 +208,19 @@ reviewed release on each host, as the approved non-root service account.
 
 ## Execution acceptance and stop conditions
 
-The signed cross-repository HTTPS conformance harness is run in Cloud against
-the pinned Soyuz #197 source with local D1/Queue; it proves control-plane
-signatures, outbox/replay, lease fencing, revocation and rotation, not Docker
-execution. The production runtime currently has no managed-fleet synthetic
-workload switch. Therefore **do not claim the requested two physical synthetic
-jobs are executable from stock v1.0.13**. Before a host execution window,
-Marc must identify an already reviewed local fixture path or request a
-separate test-only implementation and review. It must use mock inference,
-local fixtures, two nodes, one slot per node and a global cap of two. No
-manual Compose edit or `testacoda_pr_v4` enablement substitutes for that gate.
+The signed cross-repository HTTPS conformance harness is a control-plane
+contract check against the pinned Soyuz #197 source with local D1/Queue; it
+does not prove Docker execution. This branch adds a feature-gated
+`ManagedFleetRuntime` → coordinator → supervisor → disposable pinned Pi worker
+fixture, and a Docker-backed test is wired through the existing isolated Pi
+pilot runner. That test uses the actual lifecycle components and worker, but
+the assignment API is an in-process fixture adapter and the supervisor main
+process is compile-checked rather than launched as a container. Do not count
+that as proof of the physical two-host runtime entry points. Stock v1.0.13
+still cannot run the new mode: it lacks these source changes. A new reviewed
+runtime release pin and compatible worker publication are required before any
+host execution window. No manual Compose edit or `testacoda_pr_v4` enablement
+substitutes for that gate.
 
 The local instrumented harness run observed 80 Worker invocations, 470 ms
 aggregate handler elapsed time, a 68 ms maximum handler elapsed time, and
@@ -195,14 +232,18 @@ awaited D1 work, and Wrangler CPU includes runtime overhead. The fixture uses
 local bindings only; actual account quotas, billed Worker CPU, and account
 headroom were not measured.
 
-When that separately approved fixture path exists, acceptance requires:
+The follow-up candidate must pass the acceptance checks below in a scoped
+disposable environment before the two-host approval is considered:
 
 - A denied worker/generation and stale signature are rejected with zero
   launches. Replay the exact same logical request after lost reply/restart;
   preserve the outbox ID and prove at most one launch.
 - Admit two synthetic jobs concurrently, one per node; prove global active
   count never exceeds two and no host identity, Docker socket, bearer, Queue
-  credential, or host path enters a worker.
+  credential, or unrelated host path enters a worker. The current Cloud
+  component integration is one node/one job; two independently signed
+  identities and the global cap are covered only by the separate signed
+  Soyuz conformance harness until a combined real-entry-point run is added.
 - Drain one node during its active job; it finishes once and takes no new
   claim. Revoke the other; all new signed requests fail. Stage generation 2,
   reject replay of its proof, approve rotation while paused, switch both
@@ -212,6 +253,12 @@ When that separately approved fixture path exists, acceptance requires:
   after v10 migration is blocked unless restoring a verified matching v8 DB.
   With no prior v10 candidate, keep v1.0.13 installed but disabled; test the
   helper's same-format rollback guard with fixtures only.
+- The managed-fleet qualification build keeps SQLite user_version 10 and
+  writes a bound `managedAssignmentProvenance` field to active run descriptors.
+  The frozen v1.0.13 decoder rejects active qualification records and stops
+  recovery before launch. Do not downgrade while a fixture run is active; drain
+  to terminal state and keep the matching database backup. This follow-up does
+  not alter any frozen v1.0.13 release pins or assets.
 - Stop only the two named projects. Keep state, keys and logs until evidence
   review; remove only approved project containers/networks, then reconcile
   local Soyuz/D1/Queue/mock resources under a separate cleanup approval. Never

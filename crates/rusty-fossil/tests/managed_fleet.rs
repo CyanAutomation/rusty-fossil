@@ -5,12 +5,18 @@ use async_trait::async_trait;
 use fossil_core::contract::{ContractVersion, SoyuzRunStatus};
 use fossil_core::ids::{ClaimCallbackId, RunId, WorkerId};
 use fossil_core::queue::QueueEnvelope;
+#[cfg(feature = "managed-fleet-qualification")]
+use fossil_core::queue::{PublishMode, TaskMode};
 use fossil_soyuz::{
     FleetAssignment, FleetAssignmentScope, ManagedFleetAssignmentApi, ManagedFleetClaimResponse,
     SoyuzApi, SoyuzClient, SoyuzClientConfig, SoyuzClientError, WorkerClaimRequest,
 };
+#[cfg(feature = "managed-fleet-qualification")]
+use fossil_storage::ExecutionDescriptor;
 use fossil_storage::{ManagedClaimOutboxState, SqliteStore};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
+#[cfg(feature = "managed-fleet-qualification")]
+use rusty_fossil::coordinator::{RecoveryManager, RecoveryOutcome};
 use rusty_fossil::managed_fleet::ManagedFleetRuntime;
 use secrecy::SecretString;
 use std::path::Path;
@@ -419,6 +425,318 @@ async fn held_assigned_outbox_survives_restart_without_claim_or_launch() {
 }
 
 #[tokio::test]
+#[cfg(feature = "managed-fleet-qualification")]
+async fn managed_fixture_rejects_non_fixture_assignment_before_claim_or_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let worker_id = WorkerId::parse("fleet_fixture_node").unwrap();
+    let store = SqliteStore::open(directory.path().join("state.sqlite3")).unwrap();
+    let simulator = SoyuzSimulator::start(SOYUZ_TOKEN).await.unwrap();
+    let soyuz = SoyuzClient::new(
+        SoyuzClientConfig::new(
+            Url::parse(&simulator.uri()).unwrap(),
+            SecretString::from(SOYUZ_TOKEN),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let coordinator = AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id)
+        .with_managed_fleet_synthetic_fixture_for_test();
+
+    for mismatch in ["repository", "prompt", "publish_mode"] {
+        let mut envelope = fixture_envelope();
+        match mismatch {
+            "repository" => {
+                envelope.request.repo_url =
+                    Url::parse("https://github.com/other/repository").unwrap();
+            }
+            "prompt" => envelope.request.task_prompt = Some("a different task".to_owned()),
+            "publish_mode" => envelope.request.publish_mode = PublishMode::Pr,
+            _ => unreachable!(),
+        }
+        let run_id = envelope.run_id;
+        simulator
+            .seed_queued_run_with_request(
+                run_id,
+                format!("managed-fixture-denied-{mismatch}"),
+                envelope.request.clone(),
+            )
+            .await;
+        let assignment = FleetAssignment {
+            run_id,
+            contract_version: ContractVersion::V1,
+            created_at: envelope.created_at.clone(),
+            correlation_id: envelope.correlation_id.clone(),
+            request_id: envelope.request_id.clone(),
+            request_hash: FleetAssignment::canonical_request_hash(&envelope.request).unwrap(),
+            claim_callback_id: ClaimCallbackId::new(),
+            claim_expires_at: (OffsetDateTime::now_utc() + time::Duration::minutes(2))
+                .format(&Rfc3339)
+                .unwrap(),
+            scope: FleetAssignmentScope {
+                repo_url: envelope.request.repo_url.clone(),
+                git_ref: envelope.request.git_ref.clone(),
+                task_mode: envelope.request.task_mode.clone(),
+                publish_mode: envelope.request.publish_mode.clone(),
+            },
+            request: envelope.request,
+        }
+        .into_queue_envelope()
+        .unwrap();
+
+        assert_eq!(
+            coordinator.process_managed_assignment(assignment).await,
+            fossil_queue::QueueDisposition::Acknowledge,
+            "{mismatch} scope must be rejected before managed admission"
+        );
+        let canonical = simulator.snapshot(run_id).await.unwrap();
+        assert_eq!(canonical.status, SoyuzRunStatus::Queued);
+        assert_eq!(canonical.request_count("claim"), 0);
+        assert_eq!(canonical.request_count("started"), 0);
+        assert_eq!(canonical.callback_count("completed"), 0);
+        assert_eq!(canonical.request_count("publication-intents"), 0);
+        assert_eq!(store.run_count().unwrap(), 0);
+        assert!(store.container_launch(run_id).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+#[cfg(feature = "managed-fleet-qualification")]
+async fn managed_fixture_recovers_persisted_assignment_after_restart_without_duplicate_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let store_path = directory.path().join("node/state.sqlite3");
+    let store = SqliteStore::open(&store_path).unwrap();
+    let worker_id = WorkerId::parse("fleet_fixture_recovery_node").unwrap();
+    let envelope = fixture_envelope();
+    let run_id = envelope.run_id;
+    let simulator = SoyuzSimulator::start(SOYUZ_TOKEN).await.unwrap();
+    simulator
+        .seed_queued_run_with_request(run_id, "managed-fixture-recovery", envelope.request.clone())
+        .await;
+    let soyuz = SoyuzClient::new(
+        SoyuzClientConfig::new(
+            Url::parse(&simulator.uri()).unwrap(),
+            SecretString::from(SOYUZ_TOKEN),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let assignment = claim_fixture_assignment(&simulator, &soyuz, &envelope, &worker_id).await;
+    let coordinator =
+        AuthorizationCoordinator::new(Arc::new(soyuz.clone()), store.clone(), worker_id.clone())
+            .with_managed_fleet_synthetic_fixture_for_test();
+
+    assert_eq!(
+        coordinator.process_managed_assignment(assignment).await,
+        fossil_queue::QueueDisposition::Acknowledge
+    );
+    let first = simulator.snapshot(run_id).await.unwrap();
+    assert_eq!(first.status, SoyuzRunStatus::Running);
+    assert_eq!(first.callback_count("started"), 1);
+    assert_eq!(
+        store.get_run(run_id).unwrap().lifecycle_state,
+        fossil_core::lifecycle::LocalLifecycleState::StartAuthorizationPersisted
+    );
+    let persisted = store.execution_descriptor(run_id).unwrap().unwrap();
+    assert!(persisted.managed_assignment_provenance.is_some());
+    drop(coordinator);
+
+    // Reopen state exactly as a controller restart would. Recovery must derive
+    // its narrow managed scope from durable trusted assignment provenance.
+    let restarted_store = SqliteStore::open(&store_path).unwrap();
+    let restarted = Arc::new(
+        AuthorizationCoordinator::new(Arc::new(soyuz), restarted_store.clone(), worker_id)
+            .with_managed_fleet_synthetic_fixture_for_test(),
+    );
+    let reads_before = first.request_count("read");
+    let outcome = RecoveryManager::new(restarted.clone())
+        .reconcile_run(run_id)
+        .await;
+    assert_eq!(
+        outcome,
+        RecoveryOutcome::Recovered,
+        "record={:?}, descriptor={:?}, canonical={:?}",
+        restarted_store.get_run(run_id),
+        restarted_store.execution_descriptor(run_id),
+        simulator.snapshot(run_id).await.unwrap().audit_json()
+    );
+
+    let recovered = simulator.snapshot(run_id).await.unwrap();
+    assert_eq!(recovered.request_count("read"), reads_before + 3);
+    assert_eq!(recovered.request_count("claim"), 1);
+    assert_eq!(recovered.callback_count("started"), 1);
+    assert_eq!(recovered.callback_count("completed"), 0);
+    assert_eq!(recovered.request_count("publication-intents"), 0);
+    assert_eq!(recovered.request_count("publication-manifests"), 0);
+}
+
+#[tokio::test]
+#[cfg(feature = "managed-fleet-qualification")]
+async fn managed_fixture_recovery_rejects_a_non_managed_stored_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(directory.path().join("state.sqlite3")).unwrap();
+    let worker_id = WorkerId::parse("fleet_fixture_unmanaged_node").unwrap();
+    let envelope = fixture_envelope();
+    let created_at_ms = envelope.created_at_unix_ms().unwrap();
+    store
+        .observe_run_at(envelope.run_id, worker_id.clone(), created_at_ms)
+        .unwrap();
+    store
+        .transition(
+            envelope.run_id,
+            fossil_core::lifecycle::LocalLifecycleState::MessageValidated,
+        )
+        .unwrap();
+    store
+        .persist_execution_descriptor(ExecutionDescriptor::from(&envelope))
+        .unwrap();
+
+    let simulator = SoyuzSimulator::start(SOYUZ_TOKEN).await.unwrap();
+    simulator
+        .seed_queued_run_with_request(
+            envelope.run_id,
+            "unmanaged-fixture-record",
+            envelope.request,
+        )
+        .await;
+    let soyuz = SoyuzClient::new(
+        SoyuzClientConfig::new(
+            Url::parse(&simulator.uri()).unwrap(),
+            SecretString::from(SOYUZ_TOKEN),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let coordinator = Arc::new(
+        AuthorizationCoordinator::new(Arc::new(soyuz), store, worker_id)
+            .with_managed_fleet_synthetic_fixture_for_test(),
+    );
+
+    assert_eq!(
+        RecoveryManager::new(coordinator)
+            .reconcile_run(envelope.run_id)
+            .await,
+        RecoveryOutcome::ManualReviewRequired
+    );
+    let canonical = simulator.snapshot(envelope.run_id).await.unwrap();
+    assert_eq!(canonical.request_count("read"), 0);
+    assert_eq!(canonical.callback_count("claim"), 0);
+    assert_eq!(canonical.callback_count("started"), 0);
+    assert_eq!(canonical.callback_count("completed"), 0);
+    assert_eq!(canonical.request_count("publication-intents"), 0);
+}
+
+#[tokio::test]
+#[cfg(feature = "managed-fleet-qualification")]
+async fn managed_fixture_recovery_rejects_persisted_scope_tampering() {
+    let directory = tempfile::tempdir().unwrap();
+    let worker_id = WorkerId::parse("fleet_fixture_tamper_node").unwrap();
+    let simulator = SoyuzSimulator::start(SOYUZ_TOKEN).await.unwrap();
+
+    for mismatch in ["repository", "prompt", "publish_mode"] {
+        let store_path = directory.path().join(format!("{mismatch}.sqlite3"));
+        let store = SqliteStore::open(&store_path).unwrap();
+        let envelope = fixture_envelope();
+        let run_id = envelope.run_id;
+        simulator
+            .seed_queued_run_with_request(
+                run_id,
+                format!("managed-fixture-tamper-{mismatch}"),
+                envelope.request.clone(),
+            )
+            .await;
+        let soyuz = SoyuzClient::new(
+            SoyuzClientConfig::new(
+                Url::parse(&simulator.uri()).unwrap(),
+                SecretString::from(SOYUZ_TOKEN),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let assignment = claim_fixture_assignment(&simulator, &soyuz, &envelope, &worker_id).await;
+        let coordinator = AuthorizationCoordinator::new(
+            Arc::new(soyuz.clone()),
+            store.clone(),
+            worker_id.clone(),
+        )
+        .with_managed_fleet_synthetic_fixture_for_test();
+        assert_eq!(
+            coordinator.process_managed_assignment(assignment).await,
+            fossil_queue::QueueDisposition::Acknowledge
+        );
+        let before = simulator.snapshot(run_id).await.unwrap();
+        assert_eq!(before.callback_count("started"), 1);
+        assert!(
+            store
+                .execution_descriptor(run_id)
+                .unwrap()
+                .unwrap()
+                .managed_assignment_provenance
+                .is_some()
+        );
+        drop(coordinator);
+        drop(store);
+
+        let connection = rusqlite::Connection::open(&store_path).unwrap();
+        let mut descriptor: serde_json::Value = connection
+            .query_row(
+                "SELECT descriptor_json FROM execution_handoffs WHERE run_id = ?1",
+                [run_id.to_string()],
+                |row| row.get(0),
+            )
+            .map(|json: String| serde_json::from_str(&json).unwrap())
+            .unwrap();
+        let request = descriptor["request"].as_object_mut().unwrap();
+        match mismatch {
+            "repository" => {
+                request.insert(
+                    "repoUrl".to_owned(),
+                    serde_json::json!("https://github.com/other/repository"),
+                );
+            }
+            "prompt" => {
+                request.insert(
+                    "taskPrompt".to_owned(),
+                    serde_json::json!("different prompt"),
+                );
+            }
+            "publish_mode" => {
+                request.insert("publishMode".to_owned(), serde_json::json!("pr"));
+            }
+            _ => unreachable!(),
+        }
+        connection
+            .execute(
+                "UPDATE execution_handoffs SET descriptor_json = ?1 WHERE run_id = ?2",
+                rusqlite::params![descriptor.to_string(), run_id.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let restarted_store = SqliteStore::open(&store_path).unwrap();
+        let restarted = Arc::new(
+            AuthorizationCoordinator::new(Arc::new(soyuz), restarted_store, worker_id.clone())
+                .with_managed_fleet_synthetic_fixture_for_test(),
+        );
+        assert_eq!(
+            RecoveryManager::new(restarted).reconcile_run(run_id).await,
+            RecoveryOutcome::ManualReviewRequired,
+            "tampered {mismatch} scope must not enter fixture recovery"
+        );
+        let after = simulator.snapshot(run_id).await.unwrap();
+        assert_eq!(after.request_count("read"), before.request_count("read"));
+        assert_eq!(after.callback_count("claim"), 1);
+        assert_eq!(after.callback_count("started"), 1);
+        assert_eq!(after.callback_count("completed"), 0);
+        assert_eq!(after.request_count("publication-intents"), 0);
+        assert_eq!(after.request_count("publication-manifests"), 0);
+    }
+}
+
+#[tokio::test]
 async fn two_independent_nodes_race_for_one_assignment_and_only_winner_starts() {
     let directory = tempfile::tempdir().unwrap();
     let node_a = WorkerId::parse("fleet_node_a").unwrap();
@@ -547,4 +865,55 @@ fn fresh_envelope() -> QueueEnvelope {
         request_id: Uuid::now_v7().to_string(),
         request: fixture.request,
     }
+}
+
+#[cfg(feature = "managed-fleet-qualification")]
+fn fixture_envelope() -> QueueEnvelope {
+    let mut envelope = fresh_envelope();
+    envelope.request.repo_url =
+        Url::parse(fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL).unwrap();
+    envelope.request.git_ref = "main".to_owned();
+    envelope.request.task_mode = TaskMode::Patch;
+    envelope.request.task_prompt = Some(fossil_workspace::TEST_PI_FIXTURE_TASK_PROMPT.to_owned());
+    envelope.request.publish_mode = PublishMode::None;
+    envelope
+}
+
+#[cfg(feature = "managed-fleet-qualification")]
+async fn claim_fixture_assignment(
+    simulator: &SoyuzSimulator,
+    soyuz: &SoyuzClient,
+    envelope: &QueueEnvelope,
+    worker_id: &WorkerId,
+) -> fossil_soyuz::ManagedQueueAssignment {
+    let claim_callback_id = ClaimCallbackId::new();
+    soyuz
+        .claim(WorkerClaimRequest {
+            run_id: envelope.run_id,
+            callback_id: claim_callback_id,
+            worker_id: worker_id.clone(),
+            lease_seconds: Some(120),
+        })
+        .await
+        .unwrap();
+    let canonical = simulator.snapshot(envelope.run_id).await.unwrap();
+    FleetAssignment {
+        run_id: envelope.run_id,
+        contract_version: ContractVersion::V1,
+        created_at: envelope.created_at.clone(),
+        correlation_id: envelope.correlation_id.clone(),
+        request_id: envelope.request_id.clone(),
+        request_hash: FleetAssignment::canonical_request_hash(&envelope.request).unwrap(),
+        claim_callback_id,
+        claim_expires_at: canonical.claim_expires_at.unwrap(),
+        scope: FleetAssignmentScope {
+            repo_url: envelope.request.repo_url.clone(),
+            git_ref: envelope.request.git_ref.clone(),
+            task_mode: envelope.request.task_mode.clone(),
+            publish_mode: envelope.request.publish_mode.clone(),
+        },
+        request: envelope.request.clone(),
+    }
+    .into_queue_envelope()
+    .unwrap()
 }

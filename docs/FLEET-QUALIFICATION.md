@@ -15,6 +15,13 @@ fleet-capable candidate and isolated host projects before installing it.
 Native Queue cutover remains a separate decision. Do not run a bearer
 controller alongside an enrolled identity.
 
+For the v1.0.13 Agentlab/Rurilab host plan, use the current
+[physical-host handoff](../qualification/agentlab-v1.0.13/HANDOFF.md) and
+[managed-fleet synthetic fixture notes](../qualification/managed-fleet-fixture/README.md).
+The existing v1.0.13 runtime pin does not include the new test-only fixture
+feature described there. A reviewed follow-up runtime/worker publication and
+fresh exact pins are required before physical fixture execution.
+
 1. Record the current merged Rust and Soyuz SHAs and the signed candidate release digests. Check identical signing vectors against the reviewed Soyuz contract. Require new signed runtime and worker image digests from release CI before any install. Verify both architectures with docker buildx imagetools inspect on the pinned references. Record host architecture, synchronized UTC clocks and isolated nonproduction Soyuz origin.
 2. After separate approval, on each host choose a different stable worker ID such as lab_arm_1 and lab_arm_2. As the trusted service account run the following with a private directory that never enters worker mounts.
 

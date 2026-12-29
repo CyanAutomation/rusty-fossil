@@ -2,6 +2,8 @@ use fossil_core::execution::SyntheticScenario;
 use fossil_core::ids::WorkerId;
 use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
 use fossil_storage::SqliteStore;
+#[cfg(feature = "managed-fleet-qualification")]
+use fossil_supervisor::PiFixtureRuntime;
 use fossil_supervisor::{
     DockerRuntimeConfig, DockerSupervisor, SupervisorExecutionMode, SupervisorIpcServer,
     SupervisorLimitSettings, SupervisorLimits, TestacodaPilotRuntime, read_ipc_token_file,
@@ -34,6 +36,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("RUSTY_FOSSIL_MANAGED_FLEET_ENABLED must be valid UTF-8".into());
         }
     };
+    let managed_fleet_fixture_enabled =
+        match std::env::var("RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE") {
+            Ok(value) if value == "true" => true,
+            Ok(value) if value == "false" => false,
+            Ok(_) => {
+                return Err(
+                    "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE must be true or false".into(),
+                );
+            }
+            Err(std::env::VarError::NotPresent) => false,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(
+                    "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE must be valid UTF-8".into(),
+                );
+            }
+        };
+    #[cfg(not(feature = "managed-fleet-qualification"))]
+    if managed_fleet_fixture_enabled {
+        return Err("managed-fleet fixture support is not compiled into this binary".into());
+    }
+    if managed_fleet_fixture_enabled
+        && (!managed_fleet_enabled || execution_mode != SupervisorExecutionMode::Synthetic)
+    {
+        return Err(
+            "managed-fleet fixture requires signed managed fleet and synthetic supervisor mode"
+                .into(),
+        );
+    }
     let soyuz = if managed_fleet_enabled {
         let identity_path = required_path("SOYUZ_FLEET_IDENTITY_FILE")?;
         if !identity_path.is_absolute() {
@@ -46,6 +76,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("SOYUZ_FLEET_GENERATION is invalid")?;
         let identity =
             fossil_soyuz::fleet::Identity::open(&identity_path, worker_id.clone(), generation)?;
+        #[cfg(feature = "managed-fleet-qualification")]
+        if managed_fleet_fixture_enabled {
+            let ca = read_fixture_ca_file(&required_path("SOYUZ_FLEET_FIXTURE_CA_FILE")?)?;
+            SoyuzClient::signed_with_fixture_ca(origin, identity, &ca, Duration::from_secs(10))?
+        } else {
+            SoyuzClient::signed(origin, identity)?
+        }
+        #[cfg(not(feature = "managed-fleet-qualification"))]
         SoyuzClient::signed(origin, identity)?
     } else {
         let soyuz_token = read_secret_file("SOYUZ_WORKER_API_TOKEN_FILE")?;
@@ -53,7 +91,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         SoyuzClient::new(soyuz_config)?
     };
     let ipc_token = read_ipc_token_file(required_path("FOSSIL_SUPERVISOR_IPC_TOKEN_FILE")?)?;
-    let scenario = if execution_mode == SupervisorExecutionMode::Synthetic {
+    let scenario = if managed_fleet_fixture_enabled {
+        if std::env::var("FOSSIL_SUPERVISOR_SCENARIO").as_deref() != Ok("success") {
+            return Err("managed-fleet fixture scenario must be success".into());
+        }
+        SyntheticScenario::Success
+    } else if execution_mode == SupervisorExecutionMode::Synthetic {
         parse_scenario(&required("FOSSIL_SUPERVISOR_SCENARIO")?)?
     } else {
         SyntheticScenario::Success
@@ -62,7 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/run/docker.sock"));
     let defaults = SupervisorLimitSettings::default();
-    let settings = SupervisorLimitSettings {
+    let mut settings = SupervisorLimitSettings {
         cpu_millicores: optional_u64("FOSSIL_SUPERVISOR_CPU_MILLICORES", defaults.cpu_millicores)?,
         memory_mib: optional_u64("FOSSIL_SUPERVISOR_MEMORY_MIB", defaults.memory_mib)?,
         pid_limit: optional_u64("FOSSIL_SUPERVISOR_PID_LIMIT", defaults.pid_limit)?,
@@ -92,6 +135,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?)
         .map_err(|_| "FOSSIL_SUPERVISOR_MAX_OUTPUT_BYTES is too large")?,
     };
+    if managed_fleet_fixture_enabled {
+        settings.cpu_millicores = settings.cpu_millicores.min(500);
+        settings.memory_mib = settings.memory_mib.min(256);
+        settings.pid_limit = settings.pid_limit.min(32);
+        settings.temporary_storage_mib = settings.temporary_storage_mib.min(16);
+        settings.max_runtime = settings.max_runtime.min(Duration::from_secs(300));
+        settings.cancellation_grace = settings.cancellation_grace.min(Duration::from_secs(10));
+        settings.monitor_cadence = settings
+            .monitor_cadence
+            .clamp(Duration::from_millis(100), Duration::from_secs(1));
+        settings.soyuz_unavailable_grace = settings
+            .soyuz_unavailable_grace
+            .min(Duration::from_secs(30));
+        settings.max_output_bytes = settings.max_output_bytes.min(64 * 1024);
+    }
     let limits = SupervisorLimits::new(settings)?;
 
     tracing_subscriber::fmt()
@@ -103,7 +161,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store = SqliteStore::open(state_database)?;
     let soyuz = Arc::new(soyuz);
-    let docker_config = runtime_config(execution_mode, image, docker_socket, limits)?;
+    let docker_config = runtime_config(
+        execution_mode,
+        image,
+        docker_socket,
+        limits,
+        managed_fleet_fixture_enabled,
+    )?;
     let supervisor =
         DockerSupervisor::connect(docker_config, store.clone(), soyuz, worker_id).await?;
     let server =
@@ -122,7 +186,38 @@ fn runtime_config(
     image: Option<String>,
     docker_socket: PathBuf,
     limits: SupervisorLimits,
+    _managed_fleet_fixture_enabled: bool,
 ) -> Result<DockerRuntimeConfig, Box<dyn std::error::Error>> {
+    #[cfg(feature = "managed-fleet-qualification")]
+    if _managed_fleet_fixture_enabled {
+        if image.as_deref() != Some(fossil_storage::trusted_pi_worker_image()) {
+            return Err("managed-fleet fixture requires the release-pinned Pi worker".into());
+        }
+        let fixture = PiFixtureRuntime {
+            workspace_root: required_path("FOSSIL_SUPERVISOR_PI_WORKSPACE_ROOT")?,
+            fixture_repository: required_path("FOSSIL_SUPERVISOR_PI_FIXTURE_SOURCE")?,
+            repository_url: fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL.to_owned(),
+            git_ref: "main".to_owned(),
+            fixture_commit: fossil_workspace::TEST_PI_FIXTURE_COMMIT.to_owned(),
+            worker_network: required("FOSSIL_SUPERVISOR_PI_WORKER_NETWORK")?,
+            gateway_ca_certificate: required_path("FOSSIL_SUPERVISOR_GATEWAY_CA_FILE")?,
+            gateway_signing_key: read_secret_file("FOSSIL_SUPERVISOR_GATEWAY_SIGNING_KEY_FILE")?,
+            gateway_auth_token: read_secret_file("FOSSIL_SUPERVISOR_GATEWAY_AUTH_TOKEN_FILE")?,
+            model: "gateway/disposable-test-model".to_owned(),
+            task_prompt: fossil_workspace::TEST_PI_FIXTURE_TASK_PROMPT.to_owned(),
+            expected_file: "README.md".to_owned(),
+            expected_contents: fossil_workspace::TEST_PI_FIXTURE_EXPECTED_README.to_vec(),
+            preserve_workspace_after_terminal: false,
+            test_instance_id: required("FOSSIL_SUPERVISOR_TEST_INSTANCE_ID")?,
+        };
+        return Ok(
+            DockerRuntimeConfig::with_managed_fleet_fixture_for_qualification(
+                docker_socket,
+                limits,
+                fixture,
+            )?,
+        );
+    }
     if matches!(
         execution_mode,
         SupervisorExecutionMode::TestacodaPilot
@@ -188,6 +283,24 @@ fn runtime_config(
         docker_socket,
         limits,
     )?)
+}
+
+#[cfg(feature = "managed-fleet-qualification")]
+fn read_fixture_ca_file(path: &std::path::Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.permissions().mode() & 0o022 != 0
+        || metadata.len() == 0
+        || metadata.len() > 64 * 1024
+    {
+        return Err(
+            "SOYUZ_FLEET_FIXTURE_CA_FILE must be a regular, bounded, non-writable CA file".into(),
+        );
+    }
+    Ok(std::fs::read(path)?)
 }
 
 fn required(name: &'static str) -> Result<String, Box<dyn std::error::Error>> {

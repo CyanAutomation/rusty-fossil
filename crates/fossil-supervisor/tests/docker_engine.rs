@@ -119,7 +119,24 @@ async fn soyuz_cancellation_stops_the_running_container_before_callback() {
             .launch(run_id, SyntheticScenario::Cancellation)
             .await
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if harness
+                .store
+                .container_launch(run_id)
+                .unwrap()
+                .is_some_and(|launch| launch.state == ContainerLaunchState::ContainerRunning)
+            {
+                break;
+            }
+            if launch_task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("worker did not reach a confirmed running state before cancellation");
     assert_eq!(
         harness
             .store

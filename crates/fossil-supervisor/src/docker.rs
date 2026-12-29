@@ -448,6 +448,66 @@ impl DockerRuntimeConfig {
         })
     }
 
+    /// Builds the fixed local Pi fixture profile against the release-owned
+    /// worker digest. This constructor exists only in qualification builds;
+    /// callers cannot supply a worker image or alter the fixture request.
+    #[cfg(feature = "managed-fleet-qualification")]
+    pub fn with_managed_fleet_fixture_for_qualification(
+        socket_path: impl Into<PathBuf>,
+        limits: SupervisorLimits,
+        fixture: PiFixtureRuntime,
+    ) -> Result<Self, DockerConfigError> {
+        if !fixture.workspace_root.is_absolute()
+            || !fixture.fixture_repository.is_absolute()
+            || !fixture.gateway_ca_certificate.is_absolute()
+            || !is_pinned_test_fixture_revision(
+                &fixture.repository_url,
+                &fixture.git_ref,
+                &fixture.fixture_commit,
+            )
+            || fixture.fixture_commit.len() != 40
+            || !fixture
+                .fixture_commit
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || fixture.worker_network.is_empty()
+            || fixture.worker_network.len() > 64
+            || !fixture
+                .worker_network
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+            || fixture.model != "gateway/disposable-test-model"
+            || fixture.task_prompt != fossil_workspace::TEST_PI_FIXTURE_TASK_PROMPT
+            || fixture.expected_file != "README.md"
+            || fixture.expected_contents != fossil_workspace::TEST_PI_FIXTURE_EXPECTED_README
+            || fixture.test_instance_id.len() != 32
+            || !fixture
+                .test_instance_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || GatewayTokenSigner::new(fixture.gateway_signing_key.clone()).is_err()
+            || !valid_pilot_secret(fixture.gateway_auth_token.expose_secret())
+        {
+            return Err(DockerConfigError::UnsupportedWorkload);
+        }
+        let image = fossil_storage::trusted_pi_worker_image().to_owned();
+        let config = Self::build(
+            SupervisorExecutionMode::Synthetic,
+            Some(image),
+            socket_path.into(),
+            limits,
+        )?;
+        let ca_metadata = fs::symlink_metadata(&fixture.gateway_ca_certificate)
+            .map_err(|_| DockerConfigError::UnsupportedWorkload)?;
+        if ca_metadata.file_type().is_symlink() || !ca_metadata.is_file() {
+            return Err(DockerConfigError::UnsupportedWorkload);
+        }
+        Ok(Self {
+            pi_fixture: Some(fixture),
+            ..config
+        })
+    }
+
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn with_test_image_id(
@@ -1397,6 +1457,57 @@ mod tests {
             )
             .unwrap_err(),
             DockerConfigError::InvalidTestacodaPilotCaFile
+        );
+    }
+
+    #[cfg(feature = "managed-fleet-qualification")]
+    #[test]
+    fn managed_fleet_fixture_accepts_only_the_fixed_readme_task_and_release_worker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let ca = directory.path().join("gateway-ca.pem");
+        std::fs::write(&ca, b"fixture gateway CA").unwrap();
+        std::fs::set_permissions(&ca, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let fixture = PiFixtureRuntime {
+            workspace_root: directory.path().join("workspaces"),
+            fixture_repository: directory.path().join("source"),
+            repository_url: fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL.to_owned(),
+            git_ref: "main".to_owned(),
+            fixture_commit: fossil_workspace::TEST_PI_FIXTURE_COMMIT.to_owned(),
+            worker_network: "fixture_worker_internal".to_owned(),
+            gateway_ca_certificate: ca,
+            gateway_signing_key: SecretString::from("s".repeat(64)),
+            gateway_auth_token: SecretString::from("t".repeat(64)),
+            model: "gateway/disposable-test-model".to_owned(),
+            task_prompt: fossil_workspace::TEST_PI_FIXTURE_TASK_PROMPT.to_owned(),
+            expected_file: "README.md".to_owned(),
+            expected_contents: fossil_workspace::TEST_PI_FIXTURE_EXPECTED_README.to_vec(),
+            preserve_workspace_after_terminal: false,
+            test_instance_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        };
+        let config = DockerRuntimeConfig::with_managed_fleet_fixture_for_qualification(
+            "/var/run/docker.sock",
+            SupervisorLimits::default(),
+            fixture.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.image(),
+            Some(fossil_storage::trusted_pi_worker_image())
+        );
+        assert_eq!(config.execution_mode(), SupervisorExecutionMode::Synthetic);
+
+        let mut broadened = fixture;
+        broadened.task_prompt.push_str(" run arbitrary code");
+        assert_eq!(
+            DockerRuntimeConfig::with_managed_fleet_fixture_for_qualification(
+                "/var/run/docker.sock",
+                SupervisorLimits::default(),
+                broadened,
+            )
+            .unwrap_err(),
+            DockerConfigError::UnsupportedWorkload
         );
     }
 

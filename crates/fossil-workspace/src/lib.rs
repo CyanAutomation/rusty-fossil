@@ -133,6 +133,15 @@ pub const TESTACODA_README_NEW_LINE: &str = "These source counts are estimates. 
 #[cfg(feature = "test-support")]
 pub const TEST_PI_FIXTURE_REPOSITORY_URL: &str = "https://github.com/CyanAutomation/rusty-fossil";
 #[cfg(feature = "test-support")]
+pub const TEST_PI_FIXTURE_COMMIT: &str = "13af0760607eb9a898ea4951515df3c10b93d138";
+#[cfg(feature = "test-support")]
+pub const TEST_PI_FIXTURE_TASK_PROMPT: &str = "Read README.md and use the write tool once to replace its entire contents with exactly: # Pi fixture\n\nChanged by the real Pi tool call.\n . Do not change any other file.";
+#[cfg(feature = "test-support")]
+pub const TEST_PI_FIXTURE_BASE_README: &[u8] = b"# Pi fixture\n\nOriginal text.\n";
+#[cfg(feature = "test-support")]
+pub const TEST_PI_FIXTURE_EXPECTED_README: &[u8] =
+    b"# Pi fixture\n\nChanged by the real Pi tool call.\n";
+#[cfg(feature = "test-support")]
 pub const TESTACODA_FIXTURE_REPOSITORY_URL: &str = TESTACODA_REPOSITORY_URL;
 pub const MAX_TASK_PROMPT_BYTES: usize = 32 * 1024;
 

@@ -37,6 +37,21 @@ pub struct ExecutionDescriptor {
     /// value; newly received coding work defaults to Pi.
     #[serde(default = "default_queue_workload")]
     pub workload_kind: WorkloadKind,
+    /// Durable evidence that this descriptor was first admitted from a
+    /// validated managed assignment. Older state v10 descriptors omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_assignment_provenance: Option<ManagedAssignmentProvenance>,
+}
+
+/// Local provenance for the signed managed-assignment envelope which admitted
+/// a run. The request hash binds this marker to the exact persisted request;
+/// the claim fence and expiry let recovery rebuild the same assignment scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedAssignmentProvenance {
+    pub claim_callback_id: ClaimCallbackId,
+    pub claim_expires_at: String,
+    pub request_hash: String,
 }
 
 impl From<&QueueEnvelope> for ExecutionDescriptor {
@@ -49,6 +64,7 @@ impl From<&QueueEnvelope> for ExecutionDescriptor {
             request_id: envelope.request_id.clone(),
             request: envelope.request.clone(),
             workload_kind: WorkloadKind::PiCodingV1,
+            managed_assignment_provenance: None,
         }
     }
 }
