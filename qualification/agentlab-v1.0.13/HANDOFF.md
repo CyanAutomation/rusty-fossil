@@ -329,6 +329,12 @@ as an install manifest.
 
 ### Physical window reminder
 
+The current qualification order is Rurilab first, then Agentlab after a fresh
+capacity and network check. Resolve the bounded replay diagnostic on the
+isolated GitHub Actions Linux runner before preparing the signed feature-enabled
+release. Verify the signed release and obtain separate host approvals before
+any provisioning or execution. The final two-node proof remains required.
+
 Keep projects `rf-fleet-v1013-agentlab` and `rf-fleet-v1013-rurilab`, state
 directories `$HOME/.local/share/rusty-fossil-v1.0.13-agentlab` and
 `$HOME/.local/share/rusty-fossil-v1.0.13-rurilab`, controller ports `18081`

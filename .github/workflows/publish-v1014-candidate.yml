@@ -1,0 +1,277 @@
+name: Publish signed managed-fleet v1.0.14 candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Confirm separately approved candidate signing and publication
+        required: true
+        type: boolean
+        default: false
+      source_sha:
+        description: Exact reviewed main commit
+        required: true
+        type: string
+      ci_run_id:
+        description: Successful Rust CI push run for that commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-fleet-v1.0.14-publication
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require explicit approval and successful source replay
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED: ${{ inputs.publish_release }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$APPROVED" = true
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CI_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          test "$GITHUB_SHA" = "$SOURCE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$SOURCE_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" |
+            jq -e --arg sha "$SOURCE_SHA" '
+              .path == ".github/workflows/ci.yml" and .event == "push" and
+              .head_branch == "main" and .head_sha == $sha and
+              .status == "completed" and .conclusion == "success"
+            ' >/dev/null
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/jobs?per_page=100" |
+            jq -e '[.[].jobs[] | select(.name == "Run the Soyuz-gated worker on Docker Engine"
+              and .conclusion == "success")] | length == 1' >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/managed-fleet-v1.0.14" --jq length)" = 0
+          if gh release view managed-fleet-v1.0.14 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Candidate release already exists. Inspect it before any retry.' >&2
+            exit 1
+          fi
+          python3 -m unittest -v qualification/managed-fleet-fixture/test_candidate_build.py \
+            qualification/managed-fleet-fixture/test_signed_candidate.py
+          bash -n qualification/managed-fleet-fixture/verify-feature-runtime.sh
+
+  platform:
+    needs: verify
+    environment: docker
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+            machine: x86_64
+            worker_manifest: sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+            worker_manifest: sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Verify native runner and trusted worker manifest
+        env:
+          MACHINE: ${{ matrix.machine }}
+          ARCH: ${{ matrix.arch }}
+          EXPECTED: ${{ matrix.worker_manifest }}
+          WORKER: docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$MACHINE"
+          test "$(cat crates/fossil-storage/src/pi-worker-release-image.txt)" = "$WORKER"
+          docker buildx imagetools inspect --raw "$WORKER" |
+            jq -e --arg arch "$ARCH" --arg expected "$EXPECTED" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest]
+              == [$expected]' >/dev/null
+      - name: Log in to Docker Hub
+        env:
+          DOCKER_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: printf '%s' "$DOCKER_TOKEN" | docker login --username "$DOCKER_USER" --password-stdin
+      - name: Build feature runtime by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          file: Dockerfile.managed-fleet-qualification
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=docker.io/cyanautomation/rusty-fossil,push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=rusty-fossil-managed-fleet-${{ matrix.arch }}
+          cache-to: type=gha,scope=rusty-fossil-managed-fleet-${{ matrix.arch }},mode=max
+      - name: Verify exact registry image and record native child
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+          IMAGE: docker.io/cyanautomation/rusty-fossil
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          child="$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" |
+            jq -er --arg arch "$ARCH" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest]
+              | if length == 1 then .[0] else error("unexpected native manifests") end')"
+          [[ "$child" =~ ^sha256:[0-9a-f]{64}$ ]]
+          bash qualification/managed-fleet-fixture/verify-feature-runtime.sh "$IMAGE@$child"
+          mkdir -p "$RUNNER_TEMP/platform"
+          jq -n --arg build "$DIGEST" --arg child "$child" '{build:$build,child:$child}' > "$RUNNER_TEMP/platform/$ARCH.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: managed-fleet-platform-${{ matrix.arch }}
+          path: ${{ runner.temp }}/platform/${{ matrix.arch }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [verify, platform]
+    environment: docker
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Log in to Docker Hub
+        env:
+          DOCKER_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: printf '%s' "$DOCKER_TOKEN" | docker login --username "$DOCKER_USER" --password-stdin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: managed-fleet-platform-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/platform
+      - name: Assemble only the verified feature index
+        id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: docker.io/cyanautomation/rusty-fossil
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/managed-fleet-v1.0.14" --jq length)" = 0
+          amd="$(jq -er .build "$RUNNER_TEMP/platform/amd64.json")"
+          arm="$(jq -er .build "$RUNNER_TEMP/platform/arm64.json")"
+          amd_child="$(jq -er .child "$RUNNER_TEMP/platform/amd64.json")"
+          arm_child="$(jq -er .child "$RUNNER_TEMP/platform/arm64.json")"
+          for digest in "$amd" "$arm" "$amd_child" "$arm_child"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          done
+          sources=("$IMAGE@$amd" "$IMAGE@$arm")
+          verify_index() {
+            jq -e --arg amd "$amd_child" --arg arm "$arm_child" '
+              .manifests as $all |
+              ([$all[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] == [$amd]) and
+              ([$all[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest] == [$arm]) and
+              ([$all[] | select(.platform.os != "unknown") | .digest] | sort == ([$amd,$arm] | sort)) and
+              ([$all[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") |
+                .annotations["vnd.docker.reference.digest"]] | unique | sort == ([$amd,$arm] | sort))
+            ' >/dev/null
+          }
+          docker buildx imagetools create --dry-run "${sources[@]}" | verify_index
+          tag="managed-fleet-v1.0.14-${GITHUB_RUN_ID}"
+          docker buildx imagetools create --tag "$IMAGE:$tag" "${sources[@]}"
+          index="$(docker buildx imagetools inspect "$IMAGE:$tag" | sed -n 's/^Digest: *//p' | head -n 1)"
+          [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect --raw "$IMAGE@$index" | verify_index
+          printf 'digest=%s\n' "$index" >> "$GITHUB_OUTPUT"
+          printf 'Verified runtime index %s, AMD64 %s, ARM64 %s\n' "$index" "$amd_child" "$arm_child"
+      - name: Attest the registry index
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: docker.io/cyanautomation/rusty-fossil
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+      - name: Verify signature and prepare candidate assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INDEX: ${{ steps.index.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://docker.io/cyanautomation/rusty-fossil@$INDEX" \
+            --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish-v1014-candidate.yml" \
+            --source-digest "$GITHUB_SHA" --source-ref refs/heads/main
+          mkdir "$RUNNER_TEMP/release"
+          jq -n --arg sha "$GITHUB_SHA" --arg index "$INDEX" \
+            --arg amd "$(jq -er .child "$RUNNER_TEMP/platform/amd64.json")" \
+            --arg arm "$(jq -er .child "$RUNNER_TEMP/platform/arm64.json")" \
+            --arg run "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{sourceCommit:$sha,runtimeIndex:$index,platformDigests:{"linux/amd64":$amd,"linux/arm64":$arm},workflowRun:$run}' \
+            > "$RUNNER_TEMP/evidence.json"
+          python3 scripts/prepare-v1014-candidate.py --evidence "$RUNNER_TEMP/evidence.json" --output "$RUNNER_TEMP/release"
+          cp deploy/bootstrap/install-rusty-fossil-v1014.sh "$RUNNER_TEMP/release/install-rusty-fossil.sh"
+      - name: Attest installer
+        id: installer
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/release/install-rusty-fossil.sh
+      - name: Attest manifest
+        id: manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/release/rusty-fossil-release-manifest-v1.0.14.json
+      - name: Attest archive
+        id: archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/release/rusty-fossil-compose-v1.0.14.tar.gz
+      - name: Verify and publish without replacing an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALLER_BUNDLE: ${{ steps.installer.outputs.bundle-path }}
+          MANIFEST_BUNDLE: ${{ steps.manifest.outputs.bundle-path }}
+          ARCHIVE_BUNDLE: ${{ steps.archive.outputs.bundle-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          cp "$INSTALLER_BUNDLE" install-rusty-fossil.sh.sigstore.json
+          cp "$MANIFEST_BUNDLE" rusty-fossil-release-manifest-v1.0.14.json.sigstore.json
+          cp "$ARCHIVE_BUNDLE" rusty-fossil-compose-v1.0.14.tar.gz.sigstore.json
+          for file in install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.14.json rusty-fossil-compose-v1.0.14.tar.gz; do
+            gh attestation verify "$file" --bundle "$file.sigstore.json" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish-v1014-candidate.yml" \
+              --source-digest "$GITHUB_SHA" --source-ref refs/heads/main
+          done
+          sha256sum install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.14.json \
+            rusty-fossil-compose-v1.0.14.tar.gz rusty-fossil-compose-v1.0.14.tar.gz.sha256 \
+            *.sigstore.json > SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/managed-fleet-v1.0.14" --jq length)" = 0
+          gh release create managed-fleet-v1.0.14 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "Rusty Fossil managed-fleet v1.0.14 candidate" \
+            --notes "Signed feature-enabled qualification candidate. Physical provisioning and execution require separate approvals." \
+            install-rusty-fossil.sh rusty-fossil-release-manifest-v1.0.14.json \
+            rusty-fossil-compose-v1.0.14.tar.gz rusty-fossil-compose-v1.0.14.tar.gz.sha256 *.sigstore.json SHA256SUMS
