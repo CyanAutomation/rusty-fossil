@@ -175,7 +175,33 @@ jobs:
       - name: Run the authorized Docker lifecycle integration
         run: cargo test -p fossil-supervisor --features test-support --test docker_engine --locked -- --ignored
       - name: Run coordinator-to-supervisor process integration
-        run: FOSSIL_SUPERVISORD_BIN="$GITHUB_WORKSPACE/target/debug/fossil-supervisord" cargo test -p rusty-fossil --test synthetic_execution_engine --locked -- --ignored
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          supervisor_binary="$GITHUB_WORKSPACE/target/debug/fossil-supervisord"
+          test_listing="$(
+            FOSSIL_SUPERVISORD_BIN="$supervisor_binary" \
+              cargo test -p rusty-fossil --features test-support --test synthetic_execution_engine --locked -- --ignored --list
+          )"
+          printf '%s\n' "$test_listing"
+          if ! grep -Fxq 'coordinator_duplicate_delivery_recovers_one_container_after_supervisor_crash: test' <<<"$test_listing"; then
+            echo '::error::Coordinator-to-supervisor process test was not selected.'
+            exit 1
+          fi
+
+          test_output="$(
+            FOSSIL_SUPERVISORD_BIN="$supervisor_binary" \
+              cargo test -p rusty-fossil --features test-support --test synthetic_execution_engine --locked -- --ignored --test-threads=1 2>&1
+          )" || {
+            printf '%s\n' "$test_output"
+            exit 1
+          }
+          printf '%s\n' "$test_output"
+          if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed;' <<<"$test_output"; then
+            echo '::error::Coordinator-to-supervisor process test command passed without running a test.'
+            exit 1
+          fi
 
   pi-docker-fixture:
     name: Run isolated real-Pi Docker fixture
