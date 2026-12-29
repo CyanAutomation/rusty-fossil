@@ -1254,12 +1254,27 @@ impl AuthorizationCoordinator {
                                 return self.require_manual_review(run_id, attempts, "active_launch_requires_manual_review");
                             }
                             Ok(_) => {}
-                            Err(_) => return ProcessDecision::retry("container_launch_state_lookup_failed", attempts),
+                            Err(error) => {
+                                tracing::warn!(
+                                    run_id = %run_id,
+                                    error = ?error,
+                                    "could not read durable launch state for replay"
+                                );
+                                return ProcessDecision::retry(
+                                    "container_launch_state_lookup_failed",
+                                    attempts,
+                                );
+                            }
                         }
                         // This is an idempotent resume request, not permission to
                         // create a replacement. The supervisor reloads its durable
                         // launch identity and fences any uncertain Docker side effect.
-                        if supervisor.launch(run_id).await.is_err() {
+                        if let Err(error) = supervisor.launch(run_id).await {
+                            tracing::warn!(
+                                run_id = %run_id,
+                                error = ?error,
+                                "supervisor rejected durable execution replay"
+                            );
                             return ProcessDecision::retry(
                                 "supervisor_resume_launch_failed",
                                 attempts,

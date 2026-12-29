@@ -70,8 +70,11 @@ leaf certificate SAN must match the exact HTTPS origin. The stock v1.0.13
 runtime does not include the source changes described below. This branch adds
 an explicitly compiled, default-off qualification feature with a fixture CA
 override scoped to the configured Soyuz origin. Do not use that feature with
-the stock v1.0.13 pins. It needs a separately reviewed follow-up runtime
-candidate and a newly published, compatible worker/runtime digest pair.
+the stock v1.0.13 pins. It needs a separately reviewed feature-enabled runtime
+candidate and exact new runtime registry digest pair. The existing trusted Pi
+worker pin can remain only if the two platform manifests and source
+compatibility are reverified; a new worker publication is needed only after a
+reviewed trust-pin change.
 
 For that follow-up only, place a dedicated fixture root certificate at
 `/run/rusty-fossil-fixture/ca.pem`, read-only in both controller and supervisor.
@@ -215,12 +218,15 @@ does not prove Docker execution. This branch adds a feature-gated
 fixture, and a Docker-backed test is wired through the existing isolated Pi
 pilot runner. That test uses the actual lifecycle components and worker, but
 the assignment API is an in-process fixture adapter and the supervisor main
-process is compile-checked rather than launched as a container. Do not count
-that as proof of the physical two-host runtime entry points. Stock v1.0.13
-still cannot run the new mode: it lacks these source changes. A new reviewed
-runtime release pin and compatible worker publication are required before any
-host execution window. No manual Compose edit or `testacoda_pr_v4` enablement
-substitutes for that gate.
+process was not launched in that fixture. The separate PR-only image workflow
+starts the feature-enabled supervisor binary only far enough to prove its
+managed-fixture guard; it does not qualify supervisor lifecycle or a signed
+HTTP assignment round trip. Do not count either result as proof of the
+physical two-host runtime entry points. Stock v1.0.13 still cannot run the new
+mode: it lacks these source changes. A new reviewed runtime release pin and
+verified compatible worker pin are required before any host execution window.
+No manual Compose edit or `testacoda_pr_v4` enablement substitutes for that
+gate.
 
 The local instrumented harness run observed 80 Worker invocations, 470 ms
 aggregate handler elapsed time, a 68 ms maximum handler elapsed time, and
@@ -271,3 +277,77 @@ evidence, resource headroom and cleanup inventory. Do not record private keys,
 token values, prompt contents or full sensitive logs. Live v4 canary, native
 Queue cutover, production fleet assignment/publication and real inference
 remain separate approvals.
+
+## Follow-up feature-enabled qualification build
+
+The current handoff above remains the frozen v1.0.13 evidence. This follow-up
+does not modify its signed/unsigned assets, Compose bundle, bootstrap manifest,
+or image pins. The source base for the separate build path is merged Rusty
+Fossil `831f0f90c272389be25b240bd610ad49e41cee6b` (PR #114). Soyuz #200 and
+#201 are merged at `71867ec` and `39d6a6b`; the #201 offline acceptance record
+is the task and contract reference. It preserves the exact typed `main` ref,
+README-only allowlist, 1024-byte bound, and warns that a base SHA in a prompt
+does not prove the runtime checkout fence.
+
+`Dockerfile.managed-fleet-qualification` explicitly compiles the controller
+and standalone supervisor with `managed-fleet-qualification`. The ordinary
+`Dockerfile` and production defaults remain feature-off. The PR-only
+`managed-fleet-qualification-image` workflow validates both native
+architectures, proves the feature-enabled controller and supervisor startup
+guards in disposable containers, and verifies the gateway's fixed mock
+endpoint using the gateway crate's existing `test-support` feature. It checks
+the embedded Pi worker's exact platform manifests and exports non-published
+OCI artifacts. The OCI inspector hashes every referenced layer and the
+workflow compares the exported config digest with the Docker-loaded image ID.
+Artifact manifest/config/layer digests and archive hash are local to that run;
+none is a registry pin or signing evidence.
+
+The embedded compatible Pi worker remains the already reviewed index
+`docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597`,
+AMD64 `sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f`,
+and ARM64 `sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45`.
+The feature source's compile-time trust pin remains this worker. The later main
+worker index `sha256:da2ddf5288f9f6db0d7ca67f512882ddea15825399d733efbe31c25b159ddcb1`
+is not used. The feature-enabled runtime has no new immutable registry index
+or child manifests yet. Do not use the v1.0.13 runtime digest, the unpublished
+workflow artifact, or any floating tag on either host.
+
+### Release pin and installer plan
+
+Before a host window, a separately approved release PR must add the
+feature-enabled Dockerfile to the normal reviewed publication path, retain the
+existing worker pin unless a compatibility review authorizes a change, and
+produce a versioned manifest/bundle with the exact runtime registry index and
+both platform child digests. Verify image provenance and SBOM against the
+release source, verify the pinned worker index and both child manifests, then
+update only the new versioned installer/Compose candidate. The signing step
+must use the normal reviewed release signer and carry the exact manifest and
+archive hashes. No release version, signature, registry digest, installer
+hash, or host command is assigned by this Cloud build PR. The normal release
+and signing gate is pending separate approval; this document must not be used
+as an install manifest.
+
+### Physical window reminder
+
+Keep projects `rf-fleet-v1013-agentlab` and `rf-fleet-v1013-rurilab`, state
+directories `$HOME/.local/share/rusty-fossil-v1.0.13-agentlab` and
+`$HOME/.local/share/rusty-fossil-v1.0.13-rurilab`, controller ports `18081`
+and `18082`, and worker IDs `lab_arm_1` and `lab_arm_2`. Use a dedicated
+`https://soyuz-fixture.test` leaf with that exact DNS SAN and a scoped CA root
+mounted read-only only in the trusted controller and supervisor. The CA root
+private key stays on the isolated fixture host; do not install the root in the
+host OS, Docker daemon, or worker. Keep both identities independently signed,
+one worker slot each, and the Soyuz aggregate cap at two. Keep the controller
+paused until the bounded fixture routes and state are checked.
+
+State remains SQLite v10. The v1.0.13 decoder rejects active fixture
+`managedAssignmentProvenance` records, and v1.0.11/v1.0.12 binaries cannot
+open v10 without a verified matching v8 database restore. On any mismatch,
+stop admission, drain and reconcile the exact claims, preserve both state and
+identity evidence, and do not downgrade while an active fixture run exists.
+After evidence review, remove only the two named projects and their approved
+temporary fixture resources. Never use global Docker prune. Stop before
+enrollment if either route, certificate SAN, exact image digest, manifest
+architecture, identity approval, capacity, state backup, or cleanup scope
+differs from this handoff. No production D1/Queue, real inference, external
+write, workload PR, or live publication is part of the window.

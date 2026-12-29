@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use tempfile::{TempDir, tempdir};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -32,6 +32,20 @@ const STATUS_QUEUED: u8 = 0;
 const STATUS_CLAIMED: u8 = 1;
 const STATUS_RUNNING: u8 = 2;
 const STATUS_CANCEL_REQUESTED: u8 = 3;
+
+static PROCESS_TEST_TRACING: Once = Once::new();
+
+fn init_process_test_tracing() {
+    PROCESS_TEST_TRACING.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "rusty_fossil::coordinator=info",
+            ))
+            .with_test_writer()
+            .with_target(false)
+            .try_init();
+    });
+}
 
 struct ProcessHarness {
     _directory: TempDir,
@@ -54,6 +68,7 @@ struct ProcessHarness {
 
 impl ProcessHarness {
     async fn new() -> Self {
+        init_process_test_tracing();
         let image = std::env::var("FOSSIL_SUPERVISOR_TEST_IMAGE")
             .expect("Docker CI supplies an immutable local worker image ID");
         let docker_socket = std::env::var("FOSSIL_SUPERVISOR_TEST_DOCKER_SOCKET")
@@ -728,124 +743,130 @@ async fn supervisor_restart_reconciles_create_and_start_crash_boundaries() {
 #[tokio::test]
 #[ignore = "requires Docker Engine, a local worker image, and the test-support fossil-supervisord binary"]
 async fn supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries() {
-    for checkpoint in [
-        "after_docker_exit_before_terminal_persist",
-        "after_terminal_persist_before_cleanup",
-        "after_docker_remove_before_cleanup_commit",
-    ] {
-        let harness = ProcessHarness::new().await;
-        let mut cleanup = TestContainerCleanup::new(&harness);
-        let mut interrupted = harness
-            .start_supervisor_at_barrier(checkpoint, "success")
-            .await;
-        let coordinator = Arc::clone(&harness.coordinator);
-        let delivery = tokio::spawn(async move { coordinator.process(queue_message()).await });
+    for repetition in 1..=2 {
+        for checkpoint in [
+            "after_docker_exit_before_terminal_persist",
+            "after_terminal_persist_before_cleanup",
+            "after_docker_remove_before_cleanup_commit",
+        ] {
+            let context = format!("repeat {repetition}, checkpoint {checkpoint}");
+            let harness = ProcessHarness::new().await;
+            let mut cleanup = TestContainerCleanup::new(&harness);
+            let mut interrupted = harness
+                .start_supervisor_at_barrier(checkpoint, "success")
+                .await;
+            let coordinator = Arc::clone(&harness.coordinator);
+            let delivery = tokio::spawn(async move { coordinator.process(queue_message()).await });
 
-        harness.wait_for_barrier(&mut interrupted, checkpoint).await;
-        let launch = harness
-            .store
-            .container_launch(harness.run_id)
-            .unwrap()
-            .unwrap();
-        if checkpoint == "after_docker_exit_before_terminal_persist" {
-            assert!(matches!(
-                launch.state,
-                ContainerLaunchState::StartRequested | ContainerLaunchState::ContainerRunning
-            ));
-        } else {
-            assert_eq!(launch.state, ContainerLaunchState::CleanupPending);
-        }
-        let container_id = launch.container_id.clone().unwrap();
-        if checkpoint == "after_docker_remove_before_cleanup_commit" {
-            assert!(
-                harness
+            harness.wait_for_barrier(&mut interrupted, checkpoint).await;
+            let launch = harness
+                .store
+                .container_launch(harness.run_id)
+                .unwrap()
+                .unwrap();
+            if checkpoint == "after_docker_exit_before_terminal_persist" {
+                assert!(matches!(
+                    launch.state,
+                    ContainerLaunchState::StartRequested | ContainerLaunchState::ContainerRunning
+                ));
+            } else {
+                assert_eq!(launch.state, ContainerLaunchState::CleanupPending);
+            }
+            let container_id = launch.container_id.clone().unwrap();
+            if checkpoint == "after_docker_remove_before_cleanup_commit" {
+                assert!(
+                    harness
+                        .docker
+                        .inspect_container(
+                            &launch.container_name,
+                            None::<bollard::query_parameters::InspectContainerOptions>,
+                        )
+                        .await
+                        .is_err()
+                );
+            } else {
+                let inspect = harness
                     .docker
                     .inspect_container(
                         &launch.container_name,
                         None::<bollard::query_parameters::InspectContainerOptions>,
                     )
                     .await
+                    .unwrap();
+                assert_eq!(inspect.id.as_deref(), Some(container_id.as_str()));
+                assert_eq!(
+                    inspect.state.as_ref().and_then(|state| state.status),
+                    Some(ContainerStateStatusEnum::EXITED)
+                );
+            }
+            if checkpoint != "after_docker_exit_before_terminal_persist" {
+                assert_eq!(
+                    harness.store.pending_callbacks().unwrap().len(),
+                    1,
+                    "{context}: terminal result is durable before cleanup resumes"
+                );
+            }
+            assert_eq!(
+                timeout(Duration::from_secs(10), delivery)
+                    .await
+                    .expect("coordinator did not receive IPC acceptance")
+                    .unwrap(),
+                QueueDisposition::Acknowledge,
+                "{context}: original delivery is acknowledged"
+            );
+
+            interrupted.start_kill().unwrap();
+            timeout(Duration::from_secs(10), interrupted.wait())
+                .await
+                .expect("crashed supervisor process did not exit")
+                .unwrap();
+            let mut restarted = harness.start_supervisor_configured(None, "success").await;
+            assert_eq!(
+                harness.coordinator.process(queue_message()).await,
+                QueueDisposition::Acknowledge,
+                "{context}: replay after restart is acknowledged"
+            );
+            let completed = harness
+                .wait_for_launch_state(ContainerLaunchState::CleanupCompleted)
+                .await;
+            assert_eq!(
+                completed.container_id.as_deref(),
+                Some(container_id.as_str()),
+                "{context}: restart reuses the original container identity"
+            );
+            assert_eq!(harness.store.execution_slot_owner().unwrap(), None);
+            let callback = harness.store.pending_callbacks().unwrap().remove(0);
+            assert_eq!(callback.event_id, completed.terminal_callback_id.unwrap());
+            assert!(matches!(
+                callback.payload,
+                CallbackPayload::Completed { .. }
+            ));
+            assert_eq!(
+                harness
+                    .coordinator
+                    .replay_pending_callbacks(10)
+                    .await
+                    .delivered,
+                1
+            );
+            assert_eq!(
+                harness.delivered_callback_id.lock().unwrap().as_deref(),
+                Some(callback.event_id.to_string().as_str())
+            );
+            assert!(harness.store.pending_callbacks().unwrap().is_empty());
+            assert!(
+                harness
+                    .docker
+                    .inspect_container(
+                        &completed.container_name,
+                        None::<bollard::query_parameters::InspectContainerOptions>,
+                    )
+                    .await
                     .is_err()
             );
-        } else {
-            let inspect = harness
-                .docker
-                .inspect_container(
-                    &launch.container_name,
-                    None::<bollard::query_parameters::InspectContainerOptions>,
-                )
-                .await
-                .unwrap();
-            assert_eq!(inspect.id.as_deref(), Some(container_id.as_str()));
-            assert_eq!(
-                inspect.state.as_ref().and_then(|state| state.status),
-                Some(ContainerStateStatusEnum::EXITED)
-            );
+            harness.terminate_gracefully(&mut restarted).await;
+            cleanup.disarm();
         }
-        if checkpoint != "after_docker_exit_before_terminal_persist" {
-            assert_eq!(
-                harness.store.pending_callbacks().unwrap().len(),
-                1,
-                "terminal result is durable before cleanup resumes"
-            );
-        }
-        assert_eq!(
-            timeout(Duration::from_secs(10), delivery)
-                .await
-                .expect("coordinator did not receive IPC acceptance")
-                .unwrap(),
-            QueueDisposition::Acknowledge
-        );
-
-        interrupted.start_kill().unwrap();
-        timeout(Duration::from_secs(10), interrupted.wait())
-            .await
-            .expect("crashed supervisor process did not exit")
-            .unwrap();
-        let mut restarted = harness.start_supervisor_configured(None, "success").await;
-        assert_eq!(
-            harness.coordinator.process(queue_message()).await,
-            QueueDisposition::Acknowledge
-        );
-        let completed = harness
-            .wait_for_launch_state(ContainerLaunchState::CleanupCompleted)
-            .await;
-        assert_eq!(
-            completed.container_id.as_deref(),
-            Some(container_id.as_str())
-        );
-        assert_eq!(harness.store.execution_slot_owner().unwrap(), None);
-        let callback = harness.store.pending_callbacks().unwrap().remove(0);
-        assert_eq!(callback.event_id, completed.terminal_callback_id.unwrap());
-        assert!(matches!(
-            callback.payload,
-            CallbackPayload::Completed { .. }
-        ));
-        assert_eq!(
-            harness
-                .coordinator
-                .replay_pending_callbacks(10)
-                .await
-                .delivered,
-            1
-        );
-        assert_eq!(
-            harness.delivered_callback_id.lock().unwrap().as_deref(),
-            Some(callback.event_id.to_string().as_str())
-        );
-        assert!(harness.store.pending_callbacks().unwrap().is_empty());
-        assert!(
-            harness
-                .docker
-                .inspect_container(
-                    &completed.container_name,
-                    None::<bollard::query_parameters::InspectContainerOptions>,
-                )
-                .await
-                .is_err()
-        );
-        harness.terminate_gracefully(&mut restarted).await;
-        cleanup.disarm();
     }
 }
 

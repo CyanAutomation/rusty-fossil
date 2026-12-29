@@ -19,10 +19,12 @@ For the v1.0.13 Agentlab/Rurilab host plan, use the current
 [physical-host handoff](../qualification/agentlab-v1.0.13/HANDOFF.md) and
 [managed-fleet synthetic fixture notes](../qualification/managed-fleet-fixture/README.md).
 The existing v1.0.13 runtime pin does not include the new test-only fixture
-feature described there. A reviewed follow-up runtime/worker publication and
-fresh exact pins are required before physical fixture execution.
+feature described there. A separate PR-only build path now compiles both
+controller and supervisor with the qualification feature, validates native
+AMD64/ARM64 builds, and emits unpublished per-architecture OCI artifacts. It
+does not produce a registry pin or authorize installation.
 
-1. Record the current merged Rust and Soyuz SHAs and the signed candidate release digests. Check identical signing vectors against the reviewed Soyuz contract. Require new signed runtime and worker image digests from release CI before any install. Verify both architectures with docker buildx imagetools inspect on the pinned references. Record host architecture, synchronized UTC clocks and isolated nonproduction Soyuz origin.
+1. Record the current merged Rust and Soyuz SHAs and the signed candidate release digests. Check identical signing vectors against the reviewed Soyuz contract. Require a signed registry digest for the feature-enabled runtime from normal reviewed release CI before any install. The currently trusted Pi worker remains `sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597`, with AMD64 child `sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f` and ARM64 child `sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45`. Verify those exact manifests from the pinned reference. Do not substitute the newer main worker index without a reviewed trust-pin and compatibility change. Verify the runtime's new AMD64/ARM64 registry child manifests after publication. Record host architecture, synchronized UTC clocks and isolated nonproduction Soyuz origin.
 2. After separate approval, on each host choose a different stable worker ID such as lab_arm_1 and lab_arm_2. As the trusted service account run the following with a private directory that never enters worker mounts.
 
 ```sh
