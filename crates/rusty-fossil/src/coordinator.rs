@@ -742,6 +742,16 @@ impl AuthorizationCoordinator {
         self.process_with_reason(message).await.disposition
     }
 
+    /// Exposes the same decision to the isolated process integration test.
+    #[cfg(feature = "test-support")]
+    pub async fn process_with_test_diagnostics(
+        &self,
+        message: CloudflareQueueMessage,
+    ) -> (QueueDisposition, &'static str) {
+        let decision = self.process_with_reason(message).await;
+        (decision.disposition, decision.reason)
+    }
+
     async fn process_with_reason(&self, message: CloudflareQueueMessage) -> ProcessDecision {
         let _guard = self.processing_lock.lock().await;
         let queue_message_id = message.id.clone();

@@ -189,15 +189,62 @@ jobs:
             echo '::error::Coordinator-to-supervisor process test was not selected.'
             exit 1
           fi
+          if ! grep -Fxq 'supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries: test' <<<"$test_listing"; then
+            echo '::error::Replay checkpoint test was not selected.'
+            exit 1
+          fi
+
+          # Observe only synthetic managed containers during this test run.
+          event_directory="$(mktemp -d "$RUNNER_TEMP/replay-events.XXXXXX")"
+          docker events --since "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --filter type=container --filter label=io.rusty-fossil.managed=true \
+            --format '{{.Action}} {{.Actor.ID}}' \
+            > "$event_directory/events" 2> "$event_directory/errors" &
+          event_pid=$!
+          stop_event_capture() {
+            kill "$event_pid" 2>/dev/null || true
+            wait "$event_pid" 2>/dev/null || true
+          }
+          trap 'stop_event_capture; rm -rf "$event_directory"' EXIT
+          report_events() {
+            stop_event_capture
+            if test -s "$event_directory/errors"; then
+              cat "$event_directory/errors"
+            fi
+            awk '
+              { counts[$2, $1]++; ids[$2] = 1 }
+              END {
+                for (id in ids)
+                  printf "container=%s create=%d start=%d die=%d destroy=%d\n", id,
+                    counts[id,"create"], counts[id,"start"], counts[id,"die"], counts[id,"destroy"]
+              }' "$event_directory/events"
+          }
 
           test_output="$(
             FOSSIL_SUPERVISORD_BIN="$supervisor_binary" \
-              cargo test -p rusty-fossil --features test-support --test synthetic_execution_engine --locked -- --ignored --test-threads=1 2>&1
+              cargo test -p rusty-fossil --features test-support --test synthetic_execution_engine --locked -- --ignored --test-threads=1 --nocapture 2>&1
           )" || {
             printf '%s\n' "$test_output"
+            report_events
             exit 1
           }
-          printf '%s\n' "$test_output"
+          report_events
+          if ! awk '
+            $1 == "create" { creates++ }
+            $1 == "start" { starts++ }
+            $1 == "die" { exits++ }
+            $1 == "destroy" { removals++ }
+            END { exit !(creates >= 6 && starts >= 6 && exits >= 6 && removals >= 6) }
+          ' "$event_directory/events"; then
+            echo '::error::Replay diagnostics did not capture all six checkpoint lifecycles.'
+            exit 1
+          fi
+          printf '%s\n' "$test_output" | grep '^test result:' || true
+          printf '%s\n' "$test_output" | grep -o 'replay evidence:.*' || true
+          if test "$(printf '%s\n' "$test_output" | grep -c 'replay evidence:' || true)" -ne 6; then
+            echo '::error::Expected evidence for two repetitions of each replay checkpoint.'
+            exit 1
+          fi
           if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed;' <<<"$test_output"; then
             echo '::error::Coordinator-to-supervisor process test command passed without running a test.'
             exit 1

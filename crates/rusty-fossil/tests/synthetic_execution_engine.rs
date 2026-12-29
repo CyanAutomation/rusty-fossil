@@ -329,6 +329,42 @@ impl ProcessHarness {
         .expect("supervisor did not reach expected durable state")
     }
 
+    async fn report_unexpected_disposition(
+        &self,
+        context: &str,
+        disposition: QueueDisposition,
+        reason: &str,
+    ) {
+        if disposition == QueueDisposition::Acknowledge {
+            return;
+        }
+        let launch = self.store.container_launch(self.run_id).unwrap();
+        let requests = self._soyuz.received_requests().await.unwrap_or_default();
+        let count = |suffix: &str| {
+            requests
+                .iter()
+                .filter(|request| request.url.path().ends_with(suffix))
+                .count()
+        };
+        eprintln!(
+            "replay diagnostic: {context}, disposition={disposition:?}, reason={reason}, \
+             launch_state={:?}, container_id={:?}, slot_owner={:?}, \
+             pending_callbacks={}, claim_requests={}, started_requests={}, completed_requests={}, \
+             failed_requests={}, cancelled_requests={}",
+            launch.as_ref().map(|record| &record.state),
+            launch
+                .as_ref()
+                .and_then(|record| record.container_id.as_deref()),
+            self.store.execution_slot_owner().unwrap(),
+            self.store.pending_callbacks().unwrap().len(),
+            count("/claim"),
+            count("/started"),
+            count("/completed"),
+            count("/failed"),
+            count("/cancelled"),
+        );
+    }
+
     async fn inspect_running(&self, launch: &ContainerLaunchRecord) -> String {
         let inspect = self
             .docker
@@ -756,7 +792,11 @@ async fn supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries() {
                 .start_supervisor_at_barrier(checkpoint, "success")
                 .await;
             let coordinator = Arc::clone(&harness.coordinator);
-            let delivery = tokio::spawn(async move { coordinator.process(queue_message()).await });
+            let delivery = tokio::spawn(async move {
+                coordinator
+                    .process_with_test_diagnostics(queue_message())
+                    .await
+            });
 
             harness.wait_for_barrier(&mut interrupted, checkpoint).await;
             let launch = harness
@@ -806,11 +846,15 @@ async fn supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries() {
                     "{context}: terminal result is durable before cleanup resumes"
                 );
             }
+            let (disposition, reason) = timeout(Duration::from_secs(10), delivery)
+                .await
+                .expect("coordinator did not receive IPC acceptance")
+                .unwrap();
+            harness
+                .report_unexpected_disposition(&context, disposition, reason)
+                .await;
             assert_eq!(
-                timeout(Duration::from_secs(10), delivery)
-                    .await
-                    .expect("coordinator did not receive IPC acceptance")
-                    .unwrap(),
+                disposition,
                 QueueDisposition::Acknowledge,
                 "{context}: original delivery is acknowledged"
             );
@@ -821,8 +865,15 @@ async fn supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries() {
                 .expect("crashed supervisor process did not exit")
                 .unwrap();
             let mut restarted = harness.start_supervisor_configured(None, "success").await;
+            let (disposition, reason) = harness
+                .coordinator
+                .process_with_test_diagnostics(queue_message())
+                .await;
+            harness
+                .report_unexpected_disposition(&context, disposition, reason)
+                .await;
             assert_eq!(
-                harness.coordinator.process(queue_message()).await,
+                disposition,
                 QueueDisposition::Acknowledge,
                 "{context}: replay after restart is acknowledged"
             );
@@ -863,6 +914,11 @@ async fn supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries() {
                     )
                     .await
                     .is_err()
+            );
+            eprintln!(
+                "replay evidence: {context}, state={:?}, original_container={container_id}, \
+                 callback_delivered=1, pending_callbacks=0, slot_released=true, removed=true",
+                completed.state,
             );
             harness.terminate_gracefully(&mut restarted).await;
             cleanup.disarm();

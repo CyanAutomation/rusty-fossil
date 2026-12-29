@@ -130,6 +130,14 @@ credential resources from Cloud preparation.
 
 ## Expected two-host isolation
 
+Qualify Rurilab first after the replay gate is resolved and a reviewed, signed
+feature-enabled candidate is published and verified. Obtain separate approval
+for provisioning and execution. Start with its single slot and verify paused
+readiness, signed lifecycle, replay and cleanup. Agentlab follows under its
+own approval after a fresh capacity and network check. The final two-node
+window must still prove independent identities and a global concurrency cap
+of two. Preserve both projects and identities during any pause or rollback.
+
 The current host plan remains:
 
 | Host | Compose project | State directory | Worker ID | Controller port |
