@@ -123,6 +123,8 @@ pub struct AppConfig {
     pub testacoda_approval_file: Option<PathBuf>,
     pub queue_intake_mode: QueueIntakeMode,
     pub managed_fleet_enabled: bool,
+    pub managed_fleet_synthetic_fixture_enabled: bool,
+    pub managed_fleet_fixture_ca_file: Option<PathBuf>,
     pub fleet_identity_file: Option<PathBuf>,
     pub fleet_generation: Option<u32>,
     pub managed_fleet_heartbeat_interval: Duration,
@@ -176,6 +178,14 @@ impl fmt::Debug for AppConfig {
             )
             .field("queue_intake_mode", &self.queue_intake_mode)
             .field("managed_fleet_enabled", &self.managed_fleet_enabled)
+            .field(
+                "managed_fleet_synthetic_fixture_enabled",
+                &self.managed_fleet_synthetic_fixture_enabled,
+            )
+            .field(
+                "managed_fleet_fixture_ca_file_configured",
+                &self.managed_fleet_fixture_ca_file.is_some(),
+            )
             .field(
                 "fleet_identity_file_configured",
                 &self.fleet_identity_file.is_some(),
@@ -271,6 +281,20 @@ impl AppConfig {
                 ));
             }
         };
+        let managed_fleet_synthetic_fixture_enabled =
+            match get("RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE") {
+                None | Some("false") => false,
+                Some("true") => true,
+                _ => {
+                    return Err(ConfigError::InvalidValue(
+                        "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE",
+                    ));
+                }
+            };
+        #[cfg(feature = "managed-fleet-qualification")]
+        let managed_fleet_fixture_ca_file = get("SOYUZ_FLEET_FIXTURE_CA_FILE").map(PathBuf::from);
+        #[cfg(not(feature = "managed-fleet-qualification"))]
+        let managed_fleet_fixture_ca_file = None;
         let soyuz_api_origin = get("SOYUZ_API_ORIGIN")
             .map(|value| parse_api_origin(value, mode))
             .transpose()?;
@@ -432,6 +456,8 @@ impl AppConfig {
             testacoda_approval_file: get("RUSTY_FOSSIL_TESTACODA_APPROVAL_FILE").map(PathBuf::from),
             queue_intake_mode,
             managed_fleet_enabled,
+            managed_fleet_synthetic_fixture_enabled,
+            managed_fleet_fixture_ca_file,
             fleet_identity_file,
             fleet_generation,
             managed_fleet_heartbeat_interval,
@@ -470,6 +496,37 @@ impl AppConfig {
             if config.queue_intake_mode == QueueIntakeMode::Controlled {
                 return Err(ConfigError::InvalidValue("RUSTY_FOSSIL_QUEUE_INTAKE"));
             }
+        }
+        if config.managed_fleet_synthetic_fixture_enabled {
+            #[cfg(not(feature = "managed-fleet-qualification"))]
+            return Err(ConfigError::InvalidValue(
+                "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE",
+            ));
+            #[cfg(feature = "managed-fleet-qualification")]
+            {
+                if !config.managed_fleet_enabled
+                    || config.queue_intake_mode != QueueIntakeMode::Paused
+                    || config.testacoda_pilot_enabled
+                    || config.testacoda_pr_enabled
+                    || config.testacoda_pr_v2_enabled
+                    || config.testacoda_pr_v3_enabled
+                    || config.testacoda_pr_v4_enabled
+                {
+                    return Err(ConfigError::InvalidValue(
+                        "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE",
+                    ));
+                }
+                let path = config.managed_fleet_fixture_ca_file.as_deref().ok_or(
+                    ConfigError::MissingRequiredConfiguration(
+                        "managed-fleet fixture requires SOYUZ_FLEET_FIXTURE_CA_FILE".to_owned(),
+                    ),
+                )?;
+                if !path.is_absolute() {
+                    return Err(ConfigError::InvalidValue("SOYUZ_FLEET_FIXTURE_CA_FILE"));
+                }
+            }
+        } else if config.managed_fleet_fixture_ca_file.is_some() {
+            return Err(ConfigError::InvalidValue("SOYUZ_FLEET_FIXTURE_CA_FILE"));
         }
         if config.testacoda_pilot_enabled
             || config.testacoda_pr_enabled
@@ -604,6 +661,22 @@ impl AppConfig {
         let identity =
             fossil_soyuz::fleet::Identity::open(identity_file, worker_id.clone(), generation)
                 .map_err(|_| ConfigError::InvalidSecretFile("SOYUZ_FLEET_IDENTITY_FILE"))?;
+        #[cfg(feature = "managed-fleet-qualification")]
+        if self.managed_fleet_synthetic_fixture_enabled {
+            let path = self
+                .managed_fleet_fixture_ca_file
+                .as_deref()
+                .ok_or(ConfigError::InvalidValue("SOYUZ_FLEET_FIXTURE_CA_FILE"))?;
+            let ca_pem = read_fixture_ca_file(path)?;
+            return fossil_soyuz::SoyuzClient::signed_with_fixture_ca(
+                origin.clone(),
+                identity,
+                &ca_pem,
+                self.request_timeout,
+            )
+            .map(Some)
+            .map_err(|_| ConfigError::InvalidValue("SOYUZ_API_CONFIGURATION"));
+        }
         SoyuzClient::signed_with_timeout(origin.clone(), identity, self.request_timeout)
             .map(Some)
             .map_err(|_| ConfigError::InvalidValue("SOYUZ_API_CONFIGURATION"))
@@ -872,6 +945,34 @@ fn parse_bounded_u32(
     Ok(parsed)
 }
 
+#[cfg(feature = "managed-fleet-qualification")]
+fn read_fixture_ca_file(path: &std::path::Path) -> Result<Vec<u8>, ConfigError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| ConfigError::InvalidSecretFile("SOYUZ_FLEET_FIXTURE_CA_FILE"))?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.permissions().mode() & 0o022 != 0
+        || metadata.len() == 0
+        || metadata.len() > 64 * 1024
+    {
+        return Err(ConfigError::InvalidSecretFile(
+            "SOYUZ_FLEET_FIXTURE_CA_FILE",
+        ));
+    }
+    let mut ca = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(64 * 1024 + 1).read_to_end(&mut ca))
+        .map_err(|_| ConfigError::InvalidSecretFile("SOYUZ_FLEET_FIXTURE_CA_FILE"))?;
+    if ca.is_empty() || ca.len() > 64 * 1024 {
+        return Err(ConfigError::InvalidSecretFile(
+            "SOYUZ_FLEET_FIXTURE_CA_FILE",
+        ));
+    }
+    Ok(ca)
+}
+
 fn read_secret(
     values: &HashMap<String, String>,
     file_key: &'static str,
@@ -969,6 +1070,8 @@ mod tests {
             Duration::from_secs(60)
         );
         assert!(!default.testacoda_pilot_enabled);
+        assert!(!default.managed_fleet_synthetic_fixture_enabled);
+        assert!(default.managed_fleet_fixture_ca_file.is_none());
 
         let configured = AppConfig::from_pairs([(
             "CLOUDFLARE_QUEUE_VISIBILITY_TIMEOUT_MS".to_owned(),
@@ -1087,6 +1190,81 @@ mod tests {
             ),
         ]);
         assert!(AppConfig::from_pairs(queue).is_err());
+    }
+
+    #[cfg(not(feature = "managed-fleet-qualification"))]
+    #[test]
+    fn managed_fleet_fixture_switch_is_rejected_by_normal_builds() {
+        assert!(matches!(
+            AppConfig::from_pairs([(
+                "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE".to_owned(),
+                "true".to_owned(),
+            )]),
+            Err(ConfigError::InvalidValue(
+                "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE"
+            ))
+        ));
+    }
+
+    #[cfg(feature = "managed-fleet-qualification")]
+    #[test]
+    fn managed_fleet_fixture_is_explicit_and_requires_managed_identity_and_scoped_ca() {
+        let base = [
+            (
+                "RUSTY_FOSSIL_MANAGED_FLEET_ENABLED".to_owned(),
+                "true".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE".to_owned(),
+                "true".to_owned(),
+            ),
+            (
+                "SOYUZ_API_ORIGIN".to_owned(),
+                "https://soyuz-fixture.example.test".to_owned(),
+            ),
+            ("SOYUZ_WORKER_ID".to_owned(), "node_lab_1".to_owned()),
+            (
+                "SOYUZ_FLEET_IDENTITY_FILE".to_owned(),
+                "/var/lib/rusty-fossil/fleet/node_lab_1-1.pk8".to_owned(),
+            ),
+            ("SOYUZ_FLEET_GENERATION".to_owned(), "1".to_owned()),
+            (
+                "SOYUZ_FLEET_FIXTURE_CA_FILE".to_owned(),
+                "/run/rusty-fossil-fixture/ca.pem".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_SOCKET".to_owned(),
+                "/run/rusty-fossil/supervisor.sock".to_owned(),
+            ),
+            (
+                "RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE".to_owned(),
+                "/run/secrets/fossil_supervisor_ipc_token".to_owned(),
+            ),
+        ];
+        let configured = AppConfig::from_pairs(base.clone()).unwrap();
+        assert!(configured.managed_fleet_enabled);
+        assert!(configured.managed_fleet_synthetic_fixture_enabled);
+        assert_eq!(
+            configured.managed_fleet_fixture_ca_file.as_deref(),
+            Some(std::path::Path::new("/run/rusty-fossil-fixture/ca.pem"))
+        );
+        assert!(configured.cloudflare_queue_config().unwrap().is_none());
+
+        let without_managed_identity = AppConfig::from_pairs([(
+            "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE".to_owned(),
+            "true".to_owned(),
+        )]);
+        assert!(without_managed_identity.is_err());
+
+        let without_ca = base
+            .iter()
+            .filter(|(key, _)| key != "SOYUZ_FLEET_FIXTURE_CA_FILE")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            AppConfig::from_pairs(without_ca),
+            Err(ConfigError::MissingRequiredConfiguration(_))
+        ));
     }
 
     #[test]

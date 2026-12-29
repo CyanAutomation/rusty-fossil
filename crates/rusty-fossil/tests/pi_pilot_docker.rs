@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 mod support;
 
+use async_trait::async_trait;
 use base64::Engine;
 use bollard::errors::Error as BollardError;
 use bollard::query_parameters::InspectContainerOptions;
@@ -16,8 +17,9 @@ use fossil_core::queue::{
 use fossil_gateway::GatewayTokenSigner;
 use fossil_queue::QueueDisposition;
 use fossil_soyuz::{
+    FleetAssignment, FleetAssignmentScope, ManagedFleetAssignmentApi, ManagedFleetClaimResponse,
     OperationalEvent, OperationalEventType, PublicationIntentRequest, PublicationMode, SoyuzApi,
-    SoyuzClient, SoyuzClientConfig, StartedRequest, WorkerClaimRequest,
+    SoyuzClient, SoyuzClientConfig, SoyuzClientError, StartedRequest, WorkerClaimRequest,
 };
 use fossil_storage::{ContainerLaunchState, SqliteStore};
 use fossil_supervisor::publication_handoff::handoff_validated_testacoda_pr;
@@ -31,12 +33,14 @@ use fossil_workspace::{
 };
 use ring::digest::{SHA256, digest};
 use rusty_fossil::coordinator::AuthorizationCoordinator;
+use rusty_fossil::managed_fleet::ManagedFleetRuntime;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -190,6 +194,90 @@ console.log(JSON.stringify({ exhausted: request.status, recordedRequests: cost.r
 struct IpcService {
     shutdown: watch::Sender<bool>,
     task: JoinHandle<Result<(), fossil_supervisor::SupervisorIpcError>>,
+}
+
+struct ManagedPiFixtureApi {
+    simulator: support::soyuz_simulator::SoyuzSimulator,
+    soyuz: SoyuzClient,
+    envelope: fossil_core::queue::QueueEnvelope,
+    worker_id: WorkerId,
+    assignment: tokio::sync::Mutex<Option<FleetAssignment>>,
+    calls: AtomicUsize,
+    request_ids: StdMutex<Vec<uuid::Uuid>>,
+}
+
+#[async_trait]
+impl ManagedFleetAssignmentApi for ManagedPiFixtureApi {
+    async fn claim_assignment(
+        &self,
+        request_id: uuid::Uuid,
+    ) -> Result<ManagedFleetClaimResponse, SoyuzClientError> {
+        self.request_ids.lock().unwrap().push(request_id);
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut assignment = self.assignment.lock().await;
+        if assignment.is_none() {
+            let claim_callback_id = ClaimCallbackId::new();
+            self.soyuz
+                .claim(WorkerClaimRequest {
+                    run_id: self.envelope.run_id,
+                    callback_id: claim_callback_id,
+                    worker_id: self.worker_id.clone(),
+                    lease_seconds: Some(120),
+                })
+                .await?;
+            let canonical = self
+                .simulator
+                .snapshot(self.envelope.run_id)
+                .await
+                .map_err(|_| SoyuzClientError::Protocol)?;
+            let claim_callback_id = canonical
+                .claim_callback_id
+                .as_deref()
+                .map(ClaimCallbackId::parse)
+                .transpose()
+                .map_err(|_| SoyuzClientError::Protocol)?
+                .ok_or(SoyuzClientError::Protocol)?;
+            let claim_expires_at = canonical
+                .claim_expires_at
+                .as_deref()
+                .ok_or(SoyuzClientError::Protocol)?
+                .to_owned();
+            *assignment = Some(FleetAssignment {
+                run_id: self.envelope.run_id,
+                contract_version: fossil_core::contract::ContractVersion::V1,
+                created_at: self.envelope.created_at.clone(),
+                correlation_id: self.envelope.correlation_id.clone(),
+                request_id: self.envelope.request_id.clone(),
+                request_hash: FleetAssignment::canonical_request_hash(&self.envelope.request)?,
+                claim_callback_id,
+                claim_expires_at,
+                scope: FleetAssignmentScope {
+                    repo_url: self.envelope.request.repo_url.clone(),
+                    git_ref: self.envelope.request.git_ref.clone(),
+                    task_mode: self.envelope.request.task_mode.clone(),
+                    publish_mode: self.envelope.request.publish_mode.clone(),
+                },
+                request: self.envelope.request.clone(),
+            });
+            // The local lifecycle fake records the reservation but drops the first
+            // response. The durable runtime must retry the same logical request ID.
+            return Err(SoyuzClientError::Timeout);
+        }
+        if attempt > 1 {
+            return Ok(ManagedFleetClaimResponse {
+                assignment: None,
+                retry_after: Some(Duration::from_secs(300)),
+            });
+        }
+        Ok(ManagedFleetClaimResponse {
+            assignment: assignment.clone(),
+            retry_after: None,
+        })
+    }
+
+    async fn managed_heartbeat(&self, _active: u16) -> Result<String, SoyuzClientError> {
+        Ok("enabled".to_owned())
+    }
 }
 
 impl IpcService {
@@ -1075,6 +1163,108 @@ async fn approved_pi_fixture_edit_is_validated_and_cleaned_up_with_publication_o
 
     let docker = docker(&harness.docker_socket).await;
     assert_container_absent(&docker, &launch.container_name).await;
+    harness.cleanup_workspace(&launch).await;
+    harness.stop_ipc().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, the pinned Pi image, and the local mock-inference broker stack"]
+async fn managed_fleet_runtime_runs_the_bounded_fixture_once_after_a_lost_claim_reply() {
+    let mut harness = Harness::new_without_publication().await;
+    harness
+        .simulator
+        .fail_after_commit_once(harness.run_id, "completed")
+        .await;
+    let envelope = harness.message.decode_envelope().unwrap();
+    let api = Arc::new(ManagedPiFixtureApi {
+        simulator: harness.simulator.clone(),
+        soyuz: harness.soyuz_client.clone(),
+        envelope,
+        worker_id: harness.worker_id.clone(),
+        assignment: tokio::sync::Mutex::new(None),
+        calls: AtomicUsize::new(0),
+        request_ids: StdMutex::new(Vec::new()),
+    });
+    let coordinator = Arc::new(
+        AuthorizationCoordinator::new(
+            Arc::new(harness.soyuz_client.clone()),
+            harness.store.clone(),
+            harness.worker_id.clone(),
+        )
+        .with_managed_fleet_synthetic_fixture_for_test()
+        .with_supervisor_client(SupervisorIpcClient::new(&harness.socket_path, IPC_TOKEN).unwrap()),
+    );
+    harness.coordinator = Arc::clone(&coordinator);
+    let runtime = ManagedFleetRuntime::new(
+        harness.worker_id.clone(),
+        api.clone(),
+        Arc::clone(&coordinator),
+        harness.store.clone(),
+        Duration::from_secs(15),
+    );
+    let (shutdown, receiver) = watch::channel(false);
+    let runtime_task = tokio::spawn(runtime.run(receiver));
+
+    let launch = harness
+        .wait_for_state(ContainerLaunchState::CleanupCompleted)
+        .await;
+    assert_eq!(launch.outcome_class.as_deref(), Some("pi_completed"));
+    assert_eq!(launch.resolved_commit.as_deref(), Some(FIXTURE_COMMIT));
+    assert_eq!(
+        launch.repository_url.as_deref(),
+        Some(TEST_PI_FIXTURE_REPOSITORY_URL)
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while harness.store.pending_callbacks().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("trusted worker completion reached the durable callback outbox");
+
+    let first_replay = coordinator.replay_pending_callbacks(100).await;
+    assert_eq!(
+        first_replay.retried, 1,
+        "lost completion reply stays durable"
+    );
+    let second_replay = coordinator.replay_pending_callbacks(100).await;
+    assert_eq!(second_replay.delivered, 1);
+    let canonical = harness.simulator.snapshot(harness.run_id).await.unwrap();
+    assert_eq!(canonical.status, SoyuzRunStatus::Completed);
+    assert_eq!(canonical.callback_count("completed"), 1);
+    assert_eq!(canonical.publication_evidence_count, 0);
+    assert_eq!(canonical.eligible_publication_intent_count(), 0);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while api.request_ids.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the runtime moved to an empty bounded retry after completing the fixture");
+    let request_ids = api.request_ids.lock().unwrap().clone();
+    assert_eq!(
+        request_ids[0], request_ids[1],
+        "lost reply reuses the durable request ID"
+    );
+    assert_ne!(
+        request_ids[1], request_ids[2],
+        "a later empty claim uses a new ID"
+    );
+    assert_eq!(api.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(harness.store.run_count().unwrap(), 1);
+    assert_eq!(
+        harness
+            .store
+            .execution_descriptor(harness.run_id)
+            .unwrap()
+            .unwrap()
+            .workload_kind,
+        fossil_storage::WorkloadKind::PiCodingV1
+    );
+
+    let _ = shutdown.send(true);
+    runtime_task.await.unwrap();
     harness.cleanup_workspace(&launch).await;
     harness.stop_ipc().await;
 }

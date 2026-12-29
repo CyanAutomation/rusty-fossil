@@ -324,6 +324,38 @@ impl Identity {
     }
 }
 impl SoyuzClient {
+    /// Trust one explicitly supplied fixture CA for managed-fleet qualification.
+    /// The resulting client is bound to this validated Soyuz origin, does not
+    /// follow redirects, and is unavailable in normal builds.
+    #[cfg(feature = "managed-fleet-qualification")]
+    pub fn signed_with_fixture_ca(
+        origin: url::Url,
+        identity: Identity,
+        ca_pem: &[u8],
+        request_timeout: Duration,
+    ) -> Result<Self, Error> {
+        validate_fixture_origin(&origin)?;
+        if !(Duration::from_millis(100)..=Duration::from_secs(300)).contains(&request_timeout)
+            || ca_pem.is_empty()
+            || ca_pem.len() > 64 * 1024
+        {
+            return Err(Error::InvalidConfiguration);
+        }
+        let ca = reqwest::Certificate::from_pem(ca_pem).map_err(|_| Error::InvalidConfiguration)?;
+        Ok(Self {
+            origin,
+            client: reqwest::Client::builder()
+                .https_only(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .add_root_certificate(ca)
+                .timeout(request_timeout)
+                .build()
+                .map_err(|_| Error::InvalidConfiguration)?,
+            auth: Auth::Fleet(std::sync::Arc::new(identity)),
+        })
+    }
+
     /// Trust a harness CA exclusively for loopback HTTPS conformance tests.
     #[cfg(feature = "conformance-test")]
     pub fn signed_for_local_conformance(
@@ -557,6 +589,18 @@ pub fn validate_origin(origin: &url::Url) -> Result<(), Error> {
         || origin.password().is_some()
         || origin.query().is_some()
         || origin.fragment().is_some()
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "managed-fleet-qualification")]
+fn validate_fixture_origin(origin: &url::Url) -> Result<(), Error> {
+    validate_origin(origin)?;
+    if !origin
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("localhost") || host.ends_with(".test"))
     {
         return Err(Error::InvalidConfiguration);
     }
@@ -945,6 +989,30 @@ mod tests {
                 SoyuzClient::signed_with_timeout(origin.clone(), identity(), timeout),
                 Err(Error::InvalidConfiguration)
             ));
+        }
+    }
+
+    #[cfg(feature = "managed-fleet-qualification")]
+    #[test]
+    fn fixture_ca_override_accepts_only_reserved_fixture_origins() {
+        for raw in ["https://soyuz-fixture.test", "https://localhost:9443"] {
+            assert!(
+                validate_fixture_origin(&url::Url::parse(raw).unwrap()).is_ok(),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "https://soyuz.example",
+            "https://127.0.0.1:9443",
+            "https://soyuz-fixture.test.example",
+        ] {
+            assert!(
+                matches!(
+                    validate_fixture_origin(&url::Url::parse(raw).unwrap()),
+                    Err(Error::InvalidConfiguration)
+                ),
+                "{raw}"
+            );
         }
     }
 

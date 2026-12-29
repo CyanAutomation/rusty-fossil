@@ -43,6 +43,9 @@ enum Command {
         directory: PathBuf,
         #[arg(long, default_value_t = 1)]
         generation: u32,
+        #[cfg(feature = "managed-fleet-qualification")]
+        #[arg(long)]
+        fixture_ca_file: Option<PathBuf>,
     },
     /// Stage the next identity and request operator rotation approval without starting a worker.
     StageRotation {
@@ -55,6 +58,9 @@ enum Command {
         directory: PathBuf,
         #[arg(long)]
         current_generation: u32,
+        #[cfg(feature = "managed-fleet-qualification")]
+        #[arg(long)]
+        fixture_ca_file: Option<PathBuf>,
     },
 }
 
@@ -67,6 +73,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             worker_id,
             directory,
             generation,
+            #[cfg(feature = "managed-fleet-qualification")]
+            fixture_ca_file,
         }) => {
             if origin.scheme() != "https" {
                 return Err("HTTPS required".into());
@@ -84,7 +92,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Compare this public key in Soyuz Fleet before approval: {}",
                 identity.public_key()
             );
-            let client = fossil_soyuz::SoyuzClient::signed(origin, identity)?;
+            let client = signed_cli_client(
+                origin,
+                identity,
+                #[cfg(feature = "managed-fleet-qualification")]
+                fixture_ca_file,
+            )?;
             println!("Enrollment state: {}", client.enroll().await?);
             return Ok(());
         }
@@ -93,6 +106,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             worker_id,
             directory,
             current_generation,
+            #[cfg(feature = "managed-fleet-qualification")]
+            fixture_ca_file,
         }) => {
             fossil_soyuz::fleet::validate_origin(&origin)?;
             let next_generation = current_generation
@@ -116,7 +131,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Staged generation {next_generation} fingerprint: {}",
                 staged.fingerprint()
             );
-            let client = fossil_soyuz::SoyuzClient::signed(origin, staged)?;
+            let client = signed_cli_client(
+                origin,
+                staged,
+                #[cfg(feature = "managed-fleet-qualification")]
+                fixture_ca_file,
+            )?;
             let receipt = client.request_rotation().await?;
             println!(
                 "Rotation proof pending operator approval until {}",
@@ -157,6 +177,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let (Some(soyuz), Some(worker_id)) = (soyuz, worker_id) {
         let mut coordinator =
             AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id.clone());
+        #[cfg(feature = "managed-fleet-qualification")]
+        if config.managed_fleet_synthetic_fixture_enabled {
+            coordinator = coordinator.with_managed_fleet_synthetic_fixture_for_test();
+        }
         if config.testacoda_pr_v4_enabled {
             coordinator = coordinator.with_testacoda_pr_v4(
                 config
@@ -315,4 +339,49 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+#[cfg(feature = "managed-fleet-qualification")]
+fn signed_cli_client(
+    origin: url::Url,
+    identity: fossil_soyuz::fleet::Identity,
+    fixture_ca_file: Option<PathBuf>,
+) -> Result<fossil_soyuz::SoyuzClient, Box<dyn std::error::Error>> {
+    let Some(path) = fixture_ca_file else {
+        return Ok(fossil_soyuz::SoyuzClient::signed(origin, identity)?);
+    };
+    if !path.is_absolute() {
+        return Err("--fixture-ca-file must be an absolute path".into());
+    }
+    let ca_pem = read_fixture_ca_file(&path)?;
+    Ok(fossil_soyuz::SoyuzClient::signed_with_fixture_ca(
+        origin,
+        identity,
+        &ca_pem,
+        std::time::Duration::from_secs(15),
+    )?)
+}
+
+#[cfg(not(feature = "managed-fleet-qualification"))]
+fn signed_cli_client(
+    origin: url::Url,
+    identity: fossil_soyuz::fleet::Identity,
+) -> Result<fossil_soyuz::SoyuzClient, Box<dyn std::error::Error>> {
+    Ok(fossil_soyuz::SoyuzClient::signed(origin, identity)?)
+}
+
+#[cfg(feature = "managed-fleet-qualification")]
+fn read_fixture_ca_file(path: &std::path::Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.permissions().mode() & 0o022 != 0
+        || metadata.len() == 0
+        || metadata.len() > 64 * 1024
+    {
+        return Err("fixture CA must be a regular, bounded, non-writable file".into());
+    }
+    Ok(std::fs::read(path)?)
 }

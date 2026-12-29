@@ -176,6 +176,8 @@ pub struct AuthorizationCoordinator {
     decision_service: Option<Arc<dyn DecisionService>>,
     supervisor_client: Option<SupervisorIpcClient>,
     workload_kind: WorkloadKind,
+    #[cfg(feature = "test-support")]
+    managed_fleet_synthetic_fixture_enabled: bool,
     testacoda_pilot_enabled: bool,
     testacoda_pr_enabled: bool,
     testacoda_pr_v2_enabled: bool,
@@ -201,6 +203,8 @@ impl AuthorizationCoordinator {
             decision_service: None,
             supervisor_client: None,
             workload_kind: WorkloadKind::PiCodingV1,
+            #[cfg(feature = "test-support")]
+            managed_fleet_synthetic_fixture_enabled: false,
             testacoda_pilot_enabled: false,
             testacoda_pr_enabled: false,
             testacoda_pr_v2_enabled: false,
@@ -250,6 +254,21 @@ impl AuthorizationCoordinator {
         self.workload_kind = WorkloadKind::PiCodingV1;
         self.pi_fixture_pilot_repository_url = Some(repository_url.into());
         self.pi_fixture_pilot_prompt = Some(task_prompt.into());
+        self.pi_fixture_pilot_publish_mode = Some(PublishMode::None);
+        self
+    }
+
+    /// Enables only the fixed local Pi fixture for signed managed assignments.
+    /// The fixture has publication disabled and is compiled only in
+    /// test-support qualification builds.
+    #[cfg(feature = "test-support")]
+    pub fn with_managed_fleet_synthetic_fixture_for_test(mut self) -> Self {
+        self.workload_kind = WorkloadKind::PiCodingV1;
+        self.managed_fleet_synthetic_fixture_enabled = true;
+        self.pi_fixture_pilot_repository_url =
+            Some(fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL.to_owned());
+        self.pi_fixture_pilot_prompt =
+            Some(fossil_workspace::TEST_PI_FIXTURE_TASK_PROMPT.to_owned());
         self.pi_fixture_pilot_publish_mode = Some(PublishMode::None);
         self
     }
@@ -752,6 +771,19 @@ impl AuthorizationCoordinator {
         if envelope.is_expired_at(current_time) {
             let _ = self.store.purge_expired_records(current_time);
             return ProcessDecision::acknowledge("envelope_expired");
+        }
+        #[cfg(feature = "test-support")]
+        if self.managed_fleet_synthetic_fixture_enabled
+            && (source != EnvelopeSource::ManagedAssignment
+                || managed_assignment.is_none()
+                || !test_pilot_request_matches(
+                    &envelope.request,
+                    fossil_workspace::TEST_PI_FIXTURE_REPOSITORY_URL,
+                    fossil_workspace::TEST_PI_FIXTURE_TASK_PROMPT,
+                    &PublishMode::None,
+                ))
+        {
+            return ProcessDecision::acknowledge("managed_fleet_fixture_scope_mismatch");
         }
         if self.testacoda_pr_enabled
             && !fossil_workspace::testacoda_pr_request_matches(&envelope.request)

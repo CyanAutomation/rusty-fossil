@@ -419,6 +419,63 @@ async fn held_assigned_outbox_survives_restart_without_claim_or_launch() {
 }
 
 #[tokio::test]
+#[cfg(feature = "managed-fleet-qualification")]
+async fn managed_fixture_rejects_non_fixture_assignment_before_claim_or_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let worker_id = WorkerId::parse("fleet_fixture_node").unwrap();
+    let store = SqliteStore::open(directory.path().join("state.sqlite3")).unwrap();
+    let envelope = fresh_envelope();
+    let run_id = envelope.run_id;
+    let simulator = SoyuzSimulator::start(SOYUZ_TOKEN).await.unwrap();
+    simulator
+        .seed_queued_run_with_request(run_id, "managed-fixture-denied", envelope.request.clone())
+        .await;
+    let soyuz = SoyuzClient::new(
+        SoyuzClientConfig::new(
+            Url::parse(&simulator.uri()).unwrap(),
+            SecretString::from(SOYUZ_TOKEN),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let assignment = FleetAssignment {
+        run_id,
+        contract_version: ContractVersion::V1,
+        created_at: envelope.created_at.clone(),
+        correlation_id: envelope.correlation_id.clone(),
+        request_id: envelope.request_id.clone(),
+        request_hash: FleetAssignment::canonical_request_hash(&envelope.request).unwrap(),
+        claim_callback_id: ClaimCallbackId::new(),
+        claim_expires_at: (OffsetDateTime::now_utc() + time::Duration::minutes(2))
+            .format(&Rfc3339)
+            .unwrap(),
+        scope: FleetAssignmentScope {
+            repo_url: envelope.request.repo_url.clone(),
+            git_ref: envelope.request.git_ref.clone(),
+            task_mode: envelope.request.task_mode.clone(),
+            publish_mode: envelope.request.publish_mode.clone(),
+        },
+        request: envelope.request,
+    }
+    .into_queue_envelope()
+    .unwrap();
+    let coordinator = AuthorizationCoordinator::new(Arc::new(soyuz), store.clone(), worker_id)
+        .with_managed_fleet_synthetic_fixture_for_test();
+
+    assert_eq!(
+        coordinator.process_managed_assignment(assignment).await,
+        fossil_queue::QueueDisposition::Acknowledge
+    );
+    let canonical = simulator.snapshot(run_id).await.unwrap();
+    assert_eq!(canonical.status, SoyuzRunStatus::Queued);
+    assert_eq!(canonical.request_count("claim"), 0);
+    assert_eq!(canonical.request_count("started"), 0);
+    assert_eq!(store.run_count().unwrap(), 0);
+    assert!(store.container_launch(run_id).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn two_independent_nodes_race_for_one_assignment_and_only_winner_starts() {
     let directory = tempfile::tempdir().unwrap();
     let node_a = WorkerId::parse("fleet_node_a").unwrap();

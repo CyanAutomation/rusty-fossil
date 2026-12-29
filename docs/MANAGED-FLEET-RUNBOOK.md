@@ -122,4 +122,14 @@ Migration from local SQLite schema v8 through v9 to v10 runs automatically at st
 
 The Rust tests use signed-request v1 golden vectors plus a local bearer-authenticated Soyuz lifecycle simulator and in-process managed-assignment fakes. They cover assignment body/hash validation, stable request IDs after lost replies and restart, two independent identities and state stores, race/replay protection, held-state restart behavior, bounded persistence retry backoff, and no second claim or `/started` callback. The separate signed conformance harness runs the Rust client against the pinned actual Soyuz Worker over loopback HTTPS with local D1 and Queue bindings. It exercises the signed API contract, including rotation and expiry. Neither suite proves a deployed server, Cloudflare Queue, live inference, Docker worker launch or physical hosts.
 
+The feature-gated, default-off Pi fixture path and its trust setup are
+documented in [managed-fleet fixture qualification](../qualification/managed-fleet-fixture/README.md).
+Its Docker integration uses the real managed runtime, coordinator, supervisor
+components, and pinned Pi worker with a local assignment adapter. The adapter
+does not prove the signed HTTP route, and the test constructs the supervisor
+IPC service in-process instead of starting `fossil-supervisord`. Do not use
+the current v1.0.13 digest with the feature; its runtime image was published
+before this source change. Physical host execution requires a separately
+reviewed follow-up runtime/worker release and new exact pins.
+
 After a separate approval, use an isolated nonproduction Soyuz environment and follow the two-host steps in [Fleet qualification](FLEET-QUALIFICATION.md). Before any install, verify current Rust/Soyuz source SHAs, new signed runtime and worker release digests, architecture, UTC clock synchronization, key approval and generation rotation. Exercise pause, drain, revoke, stale generation, expiry, restart, cancellation, uncertain `/started`, and no-duplicate-launch behavior with a bounded synthetic task. Capture only redacted identifiers and state transitions. Do not use production Queue, credentials, inference, publication, or repository writes in that qualification.

@@ -46,6 +46,11 @@ outcomes=()
 worker_image_id=unavailable
 gateway_image_id=unavailable
 mock_image_id=unavailable
+test_features=test-support
+if [[ "${PI_PILOT_TEST_CASE:-all}" == all ||
+      "${PI_PILOT_TEST_CASE:-}" == managed_fleet_runtime_runs_the_bounded_fixture_once_after_a_lost_claim_reply ]]; then
+  test_features=managed-fleet-qualification
+fi
 
 docker_socket_default="${HOME}/.docker/run/docker.sock"
 if [[ -S /var/run/docker.sock ]]; then
@@ -285,7 +290,7 @@ docker run --rm "${worker_platform_args[@]}" \
   --entrypoint git "$worker_image_ref" --version
 
 if [[ "${PI_PILOT_TEST_CASE:-all}" == all ]]; then
-  if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker --locked -- --nocapture; then
+  if "$CARGO_BIN" test -p rusty-fossil --features "$test_features" --test pi_pilot_docker --locked -- --nocapture; then
     outcomes+=("Local fixture contract and publication-intent simulator tests: PASS")
   else
     code=$?
@@ -315,6 +320,14 @@ elif [[ "${PI_PILOT_TEST_CASE}" == pi_fixture_coordinator_reconstruction_and_dup
   else
     code=$?
     outcomes+=("Coordinator reconstruction and duplicate publication-off test binary compiled: FAIL")
+    exit "$code"
+  fi
+elif [[ "${PI_PILOT_TEST_CASE}" == managed_fleet_runtime_runs_the_bounded_fixture_once_after_a_lost_claim_reply ]]; then
+  if "$CARGO_BIN" test -p rusty-fossil --features "$test_features" --test pi_pilot_docker --locked --no-run; then
+    outcomes+=("Managed-fleet fixture test binary compiled: PASS")
+  else
+    code=$?
+    outcomes+=("Managed-fleet fixture test binary compiled: FAIL")
     exit "$code"
   fi
 else
@@ -355,7 +368,7 @@ run_case() {
   export FOSSIL_PI_PILOT_AUTH_TOKEN_FILE="$secret_dir/auth-token"
   # The worker reads staged prompts as an unprivileged UID. Keep the fixture
   # secrets private while giving read-only prompt files their intended mode.
-  if (umask 022; "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker "$test_name" -- --ignored --nocapture); then
+  if (umask 022; "$CARGO_BIN" test -p rusty-fossil --features "$test_features" --test pi_pilot_docker "$test_name" -- --ignored --nocapture); then
     outcomes+=("\`${outcome}\`: PASS")
   else
     local code=$?
@@ -371,6 +384,7 @@ if [[ "${PI_PILOT_TEST_CASE:-all}" == all ]]; then
   run_case broker_outage_fails_closed_and_cleans_up write 32
   run_case fixture_budget_exhaustion_fails_closed_and_cleans_up write 1
   run_case pi_fixture_coordinator_reconstruction_and_duplicate_complete_once_with_publication_off write 32
+  run_case managed_fleet_runtime_runs_the_bounded_fixture_once_after_a_lost_claim_reply write 32
 elif [[ "${PI_PILOT_TEST_CASE}" == testacoda_readme_link_is_validated_with_publication_off ]]; then
   run_case approved_testacoda_readme_link_is_validated_with_publication_off write 32
 elif [[ "${PI_PILOT_TEST_CASE}" == pi_fixture_coordinator_reconstruction_and_duplicate_complete_once_with_publication_off ]]; then
@@ -379,7 +393,7 @@ else
   run_case "$PI_PILOT_TEST_CASE" write 32
 fi
 
-if "$CARGO_BIN" test -p rusty-fossil --features test-support --test pi_pilot_docker denied_authorisation_never_claims_or_launches -- --nocapture; then
+if "$CARGO_BIN" test -p rusty-fossil --features "$test_features" --test pi_pilot_docker denied_authorisation_never_claims_or_launches -- --nocapture; then
   outcomes+=("\`denied_authorisation_never_claims_or_launches\`: PASS")
 else
   code=$?
