@@ -2,11 +2,41 @@
 
 This is Cloud preparation for a new test-only runtime path. It creates no
 remote resource and does not authorize enrollment or host execution. The
-existing v1.0.13 runtime and Pi worker digest pair, release archive, installer,
-and manifest remain unchanged. The v1.0.13 runtime does not contain this
+existing v1.0.13 runtime and Pi worker digest pair, release archive, and
+manifest remain unchanged. The v1.0.13 runtime does not contain this
 feature. A separately reviewed feature-enabled runtime publication and signed
 release pin are required before physical qualification. The existing trusted
 Pi worker pin is retained and must pass the platform-manifest check below.
+
+## Signed candidate preparation
+
+The [v1.0.14 publisher](../../.github/workflows/publish-v1014-candidate.yml)
+is manual and defaults to no publication. After review and merge, a separately
+approved dispatch must name the exact current main commit and a successful
+Rust CI push run for that commit. The source replay test checks two repetitions
+of each crash checkpoint and records typed Retry reasons if one occurs.
+Successful source CI does not establish released-image or physical proof.
+
+The publisher builds the qualification Dockerfile on native AMD64 and ARM64
+runners, checks the feature guards and embedded worker pin on the exact
+registry children, verifies the combined index, and signs the index and
+installer, manifest, and archive. It uses the prerelease tag
+`managed-fleet-v1.0.14` so the ordinary `v*` image publisher is not
+triggered. The archive starts with intake paused and execution disabled.
+Inspect any partial publication before authorizing a new attempt.
+
+The packaging tests use synthetic digests in temporary directories only. No
+signed candidate or registry digests exist until the approved workflow
+completes and its attestations are independently verified. Retain the pinned
+worker index and its native child manifests shown below.
+
+Qualify Rurilab first after separate provisioning and execution approvals.
+Recheck both hosts before their windows, including address-pool headroom.
+Use a separately reviewed private HTTPS fixture configuration with the CA
+scoped to controller and supervisor. Keep publication off and use one slot
+per node with a global maximum of two. Agentlab and the final two-node proof
+require their own approvals. Preserve state during v10-safe paused rollback
+and obtain scoped cleanup approval.
 
 ## Managed-fleet candidate build and pins
 
