@@ -4,8 +4,66 @@ This is Cloud preparation for a new test-only runtime path. It creates no
 remote resource and does not authorize enrollment or host execution. The
 existing v1.0.13 runtime and Pi worker digest pair, release archive, installer,
 and manifest remain unchanged. The v1.0.13 runtime does not contain this
-feature; a reviewed follow-up release and fresh compatible image pins are
-required before physical qualification.
+feature. A separately reviewed feature-enabled runtime publication and signed
+release pin are required before physical qualification. The existing trusted
+Pi worker pin is retained and must pass the platform-manifest check below.
+
+## Managed-fleet candidate build and pins
+
+[`Dockerfile.managed-fleet-qualification`](../../Dockerfile.managed-fleet-qualification)
+is the separate build path. It compiles `rusty-fossil` and
+`fossil-supervisord` with the non-default `managed-fleet-qualification` Cargo
+feature. The ordinary `Dockerfile` remains feature-off. This path does not
+change the v1.0.13 Compose bundle, bootstrap manifest, release workflow, or
+published image.
+
+The PR-only
+[`managed-fleet-qualification-image` workflow](../../.github/workflows/managed-fleet-qualification-image.yml)
+builds on native AMD64 and ARM64 runners with `push: false`. It verifies the
+controller-only `--fixture-ca-file` option, checks that the supervisor reaches
+the managed-fixture guard without identity material, and verifies the exact
+child manifest for the embedded worker index. It exports each runtime as a
+short-lived GitHub Actions OCI artifact and reports both the OCI image-manifest
+digest and the archive SHA-256. These are workflow-run artifacts, not registry
+references, signatures, or installable release pins.
+
+The worker pairing used by this source remains the immutable, already reviewed
+index and its platform manifests:
+
+| Artifact | Immutable identity | Compatibility evidence |
+| --- | --- | --- |
+| Pi worker index | `docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597` | Existing compile-time trusted runtime pin and provenance from source `923ebebcd56431d8ab9116fb82149b503727d479` |
+| Pi worker AMD64 | `sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f` | Verified registry child manifest |
+| Pi worker ARM64 | `sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45` | Verified registry child manifest |
+
+The feature-enabled runtime registry index and its AMD64/ARM64 child digests
+remain pending normal reviewed publication. Do not turn a local OCI manifest
+or archive SHA into a registry pin. Do not substitute the newer main worker
+index `sha256:da2ddf5288f9f6db0d7ca67f512882ddea15825399d733efbe31c25b159ddcb1`;
+it is not the source's trusted pin and has not been paired with this runtime.
+
+For a local non-publishing build, run:
+
+```sh
+python3 -m unittest -v qualification/managed-fleet-fixture/test_candidate_build.py
+docker build --platform linux/arm64 \
+  -f Dockerfile.managed-fleet-qualification \
+  -t rusty-fossil-managed-fleet-qualification:local .
+```
+
+Use the workflow's isolated CLI checks to prove the feature is in the
+container. Never copy a local or workflow OCI artifact to Agentlab or Rurilab;
+only a reviewed signed registry release with exact platform pins can be used
+for that window.
+
+Soyuz #201's merged offline acceptance record is pinned at
+`39d6a6b`. It defines the exact README-only Testacoda assignment, typed
+`main` ref, `README.md` allowlist, 1024-byte diff limit, and local fixture
+evidence. It explicitly says a base SHA in the prompt does not prove that a
+runtime checked out that commit, and it does not prove a physical host,
+production Queue, or real publication. Keep those constraints separate from
+the Pi fixture below; do not broaden this fixture into Testacoda or a live
+publication path.
 
 ## Fixed fixture path
 

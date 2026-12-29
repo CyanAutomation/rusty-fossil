@@ -1,0 +1,140 @@
+"""Policy checks for the opt-in managed-fleet qualification image path."""
+
+from pathlib import Path
+import hashlib
+import importlib.util
+import io
+import json
+import tarfile
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+INSPECT_OCI = ROOT / "qualification/managed-fleet-fixture/inspect_oci_archive.py"
+WORKER_REFERENCE = (
+    "docker.io/cyanautomation/rusty-fossil-pi-worker@"
+    "sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597"
+)
+
+
+class CandidateBuildTests(unittest.TestCase):
+    def test_qualification_dockerfile_builds_both_feature_enabled_entrypoints(self):
+        dockerfile = (ROOT / "Dockerfile.managed-fleet-qualification").read_text()
+        command = " ".join(dockerfile.replace("\\\n", " ").split())
+
+        self.assertIn(
+            "cargo build --locked --release -p rusty-fossil "
+            "--features managed-fleet-qualification --bin rusty-fossil",
+            command,
+        )
+        self.assertIn(
+            "cargo build --locked --release -p fossil-supervisor "
+            "--features managed-fleet-qualification --bin fossil-supervisord",
+            command,
+        )
+        self.assertIn("fossil-gatewayd", command)
+
+    def test_ordinary_runtime_build_stays_default_off(self):
+        dockerfile = (ROOT / "Dockerfile").read_text()
+
+        self.assertNotIn("managed-fleet-qualification", dockerfile)
+        self.assertIn("cargo build --locked --release --workspace", dockerfile)
+
+    def test_qualification_build_uses_the_reviewed_worker_trust_pin(self):
+        pin = (ROOT / "crates/fossil-storage/src/pi-worker-release-image.txt").read_text()
+        notes = (ROOT / "qualification/managed-fleet-fixture/README.md").read_text()
+
+        self.assertEqual(pin.strip(), WORKER_REFERENCE)
+        self.assertIn(
+            "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+            notes,
+        )
+        self.assertIn(
+            "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+            notes,
+        )
+
+    def test_candidate_image_workflow_is_pr_only_and_non_publishing(self):
+        workflow = (
+            ROOT / ".github/workflows/managed-fleet-qualification-image.yml"
+        ).read_text()
+        event_header = workflow.split("permissions:", maxsplit=1)[0]
+
+        self.assertIn("pull_request:", event_header)
+        self.assertNotIn("push:", event_header)
+        self.assertIn("Dockerfile.managed-fleet-qualification", workflow)
+        self.assertIn("linux/amd64", workflow)
+        self.assertIn("linux/arm64", workflow)
+        self.assertIn("push: false", workflow)
+        self.assertIn("type=oci", workflow)
+        self.assertIn(
+            "sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f",
+            workflow,
+        )
+        self.assertIn(
+            "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+            workflow,
+        )
+        self.assertIn("actions/upload-artifact", workflow)
+        self.assertIn("Verify the controller's feature-enabled fixture guard", workflow)
+        self.assertIn("Verify the supervisor reaches the feature-enabled managed guard", workflow)
+        self.assertNotIn("docker/login-action", workflow)
+        self.assertNotIn("push-by-digest", workflow)
+
+    def test_oci_inspector_reports_and_verifies_platform_manifest(self):
+        spec = importlib.util.spec_from_file_location("inspect_oci_archive", INSPECT_OCI)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        config_bytes = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
+        config_digest = hashlib.sha256(config_bytes).hexdigest()
+        manifest_bytes = json.dumps(
+            {
+                "schemaVersion": 2,
+                "config": {
+                    "digest": f"sha256:{config_digest}",
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "size": len(config_bytes),
+                },
+                "layers": [],
+            }
+        ).encode()
+        manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+        index_bytes = json.dumps(
+            {
+                "schemaVersion": 2,
+                "manifests": [
+                    {
+                        "digest": f"sha256:{manifest_digest}",
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "platform": {"architecture": "amd64", "os": "linux"},
+                        "size": len(manifest_bytes),
+                    }
+                ],
+            }
+        ).encode()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            archive_path = Path(temp_dir) / "candidate.oci.tar"
+            with tarfile.open(archive_path, "w") as archive:
+                for name, contents in (
+                    ("index.json", index_bytes),
+                    (f"blobs/sha256/{manifest_digest}", manifest_bytes),
+                    (f"blobs/sha256/{config_digest}", config_bytes),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(contents)
+                    archive.addfile(info, io.BytesIO(contents))
+
+            report = module.inspect_archive(archive_path, "linux/amd64")
+            self.assertEqual(report["manifest"], f"sha256:{manifest_digest}")
+            self.assertEqual(report["platform"], "linux/amd64")
+            self.assertTrue(report["archiveSha256"].startswith("sha256:"))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                module.inspect_archive(archive_path, "linux/arm64")
+
+
+if __name__ == "__main__":
+    unittest.main()

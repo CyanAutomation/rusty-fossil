@@ -1,0 +1,163 @@
+name: Validate managed-fleet qualification image
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build and exercise ${{ matrix.platform }} qualification image
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+            machine: x86_64
+            worker_manifest: sha256:90d5f5c8203a858fdb256c26d61659d71362a07474039865b006ca4015c7b37f
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+            worker_manifest: sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the candidate build contract
+        run: python3 -m unittest -v qualification/managed-fleet-fixture/test_candidate_build.py
+      - name: Verify native runner architecture
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: test "$(uname -m)" = "$EXPECTED_MACHINE"
+      - uses: docker/setup-buildx-action@v4
+      - name: Verify the pinned Pi worker platform manifest
+        shell: bash
+        env:
+          WORKER_REFERENCE: docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597
+          WORKER_ARCH: ${{ matrix.arch }}
+          EXPECTED_MANIFEST: ${{ matrix.worker_manifest }}
+        run: |
+          set -euo pipefail
+          index="$(docker buildx imagetools inspect --raw "$WORKER_REFERENCE")"
+          manifest="$(jq -er --arg arch "$WORKER_ARCH" \
+            '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' \
+            <<<"$index")"
+          test "$manifest" = "$EXPECTED_MANIFEST"
+          printf 'Verified %s worker manifest: %s\n' "$WORKER_ARCH" "$manifest"
+      - name: Build the feature-enabled runtime without publishing
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.managed-fleet-qualification
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          tags: rusty-fossil-managed-fleet-qualification:local
+          cache-from: type=gha,scope=rusty-fossil-managed-fleet-${{ matrix.arch }}
+          sbom: false
+          provenance: false
+      - name: Verify the controller fixture option is compiled in
+        shell: bash
+        run: |
+          set -euo pipefail
+          help="$(docker run --rm --network none --read-only \
+            --entrypoint /usr/local/bin/rusty-fossil \
+            rusty-fossil-managed-fleet-qualification:local enroll --help)"
+          grep -F -- '--fixture-ca-file' <<<"$help"
+      - name: Verify the controller's feature-enabled fixture guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          output="$(docker run --rm --network none --read-only \
+            --env SOYUZ_API_ORIGIN=https://soyuz-fixture.test \
+            --env SOYUZ_WORKER_ID=lab_arm_1 \
+            --env SOYUZ_FLEET_IDENTITY_FILE=/tmp/no-identity.pk8 \
+            --env SOYUZ_FLEET_GENERATION=1 \
+            --env RUSTY_FOSSIL_SUPERVISOR_SOCKET=/tmp/fossil-supervisor.sock \
+            --env RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE=/tmp/no-ipc-token \
+            --env RUSTY_FOSSIL_MANAGED_FLEET_ENABLED=true \
+            --env RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE=true \
+            rusty-fossil-managed-fleet-qualification:local 2>&1)"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo 'Controller unexpectedly started without the fixture CA.' >&2
+            exit 1
+          fi
+          grep -F 'managed-fleet fixture requires SOYUZ_FLEET_FIXTURE_CA_FILE' <<<"$output"
+          if grep -F 'RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE is invalid' <<<"$output"; then
+            echo 'Controller image did not compile the qualification feature.' >&2
+            exit 1
+          fi
+      - name: Verify the supervisor reaches the feature-enabled managed guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          output="$(docker run --rm --network none --read-only \
+            --entrypoint /usr/local/bin/fossil-supervisord \
+            --env FOSSIL_SUPERVISOR_SOCKET=/tmp/fossil-supervisor.sock \
+            --env FOSSIL_SUPERVISOR_STATE_DB=/tmp/fossil-supervisor.sqlite3 \
+            --env FOSSIL_SUPERVISOR_EXECUTION_MODE=synthetic \
+            --env SOYUZ_WORKER_ID=lab_arm_1 \
+            --env SOYUZ_API_ORIGIN=https://soyuz-fixture.test \
+            --env RUSTY_FOSSIL_MANAGED_FLEET_ENABLED=true \
+            --env RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE=true \
+            rusty-fossil-managed-fleet-qualification:local 2>&1)"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo 'Supervisor unexpectedly started without a fixture identity.' >&2
+            exit 1
+          fi
+          grep -F 'missing required configuration SOYUZ_FLEET_IDENTITY_FILE' <<<"$output"
+          if grep -F 'managed-fleet fixture support is not compiled into this binary' <<<"$output"; then
+            echo 'Supervisor image was built without managed-fleet-qualification.' >&2
+            exit 1
+          fi
+      - name: Export the non-published OCI candidate artifact
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.managed-fleet-qualification
+          platforms: ${{ matrix.platform }}
+          push: false
+          outputs: type=oci,dest=/tmp/managed-fleet-qualification-${{ matrix.arch }}.oci.tar
+          cache-from: type=gha,scope=rusty-fossil-managed-fleet-${{ matrix.arch }}
+          sbom: false
+          provenance: false
+      - name: Record the local OCI manifest identity
+        id: oci
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          python3 qualification/managed-fleet-fixture/inspect_oci_archive.py \
+            "/tmp/managed-fleet-qualification-${ARCH}.oci.tar" "$PLATFORM" \
+            | tee /tmp/managed-fleet-qualification-${ARCH}.oci-report.json
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          The feature-enabled runtime built for **${PLATFORM}** and the embedded Pi worker index plus its `${ARCH}` manifest matched the reviewed trust pin.
+
+          This is an unpublished, workflow-run OCI archive. It is not a registry pin or signed release.
+
+          \`\`\`json
+          $(cat "/tmp/managed-fleet-qualification-${ARCH}.oci-report.json")
+          \`\`\`
+          EOF
+      - name: Upload the non-published OCI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: managed-fleet-qualification-oci-${{ matrix.arch }}
+          path: |
+            /tmp/managed-fleet-qualification-${{ matrix.arch }}.oci.tar
+            /tmp/managed-fleet-qualification-${{ matrix.arch }}.oci-report.json
+          if-no-files-found: error
+          retention-days: 7

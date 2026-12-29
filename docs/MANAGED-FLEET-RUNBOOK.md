@@ -131,7 +131,22 @@ components, and pinned Pi worker with a local assignment adapter. The adapter
 does not prove the signed HTTP route, and the test constructs the supervisor
 IPC service in-process instead of starting `fossil-supervisord`. Do not use
 the current v1.0.13 digest with the feature; its runtime image was published
-before this source change. Physical host execution requires a separately
-reviewed follow-up runtime/worker release and new exact pins.
+before this source change. The separate feature-enabled Docker build and
+PR-only OCI validation path is documented with the fixture. It retains the
+existing trusted Pi worker index
+`sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597`
+and its verified AMD64/ARM64 child manifests. The newer main worker index is
+not paired with this runtime. The new feature-enabled runtime still has no
+published registry index or signed release pin; a local OCI artifact is not a
+substitute. Physical host execution requires a separately reviewed,
+feature-enabled runtime publication, exact immutable platform manifests, and
+release/signature verification.
 
-After a separate approval, use an isolated nonproduction Soyuz environment and follow the two-host steps in [Fleet qualification](FLEET-QUALIFICATION.md). Before any install, verify current Rust/Soyuz source SHAs, new signed runtime and worker release digests, architecture, UTC clock synchronization, key approval and generation rotation. Exercise pause, drain, revoke, stale generation, expiry, restart, cancellation, uncertain `/started`, and no-duplicate-launch behavior with a bounded synthetic task. Capture only redacted identifiers and state transitions. Do not use production Queue, credentials, inference, publication, or repository writes in that qualification.
+Soyuz #201's offline acceptance record is at merged source `39d6a6b`. Its
+exact task uses the typed `main` ref, README-only file allowlist, and 1024-byte
+diff bound. Its expected base SHA and README blob are prompt/evidence values;
+the prompt alone is not a checkout fence. Its local D1/Queue/publisher fixtures
+do not prove a deployed service or physical host. Keep that contract evidence
+separate from Rusty Fossil's pinned Pi fixture and from any future publication.
+
+After a separate approval, use an isolated nonproduction Soyuz environment and follow the two-host steps in [Fleet qualification](FLEET-QUALIFICATION.md). Before any install, verify current Rust/Soyuz source SHAs, the feature-enabled runtime's signed registry index and both platform children, the exact trusted Pi worker index and both platform children, architecture, UTC clock synchronization, key approval, and generation rotation. A new worker publication is required only if a reviewed compatibility change updates the worker trust pin. Exercise pause, drain, revoke, stale generation, expiry, restart, cancellation, uncertain `/started`, and no-duplicate-launch behavior with a bounded synthetic task. Capture only redacted identifiers and state transitions. Do not use production Queue, credentials, inference, publication, or repository writes in that qualification.
