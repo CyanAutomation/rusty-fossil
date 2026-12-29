@@ -3361,25 +3361,19 @@ impl SqliteStore {
         now_ms: i64,
         retry_at_ms: i64,
     ) -> Result<u32, StoreError> {
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE callback_outbox
+        let connection = self.lock()?;
+        let attempts = connection
+            .query_row(
+                "UPDATE callback_outbox
              SET attempts = attempts + 1, next_eligible_at_ms = ?3,
                  failure_class = NULL, updated_at_ms = ?2
-             WHERE event_id = ?1 AND delivery_state = 'pending' AND next_eligible_at_ms <= ?2",
-            params![event_id.to_string(), now_ms, retry_at_ms.max(now_ms)],
-        )?;
-        if changed != 1 {
-            return Err(StoreError::CallbackNotEligible);
-        }
-        let attempts = transaction.query_row(
-            "SELECT attempts FROM callback_outbox WHERE event_id = ?1",
-            [event_id.to_string()],
-            |row| row.get(0),
-        )?;
-        transaction.commit()?;
-        Ok(attempts)
+             WHERE event_id = ?1 AND delivery_state = 'pending' AND next_eligible_at_ms <= ?2
+             RETURNING attempts",
+                params![event_id.to_string(), now_ms, retry_at_ms.max(now_ms)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        attempts.ok_or(StoreError::CallbackNotEligible)
     }
 
     pub fn defer_callback(

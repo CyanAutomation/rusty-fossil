@@ -1,5 +1,7 @@
 # Rusty-Fossil
 
+[![Rust CI](https://github.com/CyanAutomation/rusty-fossil/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CyanAutomation/rusty-fossil/actions/workflows/ci.yml) [![Publish Rusty Fossil image](https://github.com/CyanAutomation/rusty-fossil/actions/workflows/publish-rusty-fossil.yml/badge.svg?branch=main)](https://github.com/CyanAutomation/rusty-fossil/actions/workflows/publish-rusty-fossil.yml) [![Publish Pi worker image](https://github.com/CyanAutomation/rusty-fossil/actions/workflows/publish-pi-worker.yml/badge.svg?branch=main)](https://github.com/CyanAutomation/rusty-fossil/actions/workflows/publish-pi-worker.yml) 
+
 Rusty-Fossil is the host-side controller foundation for disposable repository workers. **Soyuz is the only run-control authority**: it accepts submissions, assigns canonical run IDs, owns lifecycle and cancellation state, and publishes Cloudflare Queue messages. Rusty-Fossil has no submission endpoint or local-run fallback.
 
 Phase 2A.1 and 2A-S provide durable recovery, callback replay, observable Queue disposition evidence, and an optional contract-validated Senku advisory client. Phase 2B adds the authenticated supervisor process, durable Docker lifecycle and fixed synthetic worker. Soyuz remains the run authority. New Queue descriptors select `PiCodingV1` through trusted local policy; Queue data cannot select synthetic execution or widen the pilot task.
