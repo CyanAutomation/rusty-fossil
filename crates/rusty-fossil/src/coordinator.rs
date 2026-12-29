@@ -1259,7 +1259,12 @@ impl AuthorizationCoordinator {
                         // This is an idempotent resume request, not permission to
                         // create a replacement. The supervisor reloads its durable
                         // launch identity and fences any uncertain Docker side effect.
-                        if supervisor.launch(run_id).await.is_err() {
+                        if let Err(error) = supervisor.launch(run_id).await {
+                            tracing::warn!(
+                                run_id = %run_id,
+                                error = ?error,
+                                "supervisor rejected durable execution replay"
+                            );
                             return ProcessDecision::retry(
                                 "supervisor_resume_launch_failed",
                                 attempts,
