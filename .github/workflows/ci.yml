@@ -9,6 +9,37 @@ permissions:
   contents: read
 
 jobs:
+  private-fixture:
+    name: Validate private Soyuz fixture without host changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: CyanAutomation/soyuz
+          ref: 39d6a6b989f686f76efd04e839a1687ad1d4c84a
+          path: .fixture-soyuz
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+      - name: Test private routing policy
+        run: |
+          node --test qualification/fleet-conformance/private-route.test.mjs
+          bash -n qualification/fleet-conformance/private-fixture.sh
+          bash -n qualification/fleet-conformance/test-private-fixture.sh
+      - name: Prepare and smoke-test the local fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/rf-private-home"
+          mkdir -p "$HOME/.local/share"
+          bash qualification/fleet-conformance/private-fixture.sh prepare "$GITHUB_WORKSPACE/.fixture-soyuz" 192.168.1.2
+          bash qualification/fleet-conformance/test-private-fixture.sh
+
   msrv:
     name: Check minimum supported Rust version
     runs-on: ubuntu-latest

@@ -1,0 +1,22 @@
+{
+  "name": "rf-fleet-private-local",
+  "main": "src/rf-private-fixture.ts",
+  "compatibility_date": "2026-10-02",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "vars": {
+    "SOYUZ_ENVIRONMENT": "development",
+    "CLIENT_API_TOKEN": "local-fixture-client-token-only",
+    "WORKER_API_TOKEN": "local-fixture-worker-token-only",
+    "RUN_QUEUE_NAME": "rf-fleet-private-local",
+    "FLEET_ASSIGNMENTS_ENABLED": "true",
+    "FLEET_GLOBAL_CONCURRENCY_CAP": "2",
+    "PUBLISHING_ENABLED": "false"
+  },
+  "d1_databases": [{ "binding": "DB", "database_name": "rf-fleet-private-local",
+    "database_id": "00000000000000000000000000000000", "migrations_dir": "migrations" }],
+  "queues": {
+    "producers": [{ "binding": "RUN_QUEUE", "queue": "rf-fleet-private-local" }],
+    "consumers": [{ "queue": "rf-fleet-private-local", "max_batch_size": 10,
+      "max_batch_timeout": 1, "max_retries": 2 }]
+  }
+}

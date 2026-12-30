@@ -1,0 +1,13 @@
+// Copied into a disposable Soyuz checkout. Never deploy this fixture.
+import fixture from "./rf-loopback-fixture";
+import { handlePrivateRequest } from "./rf-private-handler.mjs";
+import type { Env } from "./env";
+
+type FixtureEnv = Env & { RF_FIXTURE_CONTROL: string };
+
+export default {
+  fetch(request: Request, env: FixtureEnv, context: ExecutionContext): Promise<Response> {
+    return handlePrivateRequest(request, env, context, fixture);
+  },
+  queue: fixture.queue,
+};
