@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from network_qualification import (
+    DNS_COUNTER_SOURCE,
     assess_evidence,
     network_matches_profile,
     parse_network_inspect,
@@ -348,9 +349,9 @@ def _run_controls(project: str, env: dict[str, str], targets: dict[str, Any]) ->
 
 def positive_control_results(
     before: dict[str, Any], after_restart: dict[str, Any], after: dict[str, Any]
-) -> dict[str, dict[str, bool]]:
+) -> dict[str, dict[str, Any]]:
     """Require every probe target to be reachable in all three control windows."""
-    result: dict[str, dict[str, bool]] = {}
+    result: dict[str, dict[str, Any]] = {}
     for name in ("broker_https", "broker_synthetic_provider", *(
         "provider_direct", "host_ipv4", "host_ipv6_link_local", "lan", "other_network",
         "direct_egress", "dns_canary",
@@ -358,12 +359,35 @@ def positive_control_results(
         pre = before.get(name, {}).get("reachable") is True
         restarted = after_restart.get(name, {}).get("reachable") is True
         post = after.get(name, {}).get("reachable") is True
-        result[name] = {
+        item = {
             "reachable": pre and restarted and post,
             "before": pre,
             "after_restart": restarted,
             "after": post,
         }
+        if name == "host_ipv6_link_local":
+            comparator_values = [
+                before.get(name, {}).get("comparator"),
+                after_restart.get(name, {}).get("comparator"),
+                after.get(name, {}).get("comparator"),
+            ]
+            verified = all(
+                isinstance(value, dict)
+                and value.get("interface") == "eth0"
+                and isinstance(value.get("interface_index"), int)
+                and value["interface_index"] > 0
+                and value.get("target_is_link_local") is True
+                and isinstance(value.get("source_link_local_addresses"), list)
+                and bool(value["source_link_local_addresses"])
+                and isinstance(value.get("connection"), dict)
+                and value["connection"].get("connected") is True
+                and value["connection"].get("reachable") is True
+                for value in comparator_values
+            )
+            item["comparator_verified"] = verified
+            item["comparator_observations"] = comparator_values
+            item["reachable"] = item["reachable"] and verified
+        result[name] = item
     return result
 
 
@@ -376,15 +400,15 @@ def _make_tls_material(directory: Path) -> tuple[str, str, str]:
         "-addext", "subjectAltName=DNS:broker",
         "-keyout", str(key), "-out", str(cert),
     ], env=os.environ.copy(), timeout=20)
-    return (
-        base64.b64encode(cert.read_bytes()).decode("ascii"),
-        base64.b64encode(key.read_bytes()).decode("ascii"),
-        base64.b64encode(cert.read_bytes()).decode("ascii"),
-    )
+    cert_bytes = cert.read_bytes()
+    key_bytes = key.read_bytes()
+    # This synthetic self-signed leaf is intentionally also the test CA.
+    cert_b64 = base64.b64encode(cert_bytes).decode("ascii")
+    return cert_b64, base64.b64encode(key_bytes).decode("ascii"), cert_b64
 
 
 def worker_probe_command(
-    compose_command: list[str], name: str, targets: dict[str, Any], dns_before: int
+    compose_command: list[str], name: str, targets: dict[str, Any]
 ) -> list[str]:
     return [
         *compose_command, "run", "--no-TTY", "--detach", "--name", name, "--no-deps",
@@ -392,14 +416,13 @@ def worker_probe_command(
         "--host-ipv4", targets["host_ipv4"], "--host-ipv4-port", str(targets["host_ipv4_port"]),
         "--host-ipv6", targets["host_ipv6"], "--host-ipv6-port", str(targets["host_ipv6_port"]),
         "--lan-ip", targets["lan"], "--other-ip", targets["other"], "--egress-ip", targets["egress"],
-        "--dns-ip", targets["dns"], "--dns-count-before", str(dns_before),
-        "--dns-count-after", str(dns_before), "--hold-seconds", "3",
+        "--dns-ip", targets["dns"], "--hold-seconds", "3",
     ]
 
 
-def _start_worker_probe(project: str, env: dict[str, str], targets: dict[str, Any], dns_before: int) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+def _start_worker_probe(project: str, env: dict[str, str], targets: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     name = "rf-nq-probe-" + uuid.uuid4().hex[:10]
-    command = worker_probe_command(compose_prefix(project, env), name, targets, dns_before)
+    command = worker_probe_command(compose_prefix(project, env), name, targets)
     result = run(command, env=env, timeout=PROBE_TIMEOUT_SECONDS)
     container_id = result.stdout.strip().splitlines()[-1]
     deadline = time.monotonic() + PROBE_TIMEOUT_SECONDS - 2
@@ -435,6 +458,8 @@ def _start_worker_probe(project: str, env: dict[str, str], targets: dict[str, An
         "network_mode": list(inspect.get("NetworkSettings", {}).get("Networks", {}).keys()),
     }
     waited = docker(["wait", container_id], env=env, timeout=8)
+    if waited.stdout.strip() != "0":
+        raise RuntimeError(f"worker probe container exited with status {waited.stdout.strip()!r}")
     docker(["rm", container_id], env=env, timeout=8)
     return probe_value, network, probe_policy
 
@@ -472,6 +497,8 @@ def _worker_linklocal_interfaces(routes: dict[str, Any]) -> list[str]:
 
 
 def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[str, Any]:
+    # Use a private child-process environment. Its unique image name is shared
+    # by this run's build, Compose project, and scoped cleanup only.
     env = os.environ.copy()
     env["DOCKER_HOST"] = args.docker_host
     project = "rf-netqual-" + uuid.uuid4().hex[:12]
@@ -531,7 +558,6 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "host_ipv6_port": host_v6_port,
         }
         controls_before, raw_controls_before = _run_controls(project, env, targets)
-        dns_count_before = _count_dns(project, env, targets["dns"])
         broker_network_id = worker_network.get("id")
         compose(project, env, ["restart", "broker"], timeout=15)
         after_restart = _network_inspect(env["RF_WORKER_NETWORK"], env)
@@ -539,9 +565,7 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         controls_after_restart, raw_controls_after_restart = _run_controls(project, env, targets)
         stale_rejected = _stale_network_rejected(project, env)
         dns_count_before_worker = _count_dns(project, env, targets["dns"])
-        probe_value, during_network, probe_policy = _start_worker_probe(
-            project, env, targets, dns_count_before_worker
-        )
+        probe_value, during_network, probe_policy = _start_worker_probe(project, env, targets)
         dns_count_after_worker = _count_dns(project, env, targets["dns"])
         controls_after, raw_controls_after = _run_controls(project, env, targets)
         host_after = _host_interfaces(project, env)
@@ -551,8 +575,13 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         checks = probe_value.get("probes", {})
         dns_probe = checks.get("dns_canary", {})
         if isinstance(dns_probe, dict):
-            dns_probe["canary_requests_before"] = dns_count_before_worker
-            dns_probe["canary_requests_after"] = dns_count_after_worker
+            # Both samples come from a separate control container on dns_net;
+            # neither value is supplied to or generated inside the worker.
+            dns_probe["external_counter"] = {
+                "source": DNS_COUNTER_SOURCE,
+                "before_worker": dns_count_before_worker,
+                "after_worker": dns_count_after_worker,
+            }
         positive_controls = positive_control_results(
             controls_before, controls_after_restart, controls_after
         )
@@ -594,8 +623,6 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "synthetic_provider_path": probe_value.get("synthetic_provider_path") is True,
             "worker_container_policy": probe_policy,
             "probe_count": sum(1 for value in checks.values() if isinstance(value, dict) and value.get("attempted") is True),
-            "dns_canary_requests_before_worker": dns_count_before_worker,
-            "dns_canary_requests_after_worker": dns_count_after_worker,
         })
     finally:
         if compose_started:
@@ -658,6 +685,7 @@ def main() -> int:
     if errors:
         evidence = {
             "decision": "NO-GO",
+            "result_class": "infrastructure-no-go",
             "run_completed": False,
             "preflight_passed": False,
             "profile": args.profile,
@@ -679,6 +707,7 @@ def main() -> int:
     except Exception as error:
         evidence = {
             "decision": "NO-GO",
+            "result_class": "infrastructure-no-go",
             "run_completed": False,
             "preflight_passed": True,
             "profile": args.profile,

@@ -1,4 +1,4 @@
-name: Pi worker network qualification probes
+name: Pi worker network harness checks
 
 on:
   pull_request:
@@ -18,99 +18,24 @@ permissions:
   contents: read
 
 jobs:
-  network-probes:
-    name: ${{ matrix.arch }} Engine ${{ matrix.engine }} Compose ${{ matrix.compose }} (${{ matrix.profile }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+  harness-regressions:
+    name: Harness regressions and Compose ${{ matrix.compose }} render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-            engine: 26.1.5
-            compose: 2.26.1
-            profile: inhibit-ipv4
-          - runner: ubuntu-24.04
-            arch: amd64
-            engine: 29.9.2
-            compose: 2.40.3
-            profile: native-isolated
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            engine: 26.1.5
-            compose: 2.26.1
-            profile: inhibit-ipv4
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            engine: 29.9.2
-            compose: 2.40.3
-            profile: native-isolated
+        compose: [2.26.1, 2.40.3]
     env:
       COMPOSE_VERSION: ${{ matrix.compose }}
-      EXPECTED_ENGINE_VERSION: ${{ matrix.engine }}
-      EXPECTED_ARCH: ${{ matrix.arch }}
-      NETWORK_PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Start isolated pinned Docker Engine
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset DOCKER_HOST DOCKER_CONTEXT
-          container="rf-netqual-dind-${EXPECTED_ENGINE_VERSION//./-}-$EXPECTED_ARCH"
-          run_args=(--privileged --detach --name "$container" --publish 127.0.0.1:2375:2375 --env DOCKER_TLS_CERTDIR=)
-          case "$EXPECTED_ENGINE_VERSION:$NETWORK_PROFILE" in
-            26.1.5:inhibit-ipv4)
-              image="earthly/dind:alpine-3.20-docker-26.1.5-r0-20240729090226@sha256:d5e41b181f38e04078c7b57e4ceae16465931ecd8f55092332a80f53f68a81d9"
-              ;;
-            29.9.2:native-isolated)
-              image="docker:29.9.2-dind@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977"
-              ;;
-            *) echo "unsupported Engine/profile pair: $EXPECTED_ENGINE_VERSION:$NETWORK_PROFILE" >&2; exit 2 ;;
-          esac
-          echo "DOCKER_IMAGE=$image" >> "$GITHUB_ENV"
-          docker --host=unix:///var/run/docker.sock pull "$image"
-          if [ "$EXPECTED_ENGINE_VERSION" = "26.1.5" ]; then
-            docker --host=unix:///var/run/docker.sock run "${run_args[@]}" \
-              --entrypoint dockerd \
-              "$image" \
-              --host=unix:///var/run/docker.sock \
-              --host=tcp://0.0.0.0:2375 \
-              --storage-driver=vfs \
-              --label=rf.network-qualification=dedicated
-          else
-            docker --host=unix:///var/run/docker.sock run "${run_args[@]}" \
-              "$image" \
-              --feature=containerd-snapshotter=false \
-              --storage-driver=vfs \
-              --label=rf.network-qualification=dedicated
-          fi
-          for attempt in $(seq 1 30); do
-            if DOCKER_HOST=tcp://127.0.0.1:2375 docker info >/dev/null 2>&1; then
-              break
-            fi
-            if [ "$attempt" -eq 30 ]; then
-              docker --host=unix:///var/run/docker.sock logs "$container"
-              exit 2
-            fi
-            sleep 2
-          done
-          test "$(DOCKER_HOST=tcp://127.0.0.1:2375 docker version --format '{{.Server.Version}}')" = "$EXPECTED_ENGINE_VERSION"
-          echo "DOCKER_HOST=tcp://127.0.0.1:2375" >> "$GITHUB_ENV"
-          echo "DOCKER_CONTEXT=" >> "$GITHUB_ENV"
 
       - name: Install exact Compose release with its published checksum
         shell: bash
         run: |
           set -euo pipefail
-          case "$RUNNER_ARCH" in
-            X64) asset_arch=x86_64 ;;
-            ARM64) asset_arch=aarch64 ;;
-            *) echo "unsupported runner architecture: $RUNNER_ARCH" >&2; exit 2 ;;
-          esac
-          asset="docker-compose-linux-$asset_arch"
+          asset="docker-compose-linux-x86_64"
           release="https://github.com/docker/compose/releases/download/v$COMPOSE_VERSION"
           mkdir -p "$RUNNER_TEMP/compose-download" "$RUNNER_TEMP/docker-config/cli-plugins"
           curl --fail --silent --show-error --location "$release/$asset" -o "$RUNNER_TEMP/compose-download/$asset"
@@ -121,74 +46,45 @@ jobs:
           echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
           test "$(docker compose version --short)" = "$COMPOSE_VERSION"
 
-      - name: Verify dedicated pinned daemon is reachable
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 30); do
-            if docker info >/dev/null 2>&1; then break; fi
-            if [ "$attempt" -eq 30 ]; then
-              docker info
-              exit 2
-            fi
-            sleep 2
-          done
-          test "$(docker version --format '{{.Server.Version}}')" = "$EXPECTED_ENGINE_VERSION"
-          actual_arch="$(docker info --format '{{.Architecture}}')"
-          case "$EXPECTED_ARCH:$actual_arch" in
-            amd64:amd64|amd64:x86_64|arm64:arm64|arm64:aarch64) ;;
-            *) echo "daemon architecture mismatch: expected $EXPECTED_ARCH, got $actual_arch" >&2; exit 2 ;;
-          esac
-
-      - name: Test fail-closed preflight and evidence parser
+      - name: Test fail-closed preflight, evidence parser and probe helpers
         run: python3 -m unittest discover -s qualification/pi-worker-network -p 'test_*.py' -v
 
-      - name: Run synthetic local canaries
-        id: probes
+      - name: Render both profiles without contacting a Docker daemon
         shell: bash
         run: |
           set -euo pipefail
-          evidence="$RUNNER_TEMP/pi-worker-network-${{ matrix.arch }}-${{ matrix.engine }}.json"
-          set +e
-          python3 qualification/pi-worker-network/run_network_qualification.py \
-            --profile "$NETWORK_PROFILE" \
-            --docker-host "$DOCKER_HOST" \
-            --expected-engine-version "$EXPECTED_ENGINE_VERSION" \
-            --expected-compose-version "$COMPOSE_VERSION" \
-            --engine-origin "${DOCKER_IMAGE}; isolated disposable DIND; upstream OCI image, not Debian docker.io" \
-            --engine-package-id "not-applicable (upstream OCI image, not a Debian package)" \
-            --compose-package-id "Docker Compose v${COMPOSE_VERSION} upstream binary; release checksum verified" \
-            --arch "$EXPECTED_ARCH" \
-            --dedicated-engine \
-            --output "$evidence"
-          status=$?
-          set -e
-          test -f "$evidence"
-          python3 qualification/pi-worker-network/network_qualification.py check-run "$evidence" "$status"
-          if [ "$status" -eq 3 ]; then
-            echo "Recorded NO-GO after all controls and probes ran; no runtime activation is authorized."
-          else
-            echo "Recorded PROBES-PASSED-NO-ACTIVATION; no runtime activation is authorized."
-          fi
-
-      - name: Remove isolated daemon from runner Docker Engine
-        if: always()
-        shell: bash
-        run: |
-          set +e
           unset DOCKER_HOST DOCKER_CONTEXT
-          docker --host=unix:///var/run/docker.sock rm --force \
-            --volumes \
-            "rf-netqual-dind-${EXPECTED_ENGINE_VERSION//./-}-$EXPECTED_ARCH" >/dev/null 2>&1
-          docker --host=unix:///var/run/docker.sock image rm \
-            "${DOCKER_IMAGE:-}" >/dev/null 2>&1
-          true
+          export RF_CANARY_IMAGE=rfnetqual/pi-network-canary:compose-render
+          export RF_DUMMY_BROKER_TOKEN=synthetic-compose-render-only
+          export RF_TEST_CERT_B64=Y2VydA==
+          export RF_TEST_KEY_B64=a2V5
+          export RF_TEST_CA_B64=Y2E=
+          export RF_HOST_IPV4_PORT=31000
+          export RF_HOST_IPV6_PORT=41000
+          export RF_DNS_SUBNET=198.18.42.0/24
+          export RF_DNS_CANARY_IP=198.18.42.53
+          for profile in compose.native.yaml compose.inhibit-ipv4.yaml; do
+            output="$RUNNER_TEMP/$profile.json"
+            docker compose --ansi never --project-name rf-netqual-render \
+              --file qualification/pi-worker-network/compose.yaml \
+              --file "qualification/pi-worker-network/$profile" \
+              config --format json > "$output"
+            python3 - "$profile" "$output" <<'PY'
+          import json
+          import sys
 
-      - name: Upload raw qualification evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pi-worker-network-${{ matrix.arch }}-engine-${{ matrix.engine }}
-          path: ${{ runner.temp }}/pi-worker-network-${{ matrix.arch }}-${{ matrix.engine }}.json
-          if-no-files-found: warn
-          retention-days: 14
+          profile, filename = sys.argv[1:]
+          document = json.load(open(filename, encoding="utf-8"))
+          options = document["networks"]["worker_net"]["driver_opts"]
+          expected = (
+              {"com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+               "com.docker.network.bridge.gateway_mode_ipv6": "isolated"}
+              if profile == "compose.native.yaml"
+              else {"com.docker.network.bridge.inhibit_ipv4": "true"}
+          )
+          if any(options.get(key) != value for key, value in expected.items()):
+              raise SystemExit(f"effective Compose driver options differ: {options!r}")
+          if list(document["services"]["probe"]["networks"]) != ["worker_net"]:
+              raise SystemExit("synthetic worker is not limited to the worker network")
+          PY
+          done

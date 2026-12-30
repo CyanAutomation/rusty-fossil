@@ -60,6 +60,8 @@ services:
   dns-canary:
     image: ${RF_CANARY_IMAGE:?unique test image required}
     command: ["server", "dns"]
+    environment:
+      RF_DNS_CANARY_IP: ${RF_DNS_CANARY_IP:?synthetic DNS canary address required}
     networks:
       dns_net:
         ipv4_address: ${RF_DNS_CANARY_IP:?synthetic DNS canary address required}

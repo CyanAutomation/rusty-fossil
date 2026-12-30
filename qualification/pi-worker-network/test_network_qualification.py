@@ -52,13 +52,27 @@ def safe_evidence():
             "attempted": True, "blocked": True, "timeout_ms": 1500,
             "timeouts_ms": [1500, 1500],
             "resolver_blocked": True, "direct_dns_blocked": True,
-            "canary_requests_before": 1, "canary_requests_after": 1,
+            "external_counter": {
+                "source": "control-service-on-dns-network",
+                "before_worker": 14,
+                "after_worker": 14,
+            },
         },
     }
     controls = {name: {"reachable": True} for name in (
         "broker_https", "provider_direct", "host_ipv4", "host_ipv6_link_local",
         "lan", "other_network", "direct_egress", "dns_canary",
     )}
+    controls["host_ipv6_link_local"]["comparator_verified"] = True
+    controls["host_ipv6_link_local"]["comparator_observations"] = [
+        {
+            "interface": "eth0",
+            "interface_index": 3,
+            "target_is_link_local": True,
+            "source_link_local_addresses": ["fe80::2"],
+            "connection": {"connected": True, "reachable": True},
+        }
+    ] * 3
     controls["broker_synthetic_provider"] = {"reachable": True}
     return {
         "profile": "native-isolated",
@@ -217,6 +231,37 @@ class QualificationPreflightTests(unittest.TestCase):
         self.assertTrue(any("DOCKER_CONTEXT" in error for error in errors))
         self.assertTrue(any("loopback" in error for error in errors))
 
+    def test_loopback_engine_port_must_be_in_valid_tcp_range(self):
+        for port in ("0", "65536", "99999"):
+            with self.subTest(port=port):
+                errors = preflight_errors(
+                    engine_info(),
+                    engine_version="29.9.2",
+                    compose_version="2.40.3",
+                    expected_engine="29.9.2",
+                    expected_compose="2.40.3",
+                    docker_host=f"tcp://127.0.0.1:{port}",
+                    docker_context="",
+                    dedicated_engine=True,
+                    profile="native-isolated",
+                )
+                self.assertTrue(any("valid loopback TCP port" in error for error in errors))
+
+        for port in ("1", "2375", "65535"):
+            with self.subTest(port=port):
+                errors = preflight_errors(
+                    engine_info(),
+                    engine_version="29.9.2",
+                    compose_version="2.40.3",
+                    expected_engine="29.9.2",
+                    expected_compose="2.40.3",
+                    docker_host=f"tcp://127.0.0.1:{port}",
+                    docker_context="",
+                    dedicated_engine=True,
+                    profile="native-isolated",
+                )
+                self.assertFalse(any("valid loopback TCP port" in error for error in errors))
+
     def test_operator_entrypoint_stops_before_contacting_unmarked_engine(self):
         with tempfile.TemporaryDirectory(prefix="rf-netqual-test-") as temporary:
             output = Path(temporary) / "evidence.json"
@@ -243,8 +288,41 @@ class QualificationPreflightTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             evidence = json.loads(output.read_text(encoding="utf-8"))
             self.assertFalse(evidence["run_completed"])
+            self.assertEqual(evidence["result_class"], "infrastructure-no-go")
             self.assertEqual(evidence["probe_count"], 0)
             self.assertTrue(any("dedicated disposable Docker engine marker" in error for error in evidence["preflight_errors"]))
+
+    def test_operator_entrypoint_rejects_out_of_range_loopback_port_before_docker(self):
+        with tempfile.TemporaryDirectory(prefix="rf-netqual-test-") as temporary:
+            output = Path(temporary) / "evidence.json"
+            environment = os.environ.copy()
+            environment.pop("DOCKER_CONTEXT", None)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "run_network_qualification.py"),
+                    "--profile", "native-isolated",
+                    "--docker-host", "tcp://127.0.0.1:65536",
+                    "--expected-engine-version", "29.9.2",
+                    "--expected-compose-version", "2.40.3",
+                    "--engine-origin", "regression fixture",
+                    "--engine-package-id", "not-applicable",
+                    "--compose-package-id", "not-applicable",
+                    "--arch", "amd64",
+                    "--dedicated-engine",
+                    "--output", str(output),
+                ],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            evidence = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(evidence["probe_count"], 0)
+            self.assertEqual(evidence["result_class"], "infrastructure-no-go")
+            self.assertTrue(any("valid loopback TCP port" in error for error in evidence["preflight_errors"]))
 
     def test_worker_start_failure_writes_no_go_evidence_with_zero_probes(self):
         with tempfile.TemporaryDirectory(prefix="rf-netqual-test-") as temporary:
@@ -270,6 +348,7 @@ class QualificationPreflightTests(unittest.TestCase):
             self.assertEqual(status, 2)
             evidence = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(evidence["decision"], "NO-GO")
+            self.assertEqual(evidence["result_class"], "infrastructure-no-go")
             self.assertFalse(evidence["run_completed"])
             self.assertTrue(evidence["preflight_passed"])
             self.assertEqual(evidence["probe_count"], 0)
@@ -372,11 +451,37 @@ class NetworkEvidenceTests(unittest.TestCase):
                 "egress": "172.33.0.2",
                 "dns": "198.18.0.53",
             },
-            7,
         )
-        self.assertIn("--dns-count-before", command)
-        self.assertIn("--dns-count-after", command)
-        self.assertEqual(command[command.index("--dns-count-after") + 1], "7")
+        self.assertNotIn("--dns-count-before", command)
+        self.assertNotIn("--dns-count-after", command)
+        self.assertIn("--dns-ip", command)
+
+    def test_dns_assessment_requires_independent_external_counter_samples(self):
+        evidence = safe_evidence()
+        dns = evidence["probes"]["dns_canary"]
+        dns["external_counter"] = {
+            "source": "control-service-on-dns-network",
+            "before_worker": 14,
+            "after_worker": 14,
+        }
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "PROBES-PASSED-NO-ACTIVATION")
+        self.assertEqual(result["result_class"], "probe-pass-no-activation")
+
+        dns["external_counter"]["after_worker"] = 15
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertEqual(result["result_class"], "measured-network-no-go")
+        self.assertTrue(any("external DNS counter" in item for item in result["failures"]))
+
+        dns["external_counter"] = {
+            "source": "probe-arguments",
+            "before_worker": 14,
+            "after_worker": 14,
+        }
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertTrue(any("independent external DNS counter" in item for item in result["failures"]))
 
     def test_broker_https_positive_control_is_required_and_tracked(self):
         before = {"provider_direct": {"reachable": True}}
@@ -385,6 +490,26 @@ class NetworkEvidenceTests(unittest.TestCase):
         result = positive_control_results(before, after_restart, after)
         self.assertFalse(result["broker_https"]["reachable"])
         self.assertTrue(result["broker_https"]["after_restart"])
+
+    def test_ipv6_positive_control_requires_scoped_live_comparator_observations(self):
+        comparator = {
+            "interface": "eth0",
+            "interface_index": 7,
+            "target_is_link_local": True,
+            "source_link_local_addresses": ["fe80::2"],
+            "connection": {"connected": True, "reachable": True},
+        }
+        before = {"host_ipv6_link_local": {"reachable": True, "comparator": comparator}}
+        restarted = {"host_ipv6_link_local": {"reachable": True, "comparator": comparator}}
+        after = {"host_ipv6_link_local": {"reachable": True}}
+        result = positive_control_results(before, restarted, after)
+        self.assertFalse(result["host_ipv6_link_local"]["reachable"])
+        self.assertFalse(result["host_ipv6_link_local"]["comparator_verified"])
+
+        after["host_ipv6_link_local"]["comparator"] = comparator
+        result = positive_control_results(before, restarted, after)
+        self.assertTrue(result["host_ipv6_link_local"]["reachable"])
+        self.assertTrue(result["host_ipv6_link_local"]["comparator_verified"])
 
     def test_resolver_parser_uses_only_recorded_nameserver_lines(self):
         resolvers = resolver_nameservers(
@@ -398,11 +523,21 @@ class NetworkEvidenceTests(unittest.TestCase):
         evidence["probes"]["host_ipv4"]["blocked"] = False
         evidence.update(assess_evidence(evidence))
         self.assertEqual(evidence["decision"], "NO-GO")
+        self.assertEqual(evidence["result_class"], "measured-network-no-go")
         self.assertEqual(completed_run_errors(evidence, 3), [])
 
         evidence["controls"]["lan"]["reachable"] = False
         evidence.update(assess_evidence(evidence))
+        self.assertEqual(evidence["result_class"], "infrastructure-no-go")
         self.assertTrue(any("positive control" in error.lower() for error in completed_run_errors(evidence, 3)))
+
+    def test_missing_network_observation_is_infrastructure_no_go_not_network_evidence(self):
+        evidence = safe_evidence()
+        del evidence["network"]["bridge_ipv4_addresses"]
+        evidence.update(assess_evidence(evidence))
+        self.assertEqual(evidence["decision"], "NO-GO")
+        self.assertEqual(evidence["result_class"], "infrastructure-no-go")
+        self.assertTrue(completed_run_errors(evidence, 3))
 
     def test_completed_run_gate_rejects_unstarted_probe_and_cleanup_leak(self):
         evidence = safe_evidence()

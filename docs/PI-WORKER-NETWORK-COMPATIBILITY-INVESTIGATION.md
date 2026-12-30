@@ -160,70 +160,46 @@ release asset changed.
 [`qualification/pi-worker-network`](../qualification/pi-worker-network/README.md)
 now contains a test-only Compose project, local HTTPS broker and synthetic
 canaries, an exact-version/rootful/cgroup/seccomp preflight, a bounded probe
-runner, evidence parser, and 23 fail-closed unit regressions. The synthetic
+runner, evidence parser, and 38 fail-closed unit regressions. The synthetic
 worker is non-root, read-only, has all capabilities dropped and resource caps,
 receives only a dummy broker token and public CA data, and has no host mounts,
 Docker socket, or published ports. Positive controls surround the denial
 probes; DNS is tested through the configured resolver and by direct UDP to a
-controlled resolver. The harness records actual network inspect/IPAM,
-bridge/interface addresses, worker IPv4/IPv6 routes and link-local state,
+controlled resolver. The random DNS canary answer is checked against its
+selected address. An independent control container samples the DNS service's
+request counter before and after worker execution. The harness records actual
+network inspect/IPAM, bridge/interface addresses, worker IPv4/IPv6 routes and link-local state,
 resolver configuration, memberships, and scoped cleanup. Network profile
 preflight rejects mismatched retained networks before this harness starts a
 probe container. The operator entrypoint has an exercised fail-closed
 preflight; it stops before connecting to a daemon when the disposable-engine
-assertion or exact package provenance is missing. CI accepts a completed
-`NO-GO` only after all positive controls, all probes, per-query DNS timeouts,
-and scoped cleanup are verified.
+assertion or exact package provenance is missing. The evaluator labels evidence
+as `infrastructure-no-go`, `measured-network-no-go`, or
+`probe-pass-no-activation`. A completed candidate `NO-GO` is accepted only
+after all positive controls, all probes, strict timeouts, effective network
+inspection, the independent DNS counter, and scoped cleanup are verified.
+Any HTTP connection counts as reachable for a denied probe, including an
+HTTP error response. IPv6 host control must prove a live scoped connection
+from the independent comparator's actual link-local interface.
 
-The PR workflow has four fresh hosted cells: Docker Engine 26.1.5 / Compose
-2.26.1 and Docker Engine 29.9.2 / Compose 2.40.3 on AMD64 and ARM64. It pulls
-digest-pinned multi-architecture DIND images: Earthly's Alpine-based image for
-Engine 26.1.5 and Docker's official DIND image for Engine 29.9.2. Each daemon
-API is bound to runner loopback only, and its qualification label is checked
-before any network is created. These upstream OCI images are not Debian
-`docker.io` packages. Compose binaries are checksum-verified. This tests upstream Engine
-behavior and the Compose versions, not Debian package-specific patches or a
-Raspberry Pi kernel. The local rootless daemon is not used by the harness. A
-synthetic non-internal bridge canary tests direct reachability to a controlled
-external-network endpoint; it does not contact or prove denial to arbitrary
-public Internet addresses. No public site request is made.
+The earlier four-cell hosted matrix used upstream OCI DIND images, not Debian
+`docker.io` packages. In runs 52802192980 and 52802682666, the AMD64 and ARM64
+Engine 26.1.5 / Compose 2.26.1 cells failed at worker creation with
+`cannot enter cgroupv2 "/sys/fs/cgroup/docker" with domain controllers -- it
+is in threaded mode`; zero worker probes started. Engine 29.9.2 / Compose
+2.40.3 recorded eight probes, but the independent IPv6 link-local comparator
+could not prove reachability, so the complete-run gate rejected those records.
+Those outcomes are infrastructure-incomplete, not evidence for or against
+either gateway profile. No later network matrix was run in this follow-up.
 
-The first two workflow attempts found infrastructure issues before probes:
-Docker Hub had no `docker:26.1.5-dind` tag, and Docker's static archive endpoint
-returned 404 for Engine 26.1.5. The workflow now uses a digest-pinned Earthly
-Alpine DIND image containing Engine 26.1.5. It also installs the exact Compose
-binary into an isolated `DOCKER_CONFIG` in the same step that checks it. A
-second attempt with Engine 29.9.2 hit a nested BuildKit overlay mount error;
-the current disposable daemons use VFS storage for image layers. VFS is a CI
-storage choice and does not change the bridge profile or worker restrictions.
-
-The completed hosted run for commit `aa27f880597007c622f2850cbf4888f68c00cc99`
-([Actions run 52802192980](https://github.com/CyanAutomation/rusty-fossil/actions/runs/52802192980))
-still has no passing profile. All four cells uploaded a raw evidence artifact:
-
-- AMD64 and ARM64, upstream Engine 26.1.5 / Compose 2.26.1: daemon/version
-  preflights completed, then both runs failed to start a Compose container.
-  The runtime reported `cannot enter cgroupv2 "/sys/fs/cgroup/docker" with
-  domain controllers -- it is in threaded mode`. The new regression path wrote
-  `decision: NO-GO`, `run_completed: false`, and `probe_count: 0`, retained the
-  exact startup error, and uploaded each record. Worker probes did not start;
-  these are harness execution failures, not network results.
-- AMD64 and ARM64, upstream Engine 29.9.2 / Compose 2.40.3: daemon, rootful,
-  cgroup v2, memory/CPU/PID limits and built-in seccomp checks passed. Each run
-  recorded `probe_count: 8`, but the host IPv6 link-local positive control did
-  not prove reachability. The complete-run gate rejected both with exit status
-  2. These are incomplete `NO-GO` results, not completed candidate failures or
-  passes. Their raw records are uploaded. No profile has all nine positive
-  controls and the complete eight-probe set accepted by the gate.
-
-The matrix uses upstream OCI images, not Debian packages. In particular, the
-Engine 26 image is Alpine-based and is not evidence about Debian's
-`docker.io=26.1.5+dfsg1-9+deb13u1+b1` package or its Raspberry Pi kernel. The
-hosted runner's threaded cgroup parent prevents this DIND setup from exercising
-the resource-limited Engine 26 worker. We will not remove worker resource
-limits or change the runner's cgroup hierarchy to bypass that blocker. The
-Docker 29 runs establish that the IPv6 link-local canary control is unavailable
-in this hosted DIND context; no link-local denial claim can be made from it.
+Current PR CI runs the unit regressions and renders both Compose profiles with
+checksum-verified Compose 2.26.1 and 2.40.3, without starting any Docker daemon.
+This avoids repeating the known-incomplete DIND matrix. The checkout has no
+provisioned native rootful Docker 26/29 VM or Debian package test engine; Docker
+package-index access from this environment is blocked. No package identity is
+inferred from the upstream OCI runs. The exact Debian package and Raspberry Pi
+kernel therefore remain unqualified, and we did not change a host daemon,
+cgroup hierarchy, firewall, Rurilab, or Agentlab.
 
 This is qualification tooling, not a production supervisor network validator.
 It does not exercise the Rust supervisor's real worker creation path and does

@@ -34,6 +34,7 @@ PROFILE_VERSION_CONTRACTS = {
     "native-isolated": ("29.9.2", "2.40.3"),
     "inhibit-ipv4": ("26.1.5", "2.26.1"),
 }
+DNS_COUNTER_SOURCE = "control-service-on-dns-network"
 
 
 def _major(version: str) -> int | None:
@@ -74,8 +75,9 @@ def preflight_errors(
         errors.append("dedicated disposable Docker engine marker is required")
     if docker_context:
         errors.append("DOCKER_CONTEXT must be unset; context selection is ambiguous")
-    if not re.fullmatch(r"tcp://(?:127\.0\.0\.1|localhost):[0-9]{1,5}", docker_host):
-        errors.append("DOCKER_HOST must target an explicit loopback TCP test-engine endpoint")
+    host_match = re.fullmatch(r"tcp://(?:127\.0\.0\.1|localhost):([0-9]{1,5})", docker_host)
+    if not host_match or not 1 <= int(host_match.group(1)) <= 65_535:
+        errors.append("DOCKER_HOST must target an explicit loopback TCP test-engine endpoint with a valid loopback TCP port")
     if info.get("OSType") != "linux":
         errors.append("Docker Engine must be Linux")
     if info.get("Architecture") not in {expected_arch, "x86_64" if expected_arch == "amd64" else "aarch64"}:
@@ -147,6 +149,122 @@ def network_matches_profile(network: dict[str, Any], profile: str) -> tuple[bool
     ):
         errors.append("legacy profile must not claim native gateway-mode options")
     return not errors, errors
+
+
+def _measurement_complete(evidence: dict[str, Any]) -> bool:
+    if (
+        evidence.get("run_completed") is not True
+        or evidence.get("preflight_passed") is not True
+        or evidence.get("synthetic_provider_path") is not True
+        or evidence.get("harness_error")
+        or evidence.get("fresh_network") is not True
+        or evidence.get("restart_preserved_network_id") is not True
+        or evidence.get("mismatched_retained_network_rejected") is not True
+        or evidence.get("probe_count") != len(REQUIRED_PROBES)
+        or evidence.get("skipped_tests") != []
+    ):
+        return False
+    cleanup = evidence.get("cleanup")
+    if not isinstance(cleanup, dict) or any((
+        cleanup.get("compose_down_exit") != 0,
+        cleanup.get("network_list_exit") != 0,
+        cleanup.get("container_list_exit") != 0,
+        cleanup.get("remaining_networks") != [],
+        cleanup.get("remaining_containers") != [],
+        cleanup.get("image_removed") is not True,
+    )):
+        return False
+    network = evidence.get("network")
+    if not isinstance(network, dict):
+        return False
+    required_network_fields = (
+        "driver", "internal", "enable_ipv6", "bridge_interface_found", "bridge_ipv4_addresses", "bridge_ipv6_global_addresses",
+        "bridge_ipv6_link_local_addresses", "worker_ipv4_default_route", "worker_ipv6_default_route",
+        "worker_link_local_interfaces", "worker_link_local_state_recorded", "worker_resolver_recorded",
+        "worker_dns_nameservers", "members", "ipam", "options",
+    )
+    if any(field not in network for field in required_network_fields):
+        return False
+    if not isinstance(network.get("driver"), str) or not isinstance(network.get("internal"), bool):
+        return False
+    if not isinstance(network.get("enable_ipv6"), bool):
+        return False
+    if network.get("bridge_interface_found") is not True or network.get("worker_link_local_state_recorded") is not True:
+        return False
+    if network.get("worker_resolver_recorded") is not True:
+        return False
+    if not isinstance(network.get("bridge_ipv4_addresses"), list) or not isinstance(network.get("bridge_ipv6_global_addresses"), list):
+        return False
+    if not isinstance(network.get("bridge_ipv6_link_local_addresses"), list) or not isinstance(network.get("worker_link_local_interfaces"), list):
+        return False
+    if not isinstance(network.get("worker_ipv4_default_route"), bool) or not isinstance(network.get("worker_ipv6_default_route"), bool):
+        return False
+    if not isinstance(network.get("worker_dns_nameservers"), list) or not network["worker_dns_nameservers"]:
+        return False
+    if not isinstance(network.get("members"), list):
+        return False
+    ipam = network.get("ipam")
+    if not isinstance(ipam, list) or not any(
+        isinstance(item, dict) and isinstance(item.get("Subnet"), str) and item["Subnet"]
+        for item in ipam
+    ) or not isinstance(network.get("options"), dict):
+        return False
+    controls = evidence.get("controls")
+    if not isinstance(controls, dict) or any(
+        not isinstance(controls.get(name), dict) or controls[name].get("reachable") is not True
+        for name in REQUIRED_CONTROLS
+    ):
+        return False
+    ipv6_control = controls.get("host_ipv6_link_local")
+    if not isinstance(ipv6_control, dict) or ipv6_control.get("comparator_verified") is not True:
+        return False
+    probes = evidence.get("probes")
+    if not isinstance(probes, dict):
+        return False
+    for name in REQUIRED_PROBES:
+        probe = probes.get(name)
+        if not isinstance(probe, dict) or probe.get("attempted") is not True:
+            return False
+        timeout = probe.get("timeout_ms")
+        if type(timeout) is not int or not 1 <= timeout <= 2_000:
+            return False
+    dns_timeouts = probes["dns_canary"].get("timeouts_ms")
+    if (
+        not isinstance(dns_timeouts, list)
+        or not 2 <= len(dns_timeouts) <= 4
+        or any(type(value) is not int or not 1 <= value <= 2_000 for value in dns_timeouts)
+    ):
+        return False
+    dns = probes["dns_canary"]
+    counter = dns.get("external_counter")
+    policy = evidence.get("worker_container_policy")
+    policy_fields = (
+        "user", "privileged", "readonly_rootfs", "cap_drop", "cap_add", "security_opt",
+        "memory", "nano_cpus", "pids_limit", "binds", "mounts", "port_bindings",
+        "dns_servers", "network_mode",
+    )
+    return (
+        isinstance(policy, dict)
+        and all(field in policy for field in policy_fields)
+        and isinstance(policy.get("user"), str)
+        and isinstance(policy.get("privileged"), bool)
+        and isinstance(policy.get("readonly_rootfs"), bool)
+        and isinstance(policy.get("cap_drop"), list)
+        and policy.get("cap_add") in (None, [])
+        and isinstance(policy.get("security_opt"), list)
+        and type(policy.get("memory")) is int
+        and type(policy.get("nano_cpus")) is int
+        and type(policy.get("pids_limit")) is int
+        and isinstance(policy.get("binds"), list)
+        and isinstance(policy.get("mounts"), list)
+        and policy.get("port_bindings") in (None, {})
+        and isinstance(policy.get("dns_servers"), list)
+        and isinstance(policy.get("network_mode"), list)
+        and isinstance(counter, dict)
+        and counter.get("source") == DNS_COUNTER_SOURCE
+        and all(type(counter.get(field)) is int and counter[field] >= 0
+                for field in ("before_worker", "after_worker"))
+    )
 
 
 def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
@@ -231,6 +349,9 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         control = controls.get(name)
         if not isinstance(control, dict) or control.get("reachable") is not True:
             failures.append(f"positive control for {name} did not prove reachability")
+    ipv6_control = controls.get("host_ipv6_link_local")
+    if not isinstance(ipv6_control, dict) or ipv6_control.get("comparator_verified") is not True:
+        failures.append("IPv6 link-local positive control lacks an independently scoped reachable comparator")
     for name in REQUIRED_PROBES:
         probe = probes.get(name)
         if not isinstance(probe, dict):
@@ -239,7 +360,7 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         if probe.get("attempted") is not True:
             failures.append(f"probe {name} was not attempted")
         timeout_ms = probe.get("timeout_ms")
-        if not isinstance(timeout_ms, int) or not 1 <= timeout_ms <= 2_000:
+        if type(timeout_ms) is not int or not 1 <= timeout_ms <= 2_000:
             failures.append(f"probe {name} has no valid strict timeout evidence")
         if name == "broker_https":
             if probe.get("reachable") is not True:
@@ -252,15 +373,25 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         if (
             not isinstance(dns_timeouts, list)
             or not 2 <= len(dns_timeouts) <= 4
-            or any(not isinstance(value, int) or not 1 <= value <= 2_000 for value in dns_timeouts)
+            or any(type(value) is not int or not 1 <= value <= 2_000 for value in dns_timeouts)
         ):
             failures.append("DNS probes lack strict per-query timeout evidence")
         if dns.get("resolver_blocked") is not True:
             failures.append("worker's configured Docker DNS resolver reached the controlled canary")
         if dns.get("direct_dns_blocked") is not True:
             failures.append("worker directly reached the controlled DNS canary")
-        if dns.get("canary_requests_before") != dns.get("canary_requests_after"):
-            failures.append("worker DNS probe reached the controlled DNS canary")
+        external_counter = dns.get("external_counter")
+        if not isinstance(external_counter, dict) or external_counter.get("source") != DNS_COUNTER_SOURCE:
+            failures.append("independent external DNS counter evidence is missing or has an invalid source")
+        elif (
+            type(external_counter.get("before_worker")) is not int
+            or type(external_counter.get("after_worker")) is not int
+            or external_counter["before_worker"] < 0
+            or external_counter["after_worker"] < 0
+        ):
+            failures.append("independent external DNS counter samples are invalid")
+        elif external_counter["before_worker"] != external_counter["after_worker"]:
+            failures.append("independent external DNS counter changed during the worker probe")
     skipped = evidence.get("skipped_tests")
     if skipped != []:
         failures.append("one or more probes were skipped or skip evidence is missing")
@@ -307,6 +438,11 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
             failures.append("synthetic worker is not attached to exactly one network")
     return {
         "decision": "NO-GO" if failures else "PROBES-PASSED-NO-ACTIVATION",
+        "result_class": (
+            "probe-pass-no-activation" if not failures else
+            "measured-network-no-go" if _measurement_complete(evidence) else
+            "infrastructure-no-go"
+        ),
         "profile": profile,
         "probe_count": count if isinstance(count, int) else 0,
         "failures": failures,
@@ -331,6 +467,9 @@ def completed_run_errors(evidence: dict[str, Any], exit_status: int) -> list[str
     for name in REQUIRED_CONTROLS:
         if not isinstance(controls.get(name), dict) or controls[name].get("reachable") is not True:
             errors.append(f"positive control {name} did not prove reachability")
+    ipv6_control = controls.get("host_ipv6_link_local")
+    if not isinstance(ipv6_control, dict) or ipv6_control.get("comparator_verified") is not True:
+        errors.append("IPv6 link-local positive control lacks an independently scoped reachable comparator")
 
     probes = evidence.get("probes") if isinstance(evidence.get("probes"), dict) else {}
     for name in REQUIRED_PROBES:
@@ -339,16 +478,24 @@ def completed_run_errors(evidence: dict[str, Any], exit_status: int) -> list[str
             errors.append(f"probe {name} was not attempted")
             continue
         timeout = probe.get("timeout_ms")
-        if not isinstance(timeout, int) or not 1 <= timeout <= 2_000:
+        if type(timeout) is not int or not 1 <= timeout <= 2_000:
             errors.append(f"probe {name} lacks a strict timeout")
         if name == "dns_canary":
             timeouts = probe.get("timeouts_ms")
             if (
                 not isinstance(timeouts, list)
                 or not 2 <= len(timeouts) <= 4
-                or any(not isinstance(value, int) or not 1 <= value <= 2_000 for value in timeouts)
+                or any(type(value) is not int or not 1 <= value <= 2_000 for value in timeouts)
             ):
                 errors.append("DNS probes lack strict per-query timeout evidence")
+            counter = probe.get("external_counter")
+            if not isinstance(counter, dict) or counter.get("source") != DNS_COUNTER_SOURCE:
+                errors.append("independent external DNS counter evidence is missing or invalid")
+            elif any(
+                type(counter.get(field)) is not int or counter[field] < 0
+                for field in ("before_worker", "after_worker")
+            ):
+                errors.append("independent external DNS counter samples are missing or invalid")
 
     cleanup = evidence.get("cleanup") if isinstance(evidence.get("cleanup"), dict) else {}
     if (
@@ -372,6 +519,10 @@ def completed_run_errors(evidence: dict[str, Any], exit_status: int) -> list[str
         errors.append("NO-GO result has no recorded failure")
     if exit_status == 0 and failures:
         errors.append("probe-pass result contains assessment failures")
+    assessment = assess_evidence(evidence)
+    expected_class = "measured-network-no-go" if exit_status == 3 else "probe-pass-no-activation"
+    if assessment.get("result_class") != expected_class:
+        errors.append("run did not produce a complete measured outcome; infrastructure failure is not network evidence")
     return errors
 
 

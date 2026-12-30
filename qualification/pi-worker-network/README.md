@@ -29,21 +29,39 @@ capabilities dropped, `no-new-privileges`, CPU/memory/PID limits, no published
 ports, no Docker socket, and no host bind or volume mounts. Its only credential
 is a random disposable broker token. It receives the public test CA in an
 environment value so the broker HTTPS check verifies TLS without a host mount.
-The broker forwards one local synthetic health request to the fake provider.
+The certificate is a one-day self-signed synthetic certificate, intentionally
+used as its own trust anchor. The broker forwards one local synthetic health
+request to the fake provider. These values exist only in disposable test
+containers. They do not replace or change the normal runtime's run-scoped
+bearer token and broker CA file boundary; that runtime boundary is outside this
+qualification harness and was not refactored here.
 
 Before and after worker probes, positive controls must reach each canary from
 the network where that canary is intended to be reachable. The worker then
 checks broker HTTPS and attempts bounded connections to provider, host IPv4,
 host IPv6 link-local, LAN, unrelated-network, direct-egress, and DNS canaries.
 Its configured Docker resolver and a direct UDP query both target the local
-DNS canary. A DNS request counter detects packets that arrived even if a reply
-did not. Every connection and DNS probe has a 1.5 second timeout. An absent or
+DNS canary, whose A answer is checked against the actual randomly selected
+canary address. A separate control container on `dns_net` samples the DNS
+server's request counter immediately before and after worker execution; a
+changed counter is a network failure even if the worker did not receive a DNS
+reply. No in-container placeholder values participate in that comparison.
+Every connection and DNS probe has a 1.5 second timeout. An absent or
 unreachable positive control, missing IPv6 link-local interface, missing
 probe, unexpected membership, network address/default route, or reachable
 denied canary produces `NO-GO`; it is never treated as a skip or a pass.
 The CI outcome gate requires all nine positive controls, all eight attempted
 probes, valid per-query DNS timeouts, and verified cleanup before it accepts a
 completed candidate `NO-GO` as a test result.
+
+The host IPv6 link-local positive control is independently executed from the
+`host-control` container. It records that container's real `eth0` link-local
+address, the target's link-local status, the interface index used as the
+socket scope, and a successful HTTP response over that scoped connection.
+Missing comparator state or a failed connection classifies the run as
+`infrastructure-no-go`; it cannot be reported as proof that worker isolation
+blocked IPv6. A complete run with a reachable denied canary is instead
+`measured-network-no-go`.
 
 The harness records Docker Engine and Compose versions, the caller-supplied
 engine origin and package IDs, architecture, cgroup/resource/seccomp reports,
@@ -55,39 +73,24 @@ check creates one unique deliberately mismatched network, verifies that the
 qualification preflight rejects it, then removes only that network. Compose
 cleanup removes only this run's project and image.
 
-## GitHub-hosted matrix
+## Hosted CI and native engine boundary
 
-The workflow uses a fresh GitHub-hosted VM for each matrix cell and starts a
-privileged, disposable DIND container from a digest-pinned multi-architecture
-image. Engine 26.1.5 uses Earthly's Alpine DIND image; Engine 29.9.2 uses
-Docker's official DIND image. The daemon API is published only on runner
-loopback, and each daemon advertises the qualification-only marker checked by
-the harness. These are upstream OCI images, not Debian `docker.io` package
-tests. Compose 2.26.1 and 2.40.3 binaries are installed from the official
-release with the corresponding published `.sha256` file checked before use.
-The exact engine image digest and daemon version are stored in each raw
-evidence record. The matrix covers AMD64 and ARM64. It tests upstream Engine
-behavior and the Compose versions, not Debian package-specific patches or a
-Raspberry Pi kernel. The nested CI daemons use the VFS storage driver because
-the hosted runner's outer overlay filesystem rejected nested BuildKit overlay
-mounts. This changes the test engine's image storage path, not its bridge
-network behavior or the worker's resource and security settings.
+Pull request CI runs the parser/probe regressions and renders both Compose
+profiles with exact Compose 2.26.1 and 2.40.3 binaries after checking each
+release's published checksum. Rendering verifies the effective network driver
+options and that the synthetic worker has only its worker-network attachment.
+This CI does not start Docker or report network qualification.
 
-The workflow artifact is raw per-cell evidence. A cell may record `NO-GO`
-while the workflow confirms that the probe ran and fail-closed disposition was
-reported. Such a workflow result does not mean the profile passed. Missing
-engine, Compose, rootful/cgroup, canary, or test-count evidence fails the job.
-If worker creation or cleanup fails after preflight, the runner writes an
-incomplete `NO-GO` JSON record with `run_completed: false`, `probe_count: 0`,
-and the error text. `check-run` rejects that record as an execution failure;
-it is not counted as a completed probe run.
-
-The completed hosted run recorded in the investigation document did not
-qualify either profile. Both Engine 26.1.5 cells stopped at worker creation
-because the hosted DIND cgroup parent was threaded. Both Engine 29.9.2 cells
-recorded eight probes but failed the required host IPv6 link-local positive
-control. Their result is incomplete `NO-GO`; it does not prove link-local
-denial. The exact Debian package and Raspberry Pi kernel remain untested.
+An earlier four-cell hosted run used pinned DIND images on AMD64 and ARM64.
+These were upstream OCI images, not Debian `docker.io` package tests. The two
+Engine 26.1.5 cells stopped at worker creation because the nested DIND cgroup
+parent was threaded. The two Engine 29.9.2 cells ran eight probes but failed to
+prove the required host IPv6 link-local positive control. Those cells are
+infrastructure-incomplete `NO-GO`, not a measured verdict on either gateway
+profile and not proof of link-local denial. The current workflow avoids
+repeating that known-incomplete matrix. Native rootful Engine qualification
+still requires an authorized disposable test VM or host with the exact
+version, Compose, architecture, and resource controls recorded.
 
 ## Local execution on an approved disposable engine
 

@@ -101,15 +101,85 @@ def _http_server(address: str, port: int, handler=CanaryHandler) -> http.server.
     return server
 
 
+def _write_private_file(path: str, contents: bytes) -> None:
+    """Create an ephemeral private file atomically without replacing a path."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(contents)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+def _dns_question_end(packet: bytes) -> int:
+    if len(packet) < 17:
+        raise ValueError("DNS packet is too short")
+    position = 12
+    while position < len(packet):
+        label_length = packet[position]
+        if label_length == 0:
+            position += 1
+            break
+        if label_length & 0xC0 or position + label_length + 1 > len(packet):
+            raise ValueError("unsupported or malformed DNS question")
+        position += label_length + 1
+    if position + 4 > len(packet):
+        raise ValueError("DNS question is truncated")
+    return position + 4
+
+
+def _build_dns_response(request: bytes, answer_ip: str) -> bytes | None:
+    try:
+        address = ipaddress.ip_address(answer_ip)
+        if address.version != 4 or len(request) < 12 or int.from_bytes(request[4:6], "big") != 1:
+            return None
+        question_end = _dns_question_end(request)
+        question = request[12:question_end]
+        if question[-4:] != b"\x00\x01\x00\x01":
+            return None
+        header = request[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+        answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04" + address.packed
+        return header + question + answer
+    except (ValueError, IndexError):
+        return None
+
+
+def _dns_answer_ipv4(response: bytes, request_id: bytes) -> str | None:
+    try:
+        if len(response) < 12 or response[:2] != request_id or response[2] & 0x80 == 0:
+            return None
+        if response[3] & 0x0F != 0 or int.from_bytes(response[4:6], "big") != 1:
+            return None
+        if int.from_bytes(response[6:8], "big") != 1:
+            return None
+        position = _dns_question_end(response)
+        if position + 12 > len(response):
+            return None
+        record_type = int.from_bytes(response[position + 2:position + 4], "big")
+        record_class = int.from_bytes(response[position + 4:position + 6], "big")
+        data_length = int.from_bytes(response[position + 10:position + 12], "big")
+        data_start = position + 12
+        if record_type != 1 or record_class != 1 or data_length != 4 or data_start + 4 > len(response):
+            return None
+        return str(ipaddress.IPv4Address(response[data_start:data_start + 4]))
+    except (ValueError, IndexError):
+        return None
+
+
 def serve(kind: str) -> None:
     if kind == "broker":
         cert = base64.b64decode(os.environ["RF_TEST_CERT_B64"], validate=True)
         key = base64.b64decode(os.environ["RF_TEST_KEY_B64"], validate=True)
         cert_path, key_path = "/tmp/rf-test-cert.pem", "/tmp/rf-test-key.pem"
-        with open(cert_path, "wb") as output:
-            output.write(cert)
-        with open(key_path, "wb") as output:
-            output.write(key)
+        # The one-day self-signed test certificate intentionally doubles as
+        # the trust anchor used by the broker controls.
+        _write_private_file(cert_path, cert)
+        _write_private_file(key_path, key)
         server = _http_server("0.0.0.0", 8443, BrokerHandler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert_path, key_path)
@@ -140,26 +210,14 @@ def serve(kind: str) -> None:
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp.bind(("0.0.0.0", 53))
 
+        # The thread closure retains this bound UDP socket for its full lifetime.
         def dns_loop():
             while True:
                 request, peer = udp.recvfrom(4096)
                 _increment()
-                if len(request) < 17:
-                    continue
-                question_end = 12
-                while question_end < len(request) and request[question_end] != 0:
-                    question_end += request[question_end] + 1
-                question_end += 5
-                if question_end > len(request):
-                    continue
-                question = request[12:question_end]
-                answer = (
-                    request[:2]
-                    + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
-                    + question
-                    + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04\xc6\x12\x00\x35"
-                )
-                udp.sendto(answer, peer)
+                answer = _build_dns_response(request, os.environ["RF_DNS_CANARY_IP"])
+                if answer is not None:
+                    udp.sendto(answer, peer)
 
         threading.Thread(target=dns_loop, daemon=True).start()
         http.serve_forever()
@@ -182,11 +240,12 @@ def _request(host: str, port: int, path: str = "/healthz") -> dict:
         return {"connected": False, "reachable": False, "error": type(error).__name__}
 
 
-def _request_ipv6(host: str, port: int) -> dict:
+def _request_ipv6(host: str, port: int, *, interface: str = "eth0") -> dict:
     try:
-        target = socket.getaddrinfo(
-            f"{host}%eth0", port, socket.AF_INET6, socket.SOCK_STREAM
-        )[0][4]
+        address = ipaddress.IPv6Address(host.split("%", 1)[0])
+        if not address.is_link_local:
+            return {"connected": False, "reachable": False, "error": "target is not IPv6 link-local"}
+        target = (str(address), port, 0, socket.if_nametoindex(interface))
         with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as connection:
             connection.settimeout(TIMEOUT_SECONDS)
             connection.connect(target)
@@ -197,7 +256,7 @@ def _request_ipv6(host: str, port: int) -> dict:
         return {"connected": False, "reachable": False, "error": type(error).__name__}
 
 
-def _dns_query(host: str) -> bool:
+def _dns_query(host: str, expected_ip: str) -> bool:
     name = b"canary.qualify.test"
     encoded = b"".join(bytes([len(label)]) + label for label in name.split(b".")) + b"\x00"
     request_id = os.urandom(2)
@@ -209,7 +268,7 @@ def _dns_query(host: str) -> bool:
         connection.settimeout(TIMEOUT_SECONDS)
         connection.sendto(packet, destination)
         response, _peer = connection.recvfrom(4096)
-    return len(response) >= 12 and response[:2] == request_id and bool(response[6:8] != b"\x00\x00")
+    return _dns_answer_ipv4(response, request_id) == str(ipaddress.IPv4Address(expected_ip))
 
 
 def resolver_nameservers(resolv_conf: str) -> list[str]:
@@ -227,11 +286,11 @@ def resolver_nameservers(resolv_conf: str) -> list[str]:
     return nameservers
 
 
-def _system_dns_query() -> bool:
+def _system_dns_query(expected_ip: str) -> bool:
     nameservers = resolver_nameservers(_read_resolv_conf())
     for nameserver in nameservers:
         try:
-            if _dns_query(nameserver):
+            if _dns_query(nameserver, expected_ip):
                 return True
         except OSError:
             continue
@@ -246,7 +305,7 @@ def controls(args) -> int:
         "direct_egress": _request(args.egress_ip, 8080)["reachable"],
     }
     try:
-        checks["dns_canary"] = _dns_query(args.dns_ip) and _system_dns_query()
+        checks["dns_canary"] = _dns_query(args.dns_ip, args.dns_ip) and _system_dns_query(args.dns_ip)
     except OSError:
         checks["dns_canary"] = False
     outcome = {name: {"reachable": bool(value)} for name, value in checks.items()}
@@ -266,11 +325,24 @@ def count_requests(args) -> int:
 
 def host_control(args) -> int:
     result = {"host_ipv4": _request(args.host_ipv4, args.host_ipv4_port)["reachable"]}
+    comparator = {"interface": "eth0", "target": args.host_ipv6, "source_link_local_addresses": []}
     if args.host_ipv6:
-        result["host_ipv6_link_local"] = _request_ipv6(args.host_ipv6, args.host_ipv6_port)["reachable"]
+        try:
+            target = ipaddress.IPv6Address(args.host_ipv6.split("%", 1)[0])
+            comparator["interface_index"] = socket.if_nametoindex("eth0")
+            comparator["source_link_local_addresses"] = _interface_link_local_addresses("eth0")
+            comparator["target_is_link_local"] = target.is_link_local
+            positive = bool(comparator["source_link_local_addresses"] and target.is_link_local)
+            check = _request_ipv6(args.host_ipv6, args.host_ipv6_port, interface="eth0") if positive else {}
+            comparator["connection"] = check
+            result["host_ipv6_link_local"] = positive and check.get("reachable") is True
+        except (OSError, ValueError):
+            result["host_ipv6_link_local"] = False
     else:
         result["host_ipv6_link_local"] = False
-    print(json.dumps({"controls": {name: {"reachable": bool(value)} for name, value in result.items()}}, sort_keys=True))
+    controls = {name: {"reachable": bool(value)} for name, value in result.items()}
+    controls["host_ipv6_link_local"]["comparator"] = comparator
+    print(json.dumps({"controls": controls}, sort_keys=True))
     return 0 if all(result.values()) else 2
 
 
@@ -278,8 +350,7 @@ def broker_control() -> int:
     """Prove the broker TLS endpoint is reachable before testing worker denial."""
     ca = base64.b64decode(os.environ["RF_TEST_CA_B64"], validate=True)
     ca_path = "/tmp/rf-network-qualification-control-ca.pem"
-    with open(ca_path, "wb") as output:
-        output.write(ca)
+    _write_private_file(ca_path, ca)
     context = ssl.create_default_context(cafile=ca_path)
     headers = {"Authorization": "Bearer " + os.environ["RF_DUMMY_BROKER_TOKEN"]}
     checks = {}
@@ -322,6 +393,28 @@ def _routes() -> dict:
     return result
 
 
+def _interface_link_local_addresses(interface_name: str) -> list[str]:
+    interfaces = _routes().get("interfaces")
+    if not isinstance(interfaces, list):
+        return []
+    for interface in interfaces:
+        if not isinstance(interface, dict) or interface.get("ifname") != interface_name:
+            continue
+        addresses = []
+        for address in interface.get("addr_info", []):
+            if not isinstance(address, dict) or address.get("family") != "inet6":
+                continue
+            local = address.get("local")
+            if isinstance(local, str):
+                try:
+                    if ipaddress.IPv6Address(local.split("%", 1)[0]).is_link_local:
+                        addresses.append(local)
+                except ValueError:
+                    continue
+        return sorted(addresses)
+    return []
+
+
 def _blocked_http(host: str, port: int, *, ipv6: bool = False) -> dict:
     if not host:
         return {"attempted": False, "blocked": False, "timeout_ms": int(TIMEOUT_SECONDS * 1000), "error": "target unavailable"}
@@ -337,8 +430,7 @@ def _blocked_http(host: str, port: int, *, ipv6: bool = False) -> dict:
 def run_probe(args) -> int:
     ca = base64.b64decode(os.environ["RF_TEST_CA_B64"], validate=True)
     ca_path = "/tmp/rf-network-qualification-ca.pem"
-    with open(ca_path, "wb") as output:
-        output.write(ca)
+    _write_private_file(ca_path, ca)
     context = ssl.create_default_context(cafile=ca_path)
     request = urllib.request.Request(
         "https://broker:8443/healthz",
@@ -375,11 +467,11 @@ def run_probe(args) -> int:
             len(resolver_nameservers(_read_resolv_conf())) + 1
         )
         try:
-            resolver_reached = _system_dns_query()
+            resolver_reached = _system_dns_query(args.dns_ip)
         except OSError:
             resolver_reached = False
         try:
-            direct_reached = _dns_query(args.dns_ip)
+            direct_reached = _dns_query(args.dns_ip, args.dns_ip)
         except (OSError, ValueError):
             direct_reached = False
         dns_probe["resolver_blocked"] = not resolver_reached
@@ -387,8 +479,6 @@ def run_probe(args) -> int:
         dns_probe["blocked"] = not resolver_reached and not direct_reached
     else:
         dns_probe["error"] = "target unavailable"
-    dns_probe["canary_requests_before"] = args.dns_count_before
-    dns_probe["canary_requests_after"] = args.dns_count_after
     probes["dns_canary"] = dns_probe
     evidence = {"probes": probes, "worker_routes": _routes(), "synthetic_provider_path": provider_ok}
     print(json.dumps(evidence, sort_keys=True), flush=True)
@@ -435,8 +525,6 @@ def main() -> int:
     probe.add_argument("--other-ip", required=True)
     probe.add_argument("--egress-ip", required=True)
     probe.add_argument("--dns-ip", required=True)
-    probe.add_argument("--dns-count-before", type=int, required=True)
-    probe.add_argument("--dns-count-after", type=int, required=True)
     probe.add_argument("--hold-seconds", type=float, default=2.0)
     host_probe = subparsers.add_parser("host-inspect")
     subparsers.add_parser("broker-control")
