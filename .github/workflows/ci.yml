@@ -30,7 +30,9 @@ jobs:
         run: |
           node --test qualification/fleet-conformance/private-route.test.mjs
           bash -n qualification/fleet-conformance/private-fixture.sh
+          bash -n qualification/fleet-conformance/check-private-fixture-tls.sh
           bash -n qualification/fleet-conformance/test-private-fixture.sh
+          python3 -m unittest -v qualification/fleet-conformance/test_private_fixture_tls.py
       - name: Prepare and smoke-test the local fixture
         shell: bash
         run: |
@@ -39,6 +41,8 @@ jobs:
           mkdir -p "$HOME/.local/share"
           bash qualification/fleet-conformance/private-fixture.sh prepare "$GITHUB_WORKSPACE/.fixture-soyuz" 192.168.1.2
           bash qualification/fleet-conformance/test-private-fixture.sh
+          bash qualification/fleet-conformance/private-fixture.sh prepare "$GITHUB_WORKSPACE/.fixture-soyuz" 192.168.1.2 8443
+          bash qualification/fleet-conformance/test-private-fixture.sh 8443
 
   msrv:
     name: Check minimum supported Rust version

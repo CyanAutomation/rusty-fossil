@@ -4,7 +4,7 @@ import { privateRoute } from "./private-route.mjs";
 export async function handlePrivateRequest(request, env, context, fixture) {
   if (env.SOYUZ_ENVIRONMENT !== "development") return new Response(null, { status: 403 });
   const url = new URL(request.url);
-  const route = privateRoute(url, request.method);
+  const route = privateRoute(url, request.method, env.RF_PRIVATE_HTTPS_PORT);
   if (route === "deny") return new Response(null, { status: 404 });
   if (route === "worker" && (!request.headers.get("x-fleet-signature")
     || request.headers.has("authorization"))) return new Response(null, { status: 401 });

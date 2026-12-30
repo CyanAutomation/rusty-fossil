@@ -23,6 +23,9 @@ python3 qualification/managed-fleet-fixture/render_paused.py \
   --home /home/pi --host rurilab --fixture-address 192.168.88.10 < base.json
 ```
 
+For the separately approved private fixture on port 8443, add
+`--fixture-port 8443`. The default is 443. The renderer rejects other ports.
+
 The output maps `soyuz-fixture.test` only inside the two trusted services,
 mounts the public CA read-only, and configures the controller's scoped CA.
 The supervisor remains disabled with no worker image. Its fixture switch and

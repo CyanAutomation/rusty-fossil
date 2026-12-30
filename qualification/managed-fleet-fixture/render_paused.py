@@ -30,8 +30,9 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def render(base, home, host, address):
+def render(base, home, host, address, fixture_port=443):
     require(host in HOSTS, "unknown host")
+    require(type(fixture_port) is int and fixture_port in (443, 8443), "invalid fixture port")
     path = PurePosixPath(home)
     require(path.is_absolute() and str(path) == home and ".." not in path.parts
             and home != "/" and not re.search(r"[\s$]", home), "invalid home path")
@@ -133,6 +134,8 @@ def render(base, home, host, address):
                     and int(service["group_add"][0]) > 0
                     and user == result["services"]["rusty-fossil"]["user"], "invalid Docker group or service user")
         service["extra_hosts"] = {"soyuz-fixture.test": [str(ip)]}
+        if fixture_port == 8443:
+            service["environment"]["SOYUZ_API_ORIGIN"] = "https://soyuz-fixture.test:8443"
         service["volumes"].append({
             "type": "bind", "source": data + "/fixture/soyuz-ca.pem", "target": CA_TARGET,
             "read_only": True, "bind": {"create_host_path": False},
@@ -145,9 +148,11 @@ def main():
     parser.add_argument("--home", required=True, help="absolute service account home path")
     parser.add_argument("--host", choices=HOSTS, required=True)
     parser.add_argument("--fixture-address", required=True, help="reviewed private IPv4 address")
+    parser.add_argument("--fixture-port", type=int, choices=(443, 8443), default=443,
+                        help="reviewed private HTTPS port")
     args = parser.parse_args()
     try:
-        result = render(json.load(sys.stdin), args.home, args.host, args.fixture_address)
+        result = render(json.load(sys.stdin), args.home, args.host, args.fixture_address, args.fixture_port)
     except (ValueError, KeyError, TypeError) as error:
         print("Paused fixture configuration rejected: " + str(error), file=sys.stderr)
         return 2
