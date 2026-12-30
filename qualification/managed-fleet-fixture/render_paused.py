@@ -30,6 +30,22 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def normalize_bind_options(service, volumes):
+    """Account for Compose omitting false bind options in canonical JSON."""
+    require(isinstance(volumes, list) and all(isinstance(v, dict) for v in volumes),
+            "unexpected mounts or networks")
+    normalized = copy.deepcopy(volumes)
+    for index, volume in enumerate(normalized):
+        if index < 2 and "bind" in volume:
+            options = volume["bind"]
+            require(options == {} or (isinstance(options, dict) and len(options) == 1
+                    and options.get("create_host_path") is False), "unexpected mounts or networks")
+            volume["bind"] = {"create_host_path": False}
+        elif service == "fossil-supervisord" and index == 2 and volume.get("bind") == {}:
+            del volume["bind"]
+    return normalized
+
+
 def render(base, home, host, address, fixture_port=443):
     require(host in HOSTS, "unknown host")
     require(type(fixture_port) is int and fixture_port in (443, 8443), "invalid fixture port")
@@ -101,8 +117,9 @@ def render(base, home, host, address, fixture_port=443):
         require(set(service) <= allowed, "unexpected service options")
         require(service.get("image") == RUNTIME and service.get("environment") == environment,
                 "unexpected image or environment")
-        require(service.get("volumes") == volumes and service.get("networks") == networks
+        require(normalize_bind_options(name, service.get("volumes")) == volumes and service.get("networks") == networks
                 and service.get("secrets") == ipc, "unexpected mounts or networks")
+        service["volumes"] = copy.deepcopy(volumes)
         require(service.get("read_only") is True and service.get("init") is True
                 and service.get("cap_drop") == ["ALL"]
                 and service.get("security_opt") == ["no-new-privileges:true"]

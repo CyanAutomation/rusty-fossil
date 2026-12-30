@@ -85,6 +85,25 @@ class PausedRenderTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.render(base)
 
+    def test_compose_226_omits_false_bind_options(self):
+        base = copy.deepcopy(self.base)
+        for service in base["services"].values():
+            for volume in service["volumes"]:
+                volume["bind"] = {}
+        result = self.render(base)
+        for service in result["services"].values():
+            for volume in service["volumes"][:2]:
+                self.assertEqual(volume["bind"], {"create_host_path": False})
+        self.assertNotIn("bind", result["services"]["fossil-supervisord"]["volumes"][2])
+
+    def test_rejects_unsafe_bind_options(self):
+        for options in ({"create_host_path": True}, {"propagation": "shared"},
+                        {"create_host_path": 0}):
+            base = copy.deepcopy(self.base)
+            base["services"]["rusty-fossil"]["volumes"][0]["bind"] = options
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.render(base)
+
     def test_rendered_json_is_valid_compose_without_a_daemon(self):
         with tempfile.TemporaryDirectory() as temporary:
             compose = Path(temporary) / "paused.json"
