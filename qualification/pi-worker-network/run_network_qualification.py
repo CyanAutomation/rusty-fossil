@@ -40,6 +40,14 @@ PROFILE_COMPOSE = {
 COMMAND_TIMEOUT_SECONDS = 15
 CONTROL_TIMEOUT_SECONDS = 25
 PROBE_TIMEOUT_SECONDS = 20
+DEFAULT_STARTUP_TIMEOUT_SECONDS = 30
+
+
+def parse_startup_timeout(value: str | int) -> int:
+    seconds = int(value)
+    if not 8 <= seconds <= 120:
+        raise ValueError("startup timeout must be between 8 and 120 seconds")
+    return seconds
 
 
 def run(args: list[str], *, env: dict[str, str], timeout: int = COMMAND_TIMEOUT_SECONDS,
@@ -72,7 +80,16 @@ def command_json(command: list[str], *, env: dict[str, str], timeout: int = COMM
                  check: bool = True) -> tuple[dict[str, Any], int, str]:
     result = run(command, env=env, timeout=timeout, check=False)
     if check and result.returncode != 0:
-        raise RuntimeError(f"JSON command failed ({result.returncode}): {' '.join(command[:4])}")
+        diagnostic = result.stderr
+        sensitive = (value for key, value in env.items() if value and re.search(
+            r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|KEY|CERT|_CA(?:_|$)", key, re.IGNORECASE
+        ))
+        for value in sorted(sensitive, key=len, reverse=True):
+            diagnostic = diagnostic.replace(value, "[redacted]")
+        raise RuntimeError(
+            f"JSON command failed ({result.returncode}): {' '.join(command[:4])}; "
+            f"stderr={diagnostic[-1200:]}"
+        )
     for line in reversed(result.stdout.splitlines()):
         try:
             value = json.loads(line)
@@ -238,13 +255,16 @@ def _host_interfaces(project: str, env: dict[str, str]) -> dict[str, Any]:
     return value
 
 
-def _host_interfaces_direct(env: dict[str, str], image: str) -> dict[str, Any]:
+def _host_interfaces_direct(
+    env: dict[str, str], image: str, *, startup_timeout_seconds: int = DEFAULT_STARTUP_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
     project = env["COMPOSE_PROJECT_NAME"]
     if not re.fullmatch(r"rf-netqual-[0-9a-f]{12}", project):
         raise ValueError("invalid qualification project name")
     value, _status, _output = command_json(
         ["docker", "run", "--rm", "--network", "host", "--label",
-         f"com.docker.compose.project={project}", image, "host-inspect"], env=env, timeout=8
+         f"com.docker.compose.project={project}", image, "host-inspect"], env=env,
+        timeout=parse_startup_timeout(startup_timeout_seconds),
     )
     return value
 
@@ -765,7 +785,9 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         image_build_attempted = True
         docker(["build", "--file", str(ROOT / "Dockerfile"), "--tag", env["RF_CANARY_IMAGE"], str(ROOT)],
                env=env, timeout=180)
-        host_before_create = _host_interfaces_direct(env, env["RF_CANARY_IMAGE"])
+        host_before_create = _host_interfaces_direct(
+            env, env["RF_CANARY_IMAGE"], startup_timeout_seconds=args.startup_timeout_seconds,
+        )
         dns_subnet, dns_canary_ip = _choose_dns_network(env, host_before_create)
         env["RF_DNS_SUBNET"] = dns_subnet
         env["RF_DNS_CANARY_IP"] = dns_canary_ip
@@ -921,6 +943,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--engine-origin", required=True, help="exact provenance, e.g. upstream docker:dind image tag")
     parser.add_argument("--engine-package-id", default="not-provided", help="actual package ID or not-applicable; never inferred")
     parser.add_argument("--compose-package-id", default="not-provided", help="actual Compose package ID or not-applicable; never inferred")
+    parser.add_argument(
+        "--startup-timeout-seconds", type=parse_startup_timeout, default=DEFAULT_STARTUP_TIMEOUT_SECONDS,
+        help="host-inspection container startup and collection deadline, 8–120 seconds (default 30)",
+    )
     parser.add_argument("--arch", required=True, choices=("amd64", "arm64"))
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--dedicated-engine", action="store_true", help="confirm the loopback engine is disposable and isolated")
@@ -942,6 +968,7 @@ def main() -> int:
             "engine_origin": args.engine_origin,
             "engine_package_id": args.engine_package_id,
             "compose_package_id": args.compose_package_id,
+            "startup_timeout_seconds": args.startup_timeout_seconds,
             "engine": engine,
             "probe_count": 0,
             "skipped_tests": [],
@@ -958,6 +985,7 @@ def main() -> int:
         "engine_origin": args.engine_origin,
         "engine_package_id": args.engine_package_id,
         "compose_package_id": args.compose_package_id,
+        "startup_timeout_seconds": args.startup_timeout_seconds,
         "probe_count": 0,
         "probes": {},
         "skipped_tests": [],

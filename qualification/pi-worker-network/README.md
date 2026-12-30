@@ -172,6 +172,12 @@ Existing volumes are allowed and are never removed. A newer Compose version
 fails preflight. A separately installed, checksum-verified Compose 2.40.3 CLI
 plugin can be selected using a dedicated `DOCKER_CONFIG` directory.
 
+The host inspection uses a bounded `docker run` deadline of 30 seconds by
+default. Set `--startup-timeout-seconds` to an integer from 8 to 120 to adjust
+the deadline for container creation, startup and interface collection. Network
+control and probe deadlines remain unchanged. The evidence records the selected
+value. A timeout remains an infrastructure failure and cannot pass qualification.
+
 After reserving the host and verifying the versions and provenance, an operator
 can run the following command. Replace the provenance placeholders with the
 recorded values before use.
@@ -189,6 +195,7 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
   --compose-package-id 'record the exact Compose package identity or not-applicable' \
   --arch arm64 \
   --dedicated-physical-host \
+  --startup-timeout-seconds 30 \
   --output /tmp/pi-worker-physical-evidence.json
 ```
 
