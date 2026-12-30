@@ -197,25 +197,24 @@ second attempt with Engine 29.9.2 hit a nested BuildKit overlay mount error;
 the current disposable daemons use VFS storage for image layers. VFS is a CI
 storage choice and does not change the bridge profile or worker restrictions.
 
-The completed hosted run for commit `09f5e32505280e19a933fee9c0b9717fad10f458`
-still has no passing profile:
+The completed hosted run for commit `aa27f880597007c622f2850cbf4888f68c00cc99`
+([Actions run 52802192980](https://github.com/CyanAutomation/rusty-fossil/actions/runs/52802192980))
+still has no passing profile. All four cells uploaded a raw evidence artifact:
 
 - AMD64 and ARM64, upstream Engine 26.1.5 / Compose 2.26.1: daemon/version
   preflights completed, then both runs failed to start a Compose container.
   The runtime reported `cannot enter cgroupv2 "/sys/fs/cgroup/docker" with
-  domain controllers -- it is in threaded mode`. Worker probes did not start;
-  these are harness execution failures, not network results. The runner did
-  not write evidence JSON on this version of the harness. The current change
-  adds a regression and writes a failure record with `run_completed=false`,
-  zero probes, and the exact startup error so future failures are retained as
-  artifacts without being counted as tests.
+  domain controllers -- it is in threaded mode`. The new regression path wrote
+  `decision: NO-GO`, `run_completed: false`, and `probe_count: 0`, retained the
+  exact startup error, and uploaded each record. Worker probes did not start;
+  these are harness execution failures, not network results.
 - AMD64 and ARM64, upstream Engine 29.9.2 / Compose 2.40.3: daemon, rootful,
   cgroup v2, memory/CPU/PID limits and built-in seccomp checks passed. Each run
   recorded `probe_count: 8`, but the host IPv6 link-local positive control did
   not prove reachability. The complete-run gate rejected both with exit status
   2. These are incomplete `NO-GO` results, not completed candidate failures or
-  passes. No profile has all nine positive controls and the complete eight
-  probe set accepted by the gate.
+  passes. Their raw records are uploaded. No profile has all nine positive
+  controls and the complete eight-probe set accepted by the gate.
 
 The matrix uses upstream OCI images, not Debian packages. In particular, the
 Engine 26 image is Alpine-based and is not evidence about Debian's
