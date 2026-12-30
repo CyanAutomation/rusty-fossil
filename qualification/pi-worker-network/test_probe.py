@@ -11,6 +11,16 @@ from unittest.mock import patch
 import probe
 
 
+class ProbeCliTests(unittest.TestCase):
+    def test_worker_bridge_control_dispatches_to_handler(self):
+        argv = ["probe.py", "worker-bridge-control", "--host-ipv6", "fe80::1", "--host-ipv6-port", "43210"]
+        with patch("sys.argv", argv), patch.object(probe, "worker_bridge_control", return_value=17) as handler:
+            self.assertEqual(probe.main(), 17)
+        handler.assert_called_once()
+        self.assertEqual(handler.call_args.args[0].host_ipv6, ["fe80::1"])
+        self.assertEqual(handler.call_args.args[0].host_ipv6_port, 43210)
+
+
 def dns_query(identifier=b"\x12\x34"):
     name = b"canary.qualify.test"
     encoded = b"".join(bytes([len(label)]) + label for label in name.split(b".")) + b"\x00"
