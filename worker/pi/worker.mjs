@@ -63,6 +63,22 @@ export function buildPiInvocation(model) {
   };
 }
 
+export function buildPiEnvironment(model) {
+  if (typeof model !== "string" || !MODEL_ID_PATTERN.test(model)) {
+    throw new Error("invalid Pi model");
+  }
+  return {
+    CI: "true",
+    HOME: "/tmp/pi-home",
+    NODE_EXTRA_CA_CERTS: GATEWAY_CA_CERT_PATH,
+    PATH: "/opt/pi/node_modules/.bin:/usr/local/bin:/usr/bin:/bin",
+    PI_CODING_AGENT_DIR: PI_AGENT_DIRECTORY,
+    PI_SKIP_VERSION_CHECK: "1",
+    TMPDIR: "/tmp",
+    FOSSIL_PI_MODEL: model,
+  };
+}
+
 export function formatPiStreamSeal(byteCount, sha256) {
   if (
     !Number.isSafeInteger(byteCount) ||
@@ -242,17 +258,7 @@ async function runPi(prompt, model) {
   const invocation = buildPiInvocation(model);
   const child = spawn(invocation.file, invocation.args, {
     cwd: "/workspace",
-    env: {
-      CI: "true",
-      HOME: "/tmp/pi-home",
-      NODE_EXTRA_CA_CERTS: GATEWAY_CA_CERT_PATH,
-      PATH: "/opt/pi/node_modules/.bin:/usr/local/bin:/usr/bin:/bin",
-      PI_CODING_AGENT_DIR: PI_AGENT_DIRECTORY,
-      PI_SKIP_VERSION_CHECK: "1",
-      PI_TELEMETRY: "0",
-      TMPDIR: "/tmp",
-      FOSSIL_PI_MODEL: model,
-    },
+    env: buildPiEnvironment(model),
     shell: false,
     // Keep the structured stream on stdout and suppress child stderr. The
     // trusted wrapper writes a final seal to stderr after forwarding closes.

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Readable, Writable } from "node:stream";
 import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   MAX_TASK_PROMPT_BYTES,
@@ -12,6 +14,7 @@ import {
   TASK_PROMPT_PATH,
   buildPiModelsConfig,
   buildPiInvocation,
+  buildPiEnvironment,
   formatPiStreamSeal,
   forwardPiStdout,
   parseTaskPrompt,
@@ -20,6 +23,17 @@ import {
 } from "./worker.mjs";
 
 const workerDirectory = new URL(".", import.meta.url);
+const PI_VERSION = "1.12.0";
+const PI_PACKAGE_NAMES = [
+  "@earendil-works/pi-agent-core",
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-codemode",
+  "@earendil-works/pi-coding-agent",
+  "@earendil-works/pi-mcp",
+  "@earendil-works/pi-schema",
+  "@earendil-works/pi-telemetry",
+  "@earendil-works/pi-tui",
+];
 
 test("accepts a bounded UTF-8 task prompt without normalizing it", () => {
   const prompt = "Fix the test. Preserve this line.\nAnd this line: π";
@@ -149,6 +163,23 @@ test("builds a fixed Pi JSON-mode invocation without a shell or prompt argument"
   assert.ok(!invocation.args.join(" ").includes("task prompt"));
 });
 
+test("starts Pi with the broker CA and a minimal environment", () => {
+  const environment = buildPiEnvironment("gateway/disposable-test-model");
+  assert.deepEqual(environment, {
+    CI: "true",
+    HOME: "/tmp/pi-home",
+    NODE_EXTRA_CA_CERTS: GATEWAY_CA_CERT_PATH,
+    PATH: "/opt/pi/node_modules/.bin:/usr/local/bin:/usr/bin:/bin",
+    PI_CODING_AGENT_DIR: "/tmp/pi-agent",
+    PI_SKIP_VERSION_CHECK: "1",
+    TMPDIR: "/tmp",
+    FOSSIL_PI_MODEL: "gateway/disposable-test-model",
+  });
+  assert.equal("OPENAI_API_KEY" in environment, false);
+  assert.equal("ANTHROPIC_API_KEY" in environment, false);
+  assert.equal("PI_TELEMETRY" in environment, false);
+});
+
 test("seals the exact bounded Pi stdout bytes with a strict SHA-256 record", () => {
   const digest = createHash("sha256").update("abc").digest("hex");
   assert.equal(
@@ -184,27 +215,40 @@ test("rejects empty and malformed model identifiers", () => {
   assert.throws(() => buildPiInvocation("--help"), /invalid Pi model/);
 });
 
-test("pins the package and its complete dependency graph to Pi 1.6.0", async () => {
+test("pins the package and complete Pi package graph to 1.12.0", async () => {
   const manifest = JSON.parse(await readFile(new URL("package.json", workerDirectory), "utf8"));
   const lock = JSON.parse(await readFile(new URL("package-lock.json", workerDirectory), "utf8"));
 
-  assert.equal(manifest.dependencies["@earendil-works/pi-coding-agent"], "1.6.0");
+  assert.equal(manifest.dependencies["@earendil-works/pi-coding-agent"], PI_VERSION);
   assert.equal(manifest.engines.node, ">=22.19.0");
   assert.equal(lock.lockfileVersion, 3);
   assert.equal(lock.name, manifest.name);
   assert.equal(lock.version, manifest.version);
-  assert.equal(lock.packages[""]["dependencies"]["@earendil-works/pi-coding-agent"], "1.6.0");
+  assert.equal(lock.packages[""]["dependencies"]["@earendil-works/pi-coding-agent"], PI_VERSION);
   assert.ok(
     Object.values(lock.packages)
       .filter((pkg) => pkg.resolved?.startsWith("https://registry.npmjs.org/"))
       .every((pkg) => /^sha512-/.test(pkg.integrity)),
     "every registry dependency must have an integrity hash",
   );
-  assert.equal(lock.packages["node_modules/@earendil-works/pi-coding-agent"].version, "1.6.0");
-  assert.match(
-    lock.packages["node_modules/@earendil-works/pi-coding-agent"].integrity,
-    /^sha512-/,
-  );
+  for (const name of PI_PACKAGE_NAMES) {
+    const entry = lock.packages[`node_modules/${name}`];
+    assert.equal(entry?.version, PI_VERSION, `${name} must stay in the selected Pi release`);
+    assert.match(entry.integrity, /^sha512-/, `${name} must have a pinned tarball integrity`);
+  }
+
+  const semver = lock.packages["node_modules/semver"];
+  assert.equal(semver?.version, "7.8.6", "Pi 1.12.0 must include the fixed semver release");
+  assert.match(semver.integrity, /^sha512-/);
+  assert.equal(lock.packages["node_modules/@isaacs/nonrecursive-glob-match"]?.version, "1.1.0");
+});
+
+test("the installed Pi executable is exactly version 1.12.0", () => {
+  const pi = fileURLToPath(new URL("node_modules/.bin/pi", workerDirectory));
+  const result = spawnSync(pi, ["--version"], { encoding: "utf8" });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), PI_VERSION);
 });
 
 test("pins a multiarch Node image and runs the worker without root", async () => {
