@@ -157,14 +157,126 @@ def command(args, env=None):
 
 
 def validate_engine(info, expected):
-    arch = info.get("Architecture")
-    if info.get("OSType") != "linux" or arch not in expected:
-        fail("Docker daemon architecture does not match the host")
-    options = info.get("SecurityOptions") or []
-    if (not all(info.get(key) is True for key in ("MemoryLimit", "CpuCfsPeriod", "CpuCfsQuota", "PidsLimit"))
-            or not any(option == "seccomp" or option.startswith("name=seccomp") for option in options)
-            or any("profile=unconfined" in option or "seccomp=unconfined" in option for option in options)):
-        fail("Docker daemon lacks the supervisor's required resource controls or seccomp")
+    if not isinstance(info, dict):
+        fail("Docker Engine info is malformed; expected a JSON object")
+
+    invalid = []
+    if info.get("OSType") != "linux":
+        invalid.append("OSType=linux")
+    architecture = info.get("Architecture")
+    if not isinstance(architecture, str) or architecture not in expected:
+        invalid.append("Architecture matching this host")
+
+    for field in ("MemoryLimit", "CpuCfsPeriod", "CpuCfsQuota", "PidsLimit"):
+        if info.get(field) is not True:
+            value = info.get(field, "missing")
+            invalid.append(f"{field}=true (reported {value!r})")
+
+    options = info.get("SecurityOptions")
+    if not isinstance(options, list) or not all(isinstance(option, str) for option in options):
+        invalid.append("SecurityOptions containing seccomp")
+    elif (not any(option == "seccomp" or option.startswith("name=seccomp") for option in options)
+          or any("profile=unconfined" in option or "seccomp=unconfined" in option for option in options)):
+        invalid.append("SecurityOptions containing an enabled seccomp profile")
+
+    if invalid:
+        fail("Docker daemon has missing, false, or invalid required capabilities: " + "; ".join(invalid))
+
+
+def validate_local_socket(path, access=os.access):
+    if not path.is_absolute():
+        fail("local Docker Unix socket path must be absolute")
+    try:
+        metadata = path.lstat()
+    except OSError:
+        fail("local Docker Unix socket is missing, invalid, root-group-owned, or inaccessible; check Docker daemon and socket permission")
+    if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_gid == 0
+            or stat.S_IMODE(metadata.st_mode) & 0o007 or not access(path, os.R_OK | os.W_OK)):
+        fail("local Docker Unix socket is missing, invalid, root-group-owned, or inaccessible; check Docker daemon and socket permission")
+
+
+def selected_docker_endpoint():
+    path_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(Path.home())}
+    if os.environ.get("DOCKER_CONFIG"):
+        path_env["DOCKER_CONFIG"] = os.environ["DOCKER_CONFIG"]
+    selected_context = os.environ.get("DOCKER_CONTEXT")
+    selected_host = os.environ.get("DOCKER_HOST")
+    if selected_context and selected_host:
+        fail("DOCKER_CONTEXT and DOCKER_HOST are both set; clear the ambiguity and select the local Docker daemon")
+
+    if selected_host:
+        endpoint = selected_host
+    else:
+        try:
+            context = selected_context or command(["docker", "context", "show"], path_env)
+            if not context:
+                fail("Docker CLI selected an empty context; select the local Docker daemon")
+            endpoint = command([
+                "docker", "context", "inspect", context,
+                "--format", "{{.Endpoints.docker.Host}}",
+            ], path_env)
+        except subprocess.CalledProcessError:
+            fail("selected Docker context could not be resolved; no downloads or installation were attempted")
+
+    if not endpoint.startswith("unix://") or not endpoint[len("unix://"):].startswith("/"):
+        fail("remote or non-Unix Docker contexts are unsupported; run the installer on the local daemon host")
+    socket_path = Path(endpoint[len("unix://"):])
+    if not socket_path.is_absolute() or "?" in str(socket_path) or "#" in str(socket_path):
+        fail("selected Docker endpoint is not a valid local Unix socket")
+    return endpoint, socket_path
+
+
+def memory_controller_state(cgroup_root=Path("/sys/fs/cgroup"), proc_cgroups=Path("/proc/cgroups")):
+    controllers = cgroup_root / "cgroup.controllers"
+    try:
+        contents = controllers.read_text(encoding="ascii")
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError):
+        return "unknown", None
+    else:
+        names = contents.split()
+        if not all(re.fullmatch(r"[a-z][a-z0-9_]*", name) for name in names):
+            return "v2", None
+        return "v2", "memory" in names
+
+    try:
+        lines = proc_cgroups.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError):
+        return "unknown", None
+    rows = [line.split() for line in lines if line and not line.startswith("#")]
+    memory_rows = [row for row in rows if row and row[0] == "memory"]
+    if len(memory_rows) != 1 or len(memory_rows[0]) != 4 or memory_rows[0][3] not in ("0", "1"):
+        return "v1", None
+    return "v1", memory_rows[0][3] == "1"
+
+
+def memory_limit_remediation(memory_limit, cgroup_root=Path("/sys/fs/cgroup"), proc_cgroups=Path("/proc/cgroups")):
+    if memory_limit is not False:
+        return None
+    version, enabled = memory_controller_state(cgroup_root, proc_cgroups)
+    if version == "v2" and enabled is False:
+        observed = "The local cgroup v2 controller list does not include memory."
+    elif version == "v1" and enabled is False:
+        observed = "The local cgroup v1 memory controller is absent or disabled in /proc/cgroups."
+    elif enabled is True:
+        observed = f"The local kernel reports the cgroup {version} memory controller, so do not change boot arguments without further diagnosis."
+    else:
+        observed = "The local cgroup memory state could not be determined from the standard kernel files."
+    return (
+        "\nOne-time operator remediation (only for a local Raspberry Pi OS host):\n"
+        f"  {observed}\n"
+        "  Check the actual distro, kernel, and boot arguments: cat /etc/os-release; uname -r; cat /proc/cmdline.\n"
+        "  Confirm the active boot partition and cmdline.txt for that OS. Raspberry Pi OS commonly uses\n"
+        "  /boot/firmware/cmdline.txt on newer images and /boot/cmdline.txt on older images; do not\n"
+        "  assume either path on other distributions or when the Docker daemon is remote. Back up the\n"
+        "  existing file with cp -a, preserve its existing single line, and append cgroup_enable=memory\n"
+        "  only when appropriate. An operator schedules the reboot. Afterwards verify\n"
+        "  /sys/fs/cgroup/cgroup.controllers on cgroup v2 (or /proc/cgroups on v1), confirm docker info reports\n"
+        "  MemoryLimit=true, then rerun the installer. Stop and investigate if it remains false or\n"
+        "  /proc/cmdline contains cgroup_disable=memory. See https://github.com/raspberrypi/linux/issues/6980\n"
+        "  and https://www.raspberrypi.com/documentation/computers/configuration.html."
+    )
 
 
 def host_check(project):
@@ -174,17 +286,32 @@ def host_check(project):
         fail("Docker CLI is missing")
     if os.getuid() == 0:
         fail("run as the approved non-root service account")
-    sock = Path("/var/run/docker.sock")
-    if (not sock.exists() or not stat.S_ISSOCK(sock.stat().st_mode) or sock.stat().st_gid == 0
-            or stat.S_IMODE(sock.stat().st_mode) & 0o007 or not os.access(sock, os.R_OK | os.W_OK)):
-        fail("requires a local Docker Unix socket with a non-root group")
+    endpoint, sock = selected_docker_endpoint()
+    validate_local_socket(sock)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-           "HOME": str(Path.home()), "DOCKER_HOST": "unix:///var/run/docker.sock",
+           "HOME": str(Path.home()), "DOCKER_HOST": endpoint,
            "RUSTY_FOSSIL_COMPOSE_PROJECT_NAME": project}
-    command(["docker", "compose", "version"], env)
-    info = json.loads(command(["docker", "info", "--format", "{{json .}}"], env))
+    try:
+        command(["docker", "compose", "version"], env)
+    except subprocess.CalledProcessError:
+        fail("Docker Compose plugin is missing or unavailable; no downloads or installation were attempted")
+    try:
+        raw_info = command(["docker", "info", "--format", "{{json .}}"], env)
+    except subprocess.CalledProcessError:
+        fail("Docker Engine is unreachable or inaccessible through the selected local socket; check daemon status and socket permission")
+    try:
+        info = json.loads(raw_info)
+    except (json.JSONDecodeError, TypeError):
+        fail("Docker Engine info is malformed; expected JSON from docker info --format '{{json .}}'")
     expected = ("arm64", "aarch64") if platform.machine().lower() in ("aarch64", "arm64") else ("amd64", "x86_64")
-    validate_engine(info, expected)
+    try:
+        validate_engine(info, expected)
+    except ValueError as error:
+        remediation = memory_limit_remediation(info.get("MemoryLimit") if isinstance(info, dict) else None)
+        if remediation:
+            raise ValueError(f"{error}{remediation}") from error
+        raise
+    print("Docker host capability preflight passed: local daemon reports CPU, memory, PIDs, and seccomp support.")
     return env
 
 
@@ -444,6 +571,11 @@ def main():
         print("No recovery actions were performed.")
         return
 
+    # Validate local inputs and the selected local Docker daemon before any
+    # manifest or image-bundle download, project inspection, or host writes.
+    check_inputs(args)
+    env = host_check(args.project_name)
+
     with tempfile.TemporaryDirectory(prefix="rusty-fossil-download-") as temporary:
         temp = Path(temporary)
         manifest_file = temp / "manifest.json"
@@ -466,29 +598,15 @@ def main():
         else:
             print("Required inputs: Soyuz HTTPS origin, worker ID, private credential file.")
         if args.dry_run:
-            errors = []
-            try:
-                check_inputs(args)
-            except (ValueError, OSError) as error:
-                errors.append(str(error))
-            try:
-                env = host_check(args.project_name)
-                local_candidate_check(staged, env, manifest)
-                if not errors:
-                    identity = install_identity(args, subnets)
-                    if not existing_installation(data, identity, staged):
-                        check_fresh_project(env, args.project_name, args.host_port)
-                        if subnets is not None:
-                            command(["python3", str(staged / "network-preflight.py"), "--subnets",
-                                     json.dumps(subnets)], env)
-            except (ValueError, OSError, subprocess.CalledProcessError) as error:
-                errors.append(str(error))
-            if errors:
-                fail("; ".join(errors))
+            local_candidate_check(staged, env, manifest)
+            identity = install_identity(args, subnets)
+            if not existing_installation(data, identity, staged):
+                check_fresh_project(env, args.project_name, args.host_port)
+                if subnets is not None:
+                    command(["python3", str(staged / "network-preflight.py"), "--subnets",
+                             json.dumps(subnets)], env)
             print("Dry-run passed. No installation or containers were started.")
             return
-        check_inputs(args)
-        env = host_check(args.project_name)
         local_candidate_check(staged, env, manifest)
 
         identity = install_identity(args, subnets)

@@ -4,6 +4,11 @@
 an unqualified candidate. No release assets or signed installer attestation
 are published by this change alone. Earlier frozen releases remain unchanged.
 
+The published `managed-fleet-v1.0.14` installer, manifest, archive and
+attestations are also frozen. The source changes described below do not replace
+that release asset; the preflight fix must be included in a separately reviewed
+and attested future installer before operators can rely on it from a download.
+
 The single downloaded shell file uses Python 3's standard library for bounded
 archive parsing. Linux, Python 3, curl, Docker Engine and Compose are required.
 Run as the approved non-root host account with access to the local Docker
@@ -96,6 +101,71 @@ Inspect available capacity before installing.
 An unqualified candidate is rejected unless `--allow-candidate` is explicitly
 provided for a separately approved qualification. This flag does not enable
 execution or authorize a production deployment.
+
+## Docker capability preflight and Pi memory remediation
+
+The v1.0.14 bootstrap source performs a read-only Docker capability preflight
+before fetching the manifest or image bundle. It queries the selected local
+Docker Engine with `docker info --format '{{json .}}'` and requires the same
+`OSType`, `MemoryLimit`, `CpuCfsPeriod`, `CpuCfsQuota`, `PidsLimit`, and seccomp
+conditions checked by `fossil-supervisord`. Missing, false, malformed, or
+unreachable daemon evidence, an inaccessible local socket, and remote or
+non-Unix Docker contexts stop the installer with exit code 2. Unsupported
+hosts do not download images, provision a Compose project, or write install
+state. This is evidence reported by Docker; it does not prove that a running
+container's memory limit is enforced.
+
+When Docker reports `MemoryLimit=false`, check the local kernel before making
+any Pi-specific change. The bootstrap compares the cgroup v2 controller list
+at `/sys/fs/cgroup/cgroup.controllers`, or the cgroup v1 memory row in
+`/proc/cgroups`, and prints one-time operator guidance. For a local Raspberry
+Pi OS host, first inspect `cat /etc/os-release`, `uname -r`, and
+`cat /proc/cmdline`. Confirm which boot partition and `cmdline.txt` that exact
+OS and boot setup use. Raspberry Pi OS commonly uses
+`/boot/firmware/cmdline.txt` on newer images and `/boot/cmdline.txt` on older
+images; these paths are not defaults for other distributions or remote Docker
+daemons.
+
+After confirming the correct Raspberry Pi OS file, make a timestamped backup
+with the path you verified, for example:
+
+    CMDLINE=/boot/firmware/cmdline.txt # use the confirmed path for this OS
+    sudo cp -a -- "$CMDLINE" "$CMDLINE.$(date +%Y%m%d%H%M%S).bak"
+
+Edit the existing single line without removing its other arguments, and append
+`cgroup_enable=memory` only when appropriate and not already present. Do not
+change boot settings automatically. An operator schedules the reboot. After
+reboot, verify the live `/proc/cmdline`, check for `memory` in
+`/sys/fs/cgroup/cgroup.controllers` on cgroup v2 (or an enabled memory row in
+`/proc/cgroups` on v1), and confirm the local daemon reports
+`docker info --format '{{.MemoryLimit}}'` as `true`. If the value remains false
+or `/proc/cmdline` includes `cgroup_disable=memory`, stop and investigate the
+boot configuration instead of repeating the edit. The Raspberry Pi kernel
+maintainer's [memory cgroup issue](https://github.com/raspberrypi/linux/issues/6980)
+describes recent kernel and boot argument behavior; see also the official
+[Raspberry Pi configuration documentation](https://www.raspberrypi.com/documentation/computers/configuration.html).
+
+Memory enforcement is a separate operator qualification. After Docker reports
+memory support, use a small, approved probe image that is already available
+locally and contains Python 3. This disposable container intentionally exceeds
+its 64 MiB memory limit; a `docker run` exit status of 137 demonstrates that
+the process was killed at the limit. `--pull=never` prevents an image download.
+Only run this probe on a host with enough headroom for its brief 128 MiB
+allocation if enforcement is not active.
+
+    PROBE_IMAGE=approved-local-python-image
+    set +e
+    docker run --rm --pull=never --network none --read-only --cpus=0.25 \
+      --memory=64m --memory-swap=64m --pids-limit=16 --cap-drop=ALL \
+      --security-opt=no-new-privileges --entrypoint python3 "$PROBE_IMAGE" \
+      -c 'x = bytearray(128 * 1024 * 1024); print(len(x))'
+    status=$?
+    set -e
+    test "$status" -eq 137
+
+Do not treat Docker's declared `MemoryLimit` field or `docker inspect` output as
+this enforcement result. If the probe exits differently, preserve the output
+and fail qualification until the operator understands why.
 
 ## Recovery
 
