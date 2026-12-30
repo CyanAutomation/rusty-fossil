@@ -755,6 +755,7 @@ class NetworkEvidenceTests(unittest.TestCase):
 
         arguments = type("Arguments", (), {
             "profile": "native-isolated", "docker_host": "tcp://127.0.0.1:2375",
+            "startup_timeout_seconds": 30,
         })()
         with patch.object(runner, "_make_tls_material", return_value=("cert", "key", "ca")), \
              patch.object(runner, "docker", side_effect=fake_docker), \
@@ -801,6 +802,7 @@ class NetworkEvidenceTests(unittest.TestCase):
 
                 arguments = type("Arguments", (), {
                     "profile": "native-isolated", "docker_host": "tcp://127.0.0.1:2375",
+                    "startup_timeout_seconds": 30,
                 })()
                 fixtures = {
                     "_make_tls_material": ("cert", "key", "ca"), "_require_unused_project": None,
