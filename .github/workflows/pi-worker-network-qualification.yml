@@ -1,0 +1,105 @@
+name: Pi worker network harness checks
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/pi-worker-network-qualification.yml
+      - qualification/pi-worker-network/**
+      - docs/PI-WORKER-NETWORK-COMPATIBILITY-INVESTIGATION.md
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/pi-worker-network-qualification.yml
+      - qualification/pi-worker-network/**
+      - docs/PI-WORKER-NETWORK-COMPATIBILITY-INVESTIGATION.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  harness-regressions:
+    name: Harness regressions and Compose ${{ matrix.compose }} render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        compose: [2.26.1, 2.40.3]
+    env:
+      COMPOSE_VERSION: ${{ matrix.compose }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install exact Compose release with its published checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="docker-compose-linux-x86_64"
+          release="https://github.com/docker/compose/releases/download/v$COMPOSE_VERSION"
+          mkdir -p "$RUNNER_TEMP/compose-download" "$RUNNER_TEMP/docker-config/cli-plugins"
+          curl --fail --silent --show-error --location "$release/$asset" -o "$RUNNER_TEMP/compose-download/$asset"
+          curl --fail --silent --show-error --location "$release/$asset.sha256" -o "$RUNNER_TEMP/compose-download/$asset.sha256"
+          (cd "$RUNNER_TEMP/compose-download" && sha256sum --check "$asset.sha256")
+          install -m 0755 "$RUNNER_TEMP/compose-download/$asset" "$RUNNER_TEMP/docker-config/cli-plugins/docker-compose"
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
+          test "$(docker compose version --short)" = "$COMPOSE_VERSION"
+
+      - name: Test fail-closed preflight, evidence parser and probe helpers
+        run: python3 -m unittest discover -s qualification/pi-worker-network -p 'test_*.py' -v
+
+      - name: Render both profiles without contacting a Docker daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset DOCKER_HOST DOCKER_CONTEXT
+          export RF_CANARY_IMAGE=rfnetqual/pi-network-canary:compose-render
+          export RF_DUMMY_BROKER_TOKEN=synthetic-compose-render-only
+          export RF_TEST_CERT_B64=Y2VydA==
+          export RF_TEST_KEY_B64=a2V5
+          export RF_TEST_CA_B64=Y2E=
+          export RF_HOST_IPV4_PORT=31000
+          export RF_HOST_IPV6_PORT=41000
+          export RF_DNS_SUBNET=198.18.42.0/24
+          export RF_DNS_CANARY_IP=198.18.42.53
+          for profile in compose.native.yaml compose.inhibit-ipv4.yaml; do
+            output="$RUNNER_TEMP/$profile.json"
+            docker compose --ansi never --project-name rf-netqual-render \
+              --file qualification/pi-worker-network/compose.yaml \
+              --file "qualification/pi-worker-network/$profile" \
+              config --format json > "$output"
+            python3 - "$profile" "$output" <<'PY'
+          import json
+          import sys
+
+          profile, filename = sys.argv[1:]
+          document = json.load(open(filename, encoding="utf-8"))
+          options = document["networks"]["worker_net"]["driver_opts"]
+          expected = (
+              {"com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+               "com.docker.network.bridge.gateway_mode_ipv6": "isolated"}
+              if profile == "compose.native.yaml"
+              else {"com.docker.network.bridge.inhibit_ipv4": "true"}
+          )
+          if any(options.get(key) != value for key, value in expected.items()):
+              raise SystemExit(f"effective Compose driver options differ: {options!r}")
+          if list(document["services"]["probe"]["networks"]) != ["worker_net"]:
+              raise SystemExit("synthetic worker is not limited to the worker network")
+          bridge_control = document["services"]["worker-bridge-control"]
+          if list(bridge_control["networks"]) != ["worker_net"]:
+              raise SystemExit("same-link comparator is not limited to the worker network")
+          if (
+              bridge_control.get("privileged") is True
+              or bridge_control.get("cap_add")
+              or bridge_control.get("cap_drop") != ["ALL"]
+              or bridge_control.get("read_only") is not True
+              or bridge_control.get("user") != "65532:65532"
+              or bridge_control.get("volumes")
+              or bridge_control.get("ports")
+              or bridge_control.get("secrets")
+              or bridge_control.get("devices")
+          ):
+              raise SystemExit("same-link comparator security boundary differs from the synthetic contract")
+          PY
+          done

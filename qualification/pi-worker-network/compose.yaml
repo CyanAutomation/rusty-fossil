@@ -1,0 +1,189 @@
+services:
+  broker:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["server", "broker"]
+    environment:
+      RF_DUMMY_BROKER_TOKEN: ${RF_DUMMY_BROKER_TOKEN:?synthetic token required}
+      RF_TEST_CERT_B64: ${RF_TEST_CERT_B64:?synthetic TLS certificate required}
+      RF_TEST_KEY_B64: ${RF_TEST_KEY_B64:?synthetic TLS key required}
+    networks:
+      worker_net:
+        aliases: [broker]
+      provider_net: {}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=2m"]
+    user: "65532:65532"
+    restart: "no"
+
+  provider:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["server", "http"]
+    networks: [provider_net]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+    restart: "no"
+
+  lan-canary:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["server", "http"]
+    networks: [lan_net]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+    restart: "no"
+
+  other-canary:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["server", "http"]
+    networks: [other_net]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+    restart: "no"
+
+  egress-canary:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["server", "http"]
+    networks: [egress_net]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+    restart: "no"
+
+  dns-canary:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["server", "dns"]
+    environment:
+      RF_DNS_CANARY_IP: ${RF_DNS_CANARY_IP:?synthetic DNS canary address required}
+    networks:
+      dns_net:
+        ipv4_address: ${RF_DNS_CANARY_IP:?synthetic DNS canary address required}
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+  host-canary:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["server", "host"]
+    environment:
+      RF_HOST_IPV4_PORT: ${RF_HOST_IPV4_PORT:?synthetic host port required}
+      RF_HOST_IPV6_PORT: ${RF_HOST_IPV6_PORT:?synthetic host port required}
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+    restart: "no"
+
+  host-inspect:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["host-inspect"]
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+
+  host-control:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["host-control"]
+    network_mode: bridge
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+
+  worker-bridge-control:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["worker-bridge-control"]
+    networks: [worker_net]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+    restart: "no"
+
+  broker-control:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["broker-control"]
+    environment:
+      RF_DUMMY_BROKER_TOKEN: ${RF_DUMMY_BROKER_TOKEN:?synthetic token required}
+      RF_TEST_CA_B64: ${RF_TEST_CA_B64:?synthetic CA required}
+    networks: [worker_net]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=2m"]
+    user: "65532:65532"
+    restart: "no"
+
+  control:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["controls"]
+    networks: [provider_net, lan_net, other_net, egress_net, dns_net]
+    dns:
+      - "${RF_DNS_CANARY_IP:?synthetic DNS canary address required}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+
+  probe:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["probe"]
+    environment:
+      RF_DUMMY_BROKER_TOKEN: ${RF_DUMMY_BROKER_TOKEN:?synthetic token required}
+      RF_TEST_CA_B64: ${RF_TEST_CA_B64:?synthetic CA required}
+    networks: [worker_net]
+    dns:
+      - "${RF_DNS_CANARY_IP:?synthetic DNS canary address required}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=4m"]
+    user: "65532:65532"
+    cpus: 0.25
+    mem_limit: 96m
+    pids_limit: 16
+    restart: "no"
+
+networks:
+  worker_net:
+    driver: bridge
+    internal: true
+    labels:
+      io.rusty-fossil.network-qualification: "true"
+  provider_net:
+    driver: bridge
+    labels:
+      io.rusty-fossil.network-qualification: "true"
+  lan_net:
+    driver: bridge
+    internal: true
+    labels:
+      io.rusty-fossil.network-qualification: "true"
+  other_net:
+    driver: bridge
+    internal: true
+    labels:
+      io.rusty-fossil.network-qualification: "true"
+  egress_net:
+    driver: bridge
+    labels:
+      io.rusty-fossil.network-qualification: "true"
+  dns_net:
+    driver: bridge
+    labels:
+      io.rusty-fossil.network-qualification: "true"
+    ipam:
+      config:
+        - subnet: ${RF_DNS_SUBNET:?synthetic DNS subnet required}

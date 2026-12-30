@@ -104,6 +104,21 @@ execution or authorize a production deployment.
 
 ## Docker capability preflight and Pi memory remediation
 
+### Pi worker network qualification preflight
+
+Docker's resource-capability preflight does not qualify the disposable Pi
+worker's network. The Pi worker network profile remains default-off. Before a
+separate qualification attempt, use the qualification-only harness in
+[`qualification/pi-worker-network`](../../qualification/pi-worker-network/README.md).
+Its preflight requires an explicitly selected loopback endpoint for a
+dedicated disposable Engine, exact expected Engine and Compose versions,
+rootful Linux bridge support, cgroup resource controls, and seccomp. It stops
+before project creation if any evidence is missing or ambiguous. The
+`inhibit-ipv4` profile is only a candidate probe; it is not a supported runtime
+fallback for native isolated mode. Passing network probes still does not
+enable dispatch or authorize worker activation. Do not point the harness at a
+shared daemon or change a host firewall to make a probe pass.
+
 The v1.0.14 bootstrap source performs a read-only Docker capability preflight
 before fetching the manifest or image bundle. It queries the selected local
 Docker Engine with `docker info --format '{{json .}}'` and requires the same
