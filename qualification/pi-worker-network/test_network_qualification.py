@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -726,7 +726,9 @@ class NetworkEvidenceTests(unittest.TestCase):
         ]
         with patch.object(runner, "compose", side_effect=subprocess.TimeoutExpired("compose down", 20)), \
              patch.object(runner, "docker", side_effect=results) as docker_call:
-            cleanup = runner._cleanup_project("rf-netqual-test", {}, "synthetic", compose_down=True)
+            cleanup = runner._cleanup_project(
+                "rf-netqual-123456789abc", {}, "rfnetqual/pi-network-canary:rf-netqual-123456789abc", compose_down=True
+            )
         self.assertEqual(docker_call.call_count, 4)
         self.assertEqual(cleanup["compose_down_exit"], None)
         self.assertEqual(cleanup["network_list_exit"], 0)
@@ -739,7 +741,7 @@ class NetworkEvidenceTests(unittest.TestCase):
 
         def fake_docker(command, **_kwargs):
             docker_commands.append(command)
-            if command[0:2] == ["network", "ls"]:
+            if command[0:2] in (["network", "ls"], ["volume", "ls"]):
                 return subprocess.CompletedProcess(command, 0, "", "")
             if command[0] == "build":
                 raise subprocess.TimeoutExpired(command, 180)
@@ -756,17 +758,69 @@ class NetworkEvidenceTests(unittest.TestCase):
         })()
         with patch.object(runner, "_make_tls_material", return_value=("cert", "key", "ca")), \
              patch.object(runner, "docker", side_effect=fake_docker), \
-             patch.object(runner, "compose", side_effect=subprocess.TimeoutExpired("compose down", 20)):
+             patch.object(runner, "compose") as compose:
             evidence = runner._collect_evidence(arguments, {"server_version": "29.9.2"})
+        compose.assert_not_called()
         self.assertTrue(evidence["project"].startswith("rf-netqual-"))
         self.assertIn("TimeoutExpired", evidence["harness_error"])
-        self.assertIsNone(evidence["cleanup"]["compose_down_exit"])
+        self.assertEqual(evidence["cleanup"]["compose_down_exit"], 0)
         self.assertEqual(evidence["cleanup"]["network_list_exit"], 0)
         self.assertEqual(evidence["cleanup"]["container_list_exit"], 0)
         self.assertTrue(evidence["cleanup"]["image_removed"])
-        self.assertIn("compose_down", evidence["cleanup"]["errors"])
+        self.assertEqual(evidence["cleanup"]["errors"], {})
         self.assertTrue(any(command[0:2] == ["image", "rm"] for command in docker_commands))
         self.assertTrue(any(command[0:2] == ["image", "inspect"] for command in docker_commands))
+
+    def test_stale_network_creation_timeout_preserves_error_and_cleans_labeled_network(self):
+        for created in (False, True):
+            with self.subTest(created=created):
+                state = {"network": False, "project": None, "removed": False}
+
+                def fake_docker(command, **kwargs):
+                    if command[:2] == ["network", "create"]:
+                        state["project"] = next(
+                            value.split("=", 1)[1] for value in command
+                            if value.startswith("com.docker.compose.project=")
+                        )
+                        state["network"] = created
+                        raise subprocess.TimeoutExpired(command, 8)
+                    if command[:2] == ["network", "inspect"]:
+                        return subprocess.CompletedProcess(command, 1, "", "not found")
+                    if command[:2] == ["network", "ls"]:
+                        self.assertIn(f'label=com.docker.compose.project={state["project"]}', command)
+                        return subprocess.CompletedProcess(command, 0, "b" * 12 if state["network"] else "", "")
+                    if command[:2] == ["network", "rm"]:
+                        self.assertEqual(command[2:], ["b" * 12])
+                        state["network"] = False
+                        state["removed"] = True
+                    if command[:2] == ["image", "inspect"]:
+                        return subprocess.CompletedProcess(command, 1, "", "No such image")
+                    if command[0] == "ps" or command[0] in ("build", "image") or command[:2] == ["network", "rm"]:
+                        return subprocess.CompletedProcess(command, 0, "", "")
+                    self.fail(f"unexpected Docker command: {command}")
+
+                arguments = type("Arguments", (), {
+                    "profile": "native-isolated", "docker_host": "tcp://127.0.0.1:2375",
+                })()
+                fixtures = {
+                    "_make_tls_material": ("cert", "key", "ca"), "_require_unused_project": None,
+                    "_host_interfaces_direct": {}, "_choose_dns_network": ("198.18.42.0/24", "198.18.42.53"),
+                    "_network_inspect": {"name": "worker", "id": "network-id"}, "_host_interfaces": {},
+                    "_bridge_gateway": "192.0.2.1", "_link_local_from_host": None,
+                    "_worker_bridge_linklocal_addresses": ("br-test", True, []),
+                    "_service_ip": "192.0.2.2", "_run_controls": ({}, {}),
+                    "compose": subprocess.CompletedProcess([], 0, "", ""),
+                }
+                with ExitStack() as stack:
+                    for name, value in fixtures.items():
+                        stack.enter_context(patch.object(runner, name, return_value=value))
+                    stack.enter_context(patch.object(runner, "docker", side_effect=fake_docker))
+                    evidence = runner._collect_evidence(arguments, {})
+                self.assertFalse(evidence["run_completed"])
+                self.assertTrue(evidence["harness_error"].startswith("TimeoutExpired:"))
+                self.assertEqual(evidence["cleanup"]["remaining_networks"], [])
+                self.assertEqual(evidence["cleanup"]["errors"], {})
+                self.assertEqual(state["removed"], created)
 
     def test_resolver_parser_uses_only_recorded_nameserver_lines(self):
         resolvers = resolver_nameservers(

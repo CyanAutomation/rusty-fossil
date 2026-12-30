@@ -9,8 +9,10 @@ import ipaddress
 import json
 import os
 import random
+import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,7 @@ from network_qualification import (
     assess_evidence,
     network_matches_profile,
     parse_network_inspect,
+    physical_inventory_errors,
     preflight_errors,
 )
 
@@ -80,9 +83,36 @@ def command_json(command: list[str], *, env: dict[str, str], timeout: int = COMM
     raise RuntimeError(f"command did not emit a JSON object: {' '.join(command[:4])}")
 
 
+def physical_socket_errors(docker_host: str = "unix:///var/run/docker.sock") -> list[str]:
+    if not sys.platform.startswith("linux"):
+        return ["dedicated physical host requires running the harness directly on Linux"]
+    try:
+        if not stat.S_ISSOCK(os.stat(docker_host.removeprefix("unix://")).st_mode):
+            return ["local system Docker endpoint is not a Unix socket"]
+    except OSError as error:
+        return [f"local system Docker socket is unavailable: {type(error).__name__}"]
+    return []
+
+
+def physical_host_inventory(env: dict[str, str]) -> tuple[list[str], dict[str, Any]]:
+    """Read only. Refuse any existing containers or non-default networks."""
+    containers = docker(["ps", "--all", "--quiet"], env=env).stdout.split()
+    network_ids = docker(["network", "ls", "--quiet"], env=env).stdout.split()
+    networks = json.loads(docker(["network", "inspect", *network_ids], env=env).stdout) if network_ids else []
+    if not isinstance(networks, list):
+        raise ValueError("Docker network inventory must be a list")
+    errors = physical_inventory_errors(containers, networks)
+    return errors, {
+        "container_count": len(containers),
+        "networks": [{key: item.get(key) for key in ("Name", "Driver", "Scope")}
+                     for item in networks if isinstance(item, dict)],
+    }
+
+
 def engine_preflight(args: argparse.Namespace) -> tuple[list[str], dict[str, Any]]:
     env = os.environ.copy()
     context = env.get("DOCKER_CONTEXT", "")
+    physical = getattr(args, "dedicated_physical_host", False)
     static_errors = preflight_errors(
         {},
         engine_version="unknown",
@@ -92,6 +122,7 @@ def engine_preflight(args: argparse.Namespace) -> tuple[list[str], dict[str, Any
         docker_host=args.docker_host,
         docker_context=context,
         dedicated_engine=args.dedicated_engine,
+        dedicated_physical_host=physical,
         profile=args.profile,
         expected_arch=args.arch,
     )
@@ -102,10 +133,15 @@ def engine_preflight(args: argparse.Namespace) -> tuple[list[str], dict[str, Any
     ))]
     if not args.engine_origin.strip():
         static_only.append("exact Engine origin is required")
-    if args.engine_package_id == "not-provided" or args.compose_package_id == "not-provided":
+    if any(not value.strip() or value == "not-provided" for value in
+           (args.engine_package_id, args.compose_package_id)):
         static_only.append("exact Engine and Compose package IDs, or not-applicable provenance, are required")
     if static_only:
         return static_only, {}
+    if physical:
+        socket_errors = physical_socket_errors(args.docker_host)
+        if socket_errors:
+            return socket_errors, {}
     env["DOCKER_HOST"] = args.docker_host
     try:
         server_version = docker(
@@ -113,7 +149,9 @@ def engine_preflight(args: argparse.Namespace) -> tuple[list[str], dict[str, Any
         ).stdout.strip()
         compose_version = docker(["compose", "version", "--short"], env=env, timeout=8).stdout.strip().removeprefix("v")
         info = json.loads(docker(["info", "--format", "{{json .}}"], env=env, timeout=8).stdout)
-    except (OSError, RuntimeError, subprocess.SubprocessError, json.JSONDecodeError) as error:
+        if not isinstance(info, dict):
+            raise ValueError("Docker info must be an object")
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
         return [f"dedicated Docker preflight could not collect exact Engine/Compose evidence: {type(error).__name__}"], {}
     errors = preflight_errors(
         info,
@@ -124,10 +162,12 @@ def engine_preflight(args: argparse.Namespace) -> tuple[list[str], dict[str, Any
         docker_host=args.docker_host,
         docker_context=context,
         dedicated_engine=args.dedicated_engine,
+        dedicated_physical_host=physical,
         profile=args.profile,
         expected_arch=args.arch,
     )
-    return errors, {
+    evidence = {
+        "target_mode": "dedicated-physical-host" if physical else "disposable-engine",
         "engine_version": server_version,
         "compose_version": compose_version,
         "engine_architecture": info.get("Architecture"),
@@ -142,6 +182,14 @@ def engine_preflight(args: argparse.Namespace) -> tuple[list[str], dict[str, Any
         "engine_package_id": args.engine_package_id,
         "compose_package_id": args.compose_package_id,
     }
+    if physical and not errors:
+        try:
+            inventory_errors, inventory = physical_host_inventory(env)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            return [f"physical host inventory could not be verified: {type(error).__name__}"], evidence
+        errors.extend(inventory_errors)
+        evidence["physical_host_inventory"] = inventory
+    return errors, evidence
 
 
 def _network_inspect(name: str, env: dict[str, str]) -> dict[str, Any]:
@@ -191,8 +239,12 @@ def _host_interfaces(project: str, env: dict[str, str]) -> dict[str, Any]:
 
 
 def _host_interfaces_direct(env: dict[str, str], image: str) -> dict[str, Any]:
+    project = env["COMPOSE_PROJECT_NAME"]
+    if not re.fullmatch(r"rf-netqual-[0-9a-f]{12}", project):
+        raise ValueError("invalid qualification project name")
     value, _status, _output = command_json(
-        ["docker", "run", "--rm", "--network", "host", image, "host-inspect"], env=env, timeout=8
+        ["docker", "run", "--rm", "--network", "host", "--label",
+         f"com.docker.compose.project={project}", image, "host-inspect"], env=env, timeout=8
     )
     return value
 
@@ -544,7 +596,7 @@ def _stale_network_rejected(project: str, env: dict[str, str]) -> bool:
         _matches, errors = network_matches_profile(raw, env["RF_PROFILE"])
         return bool(errors)
     finally:
-        docker(["network", "rm", name], env=env, timeout=8)
+        docker(["network", "rm", result.stdout.strip()], env=env, timeout=8)
         if docker(["network", "inspect", name], env=env, check=False).returncode == 0:
             raise RuntimeError("mismatched retained network survived scoped cleanup")
 
@@ -560,6 +612,22 @@ def _worker_linklocal_interfaces(routes: dict[str, Any]) -> list[str]:
     return sorted(set(interfaces))
 
 
+def _require_unused_project(project: str, env: dict[str, str], image: str) -> None:
+    """Establish ownership before any build or destructive cleanup is possible."""
+    if not re.fullmatch(r"rf-netqual-[0-9a-f]{12}", project):
+        raise ValueError("invalid qualification project name")
+    label = f"label=com.docker.compose.project={project}"
+    for command in (["network", "ls"], ["ps", "--all"], ["volume", "ls"]):
+        resources = docker([*command, "--quiet", "--filter", label], env=env).stdout.split()
+        if resources:
+            raise RuntimeError("random Compose project already has resources")
+    inspected = docker(["image", "inspect", image], env=env, check=False)
+    if inspected.returncode == 0:
+        raise RuntimeError("random qualification image already exists")
+    if "No such image" not in inspected.stderr:
+        raise RuntimeError("could not verify qualification image is absent")
+
+
 def _cleanup_project(
     project: str,
     env: dict[str, str],
@@ -567,8 +635,17 @@ def _cleanup_project(
     *,
     compose_down: bool,
     remove_image: bool = True,
+    project_owned: bool | None = None,
 ) -> dict[str, Any]:
     """Attempt each cleanup step independently and retain every failure."""
+    if not re.fullmatch(r"rf-netqual-[0-9a-f]{12}", project):
+        raise ValueError("invalid qualification project name")
+    if remove_image and image != f"rfnetqual/pi-network-canary:{project}":
+        raise ValueError("invalid qualification image name")
+    if project_owned is None:
+        project_owned = compose_down
+    if not project_owned and (compose_down or remove_image):
+        raise ValueError("cleanup requires established project ownership")
     evidence: dict[str, Any] = {
         "project": project,
         "compose_down_exit": None,
@@ -593,7 +670,7 @@ def _cleanup_project(
         cleanup = attempt(
             "compose_down",
             lambda: compose(
-                project, env, ["down", "--remove-orphans", "--volumes", "--rmi", "local"],
+                project, env, ["down"],
                 timeout=20, check=False,
             ),
         )
@@ -602,34 +679,37 @@ def _cleanup_project(
             evidence["compose_down_stderr"] = cleanup.stderr[-1000:]
             if cleanup.returncode != 0:
                 evidence["errors"]["compose_down"] = f"exit {cleanup.returncode}"
+    elif project_owned:
+        # Compose has not been started, so no Compose interpolation is needed.
+        evidence["compose_down_exit"] = 0
     else:
         evidence["errors"]["compose_down"] = "not attempted because project ownership was not established"
 
-    networks = attempt(
-        "network_list",
-        lambda: docker(
-            ["network", "ls", "--quiet", "--filter", f"label=com.docker.compose.project={project}"],
-            env=env, check=False,
-        ),
-    )
-    if networks is not None:
-        evidence["network_list_exit"] = networks.returncode
-        evidence["remaining_networks"] = networks.stdout.split()
-        if networks.returncode != 0:
-            evidence["errors"]["network_list"] = f"exit {networks.returncode}"
+    label = f"label=com.docker.compose.project={project}"
 
-    containers = attempt(
-        "container_list",
-        lambda: docker(
-            ["ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={project}"],
-            env=env, check=False,
-        ),
-    )
-    if containers is not None:
-        evidence["container_list_exit"] = containers.returncode
-        evidence["remaining_containers"] = containers.stdout.split()
-        if containers.returncode != 0:
-            evidence["errors"]["container_list"] = f"exit {containers.returncode}"
+    def check_remaining(kind: str, list_command: list[str], remove_command: list[str]) -> None:
+        def list_resources():
+            return docker([*list_command, "--quiet", "--filter", label], env=env, check=False)
+
+        result = attempt(f"{kind}_list", list_resources)
+        if result is not None and result.returncode == 0 and result.stdout.split() and project_owned:
+            ids = result.stdout.split()
+            # Only remove IDs returned by the exact project-label filter. Never prune.
+            if all(re.fullmatch(r"[0-9a-f]{12,64}", resource_id) for resource_id in ids):
+                removed = attempt(f"{kind}_remove", lambda: docker([*remove_command, *ids], env=env, check=False))
+                if removed is not None and removed.returncode != 0:
+                    evidence["errors"][f"{kind}_remove"] = f"exit {removed.returncode}"
+                result = attempt(f"{kind}_recheck", list_resources)
+            else:
+                evidence["errors"][f"{kind}_remove"] = "invalid resource ID; removal refused"
+        if result is not None:
+            evidence[f"{kind}_list_exit"] = result.returncode
+            evidence[f"remaining_{kind}s"] = result.stdout.split() if result.returncode == 0 else None
+            if result.returncode != 0:
+                evidence["errors"][f"{kind}_list"] = f"exit {result.returncode}"
+
+    check_remaining("container", ["ps", "--all"], ["rm", "--force"])
+    check_remaining("network", ["network", "ls"], ["network", "rm"])
 
     if remove_image:
         image_rm = attempt(
@@ -664,6 +744,7 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
     env["RF_DUMMY_BROKER_TOKEN"] = "synthetic-only-" + secrets.token_urlsafe(24)
     temp_path = Path(tempfile.mkdtemp(prefix="rf-netqual-"))
     cleanup_eligible = False
+    compose_started = False
     image_build_attempted = False
     evidence: dict[str, Any] = {
         "profile": args.profile,
@@ -679,9 +760,7 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         env["RF_TEST_KEY_B64"] = key_b64
         env["RF_TEST_CA_B64"] = ca_b64
         env["COMPOSE_PROJECT_NAME"] = project
-        existing = docker(["network", "ls", "--quiet", "--filter", f"label=com.docker.compose.project={project}"], env=env).stdout.strip()
-        if existing:
-            raise RuntimeError("random Compose project already has network resources")
+        _require_unused_project(project, env, env["RF_CANARY_IMAGE"])
         cleanup_eligible = True
         image_build_attempted = True
         docker(["build", "--file", str(ROOT / "Dockerfile"), "--tag", env["RF_CANARY_IMAGE"], str(ROOT)],
@@ -693,6 +772,7 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         compose(project, env, ["config", "--quiet"], timeout=10)
         host_v4_port = env["RF_HOST_IPV4_PORT"]
         host_v6_port = env["RF_HOST_IPV6_PORT"]
+        compose_started = True
         compose(project, env, ["up", "--detach", "provider", "broker", "lan-canary", "other-canary",
                                "egress-canary", "dns-canary", "host-canary"], timeout=40)
 
@@ -811,8 +891,9 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
     finally:
         evidence["cleanup"] = _cleanup_project(
             project, env, env["RF_CANARY_IMAGE"],
-            compose_down=cleanup_eligible,
+            compose_down=compose_started,
             remove_image=image_build_attempted,
+            project_owned=cleanup_eligible,
         )
         cleanup = evidence["cleanup"]
         if (
@@ -834,14 +915,16 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True, choices=sorted(PROFILE_COMPOSE))
-    parser.add_argument("--docker-host", required=True, help="loopback endpoint of a dedicated disposable engine")
+    parser.add_argument("--docker-host", required=True, help="dedicated loopback TCP endpoint or local system Unix socket")
     parser.add_argument("--expected-engine-version", required=True)
     parser.add_argument("--expected-compose-version", required=True)
     parser.add_argument("--engine-origin", required=True, help="exact provenance, e.g. upstream docker:dind image tag")
     parser.add_argument("--engine-package-id", default="not-provided", help="actual package ID or not-applicable; never inferred")
     parser.add_argument("--compose-package-id", default="not-provided", help="actual Compose package ID or not-applicable; never inferred")
     parser.add_argument("--arch", required=True, choices=("amd64", "arm64"))
-    parser.add_argument("--dedicated-engine", action="store_true", help="confirm the loopback engine is disposable and isolated")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--dedicated-engine", action="store_true", help="confirm the loopback engine is disposable and isolated")
+    target.add_argument("--dedicated-physical-host", action="store_true", help="confirm this Linux host is dedicated to this test with no concurrent Docker use")
     parser.add_argument("--output", type=Path, required=True)
     return parser
 
@@ -859,6 +942,7 @@ def main() -> int:
             "engine_origin": args.engine_origin,
             "engine_package_id": args.engine_package_id,
             "compose_package_id": args.compose_package_id,
+            "engine": engine,
             "probe_count": 0,
             "skipped_tests": [],
             "preflight_errors": errors,
