@@ -113,7 +113,7 @@ qualification-only increment; no Rust source changed in this increment:
 - Managed fleet fixture Python tests: 21 passed.
 - `npm run fallow:audit` and `npm run fallow:legacy-audit` reported no issues
   against `7ae3a20`.
-- New qualification preflight/evidence parser suite: 24 passed, including the
+- New qualification preflight/evidence parser suite: 38 passed, including the
   real operator CLI's fail-closed path, exact profile/version matching,
   positive-control gating, DNS resolver parsing, and cleanup rejection.
 - New canary Compose files rendered with both Compose 2.40.3 and the downloaded
