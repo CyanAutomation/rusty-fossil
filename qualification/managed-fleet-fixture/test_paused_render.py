@@ -10,6 +10,8 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("render_paused.py")
 SPEC = importlib.util.spec_from_file_location("render_paused", SCRIPT)
+if SPEC is None or SPEC.loader is None:
+    raise ImportError(f"Could not load module from {SCRIPT}")
 RENDER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RENDER)
 
