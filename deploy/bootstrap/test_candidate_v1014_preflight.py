@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy/bootstrap/install-rusty-fossil-v1014.sh"
@@ -115,6 +116,12 @@ class DockerHostPreflightTests(unittest.TestCase):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(str(socket_path))
         socket_path.chmod(0o660)
+        if endpoint and endpoint.startswith("unix://"):
+            endpoint_path = Path(endpoint[len("unix://"):])
+            if endpoint_path != socket_path:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(str(endpoint_path))
+                endpoint_path.chmod(0o660)
 
         call_log = root / "calls.log"
         info = {**GOOD_INFO, "MemoryLimit": memory_limit, "Architecture": os.uname().machine}
@@ -130,7 +137,7 @@ class DockerHostPreflightTests(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             f"with open({str(call_log)!r}, 'a', encoding='utf-8') as log:\n"
-            "    log.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "    log.write('\\t'.join((os.environ.get('DOCKER_HOST', ''), os.environ.get('DOCKER_SOCKET_PATH', ''), os.environ.get('DOCKER_GID', ''), ' '.join(sys.argv[1:]))) + '\\n')\n"
             "args = sys.argv[1:]\n"
             "if args == ['context', 'show']:\n"
             "    print('fixture-context')\n"
@@ -176,6 +183,62 @@ class DockerHostPreflightTests(unittest.TestCase):
         ]
         return temporary, data, call_log, env, args
 
+    def test_host_check_pins_context_endpoint_socket_and_group_for_compose(self):
+        with tempfile.TemporaryDirectory(prefix="rf-v1014-context-") as temporary:
+            socket_path = Path(temporary) / "context-docker.sock"
+            fixture, data, call_log, env, args = self.make_cli_fixture(
+                memory_limit=True, endpoint=f"unix://{socket_path}"
+            )
+            self.addCleanup(fixture.cleanup)
+            env.pop("DOCKER_HOST")
+            env["DOCKER_CONTEXT"] = "fixture-context"
+            env["DOCKER_SOCKET_PATH"] = "/tmp/not-the-selected-daemon.sock"
+            env["DOCKER_GID"] = "9999"
+            with patch.dict(os.environ, env, clear=True):
+                checked = bootstrap["host_check"]("rf-v1014-preflight")
+
+            expected_endpoint = f"unix://{socket_path}"
+            self.assertEqual(checked["DOCKER_HOST"], expected_endpoint)
+            self.assertEqual(checked["DOCKER_SOCKET_PATH"], str(socket_path))
+            self.assertEqual(checked["DOCKER_GID"], str(socket_path.stat().st_gid))
+            self.assertEqual(checked["RUSTY_FOSSIL_COMPOSE_PROJECT_NAME"], "rf-v1014-preflight")
+
+    def test_actual_installer_cli_uses_distinct_local_context_socket_and_group(self):
+        with tempfile.TemporaryDirectory(prefix="rf-v1014-context-") as temporary:
+            socket_path = Path(temporary) / "context-docker.sock"
+            fixture, data, call_log, env, args = self.make_cli_fixture(
+                memory_limit=False, endpoint=f"unix://{socket_path}"
+            )
+            self.addCleanup(fixture.cleanup)
+            env.pop("DOCKER_HOST")
+            env["DOCKER_CONTEXT"] = "fixture-context"
+            env["DOCKER_SOCKET_PATH"] = "/tmp/not-the-selected-daemon.sock"
+            env["DOCKER_GID"] = "9999"
+            result = subprocess.run(args + ["--dry-run"], env=env, capture_output=True, text=True, check=False)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 2, output)
+            self.assertIn("MemoryLimit", output)
+            calls = [line.split("\t") for line in call_log.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(call[3] == "context inspect fixture-context --format {{.Endpoints.docker.Host}}" for call in calls))
+            daemon_calls = [call for call in calls if call[3].startswith(("compose version", "info --format"))]
+            self.assertEqual([call[3] for call in daemon_calls], ["compose version", "info --format {{json .}}"])
+            self.assertTrue(all(call[:3] == [f"unix://{socket_path}", str(socket_path), str(socket_path.stat().st_gid)]
+                                for call in daemon_calls))
+            self.assertFalse(any(line.startswith("curl ") for line in call_log.read_text(encoding="utf-8").splitlines()))
+
+    def test_actual_installer_cli_rejects_docker_host_context_ambiguity(self):
+        temporary, data, call_log, env, args = self.make_cli_fixture(memory_limit=False)
+        self.addCleanup(temporary.cleanup)
+        env["DOCKER_CONTEXT"] = "fixture-context"
+        result = subprocess.run(args + ["--install"], env=env, capture_output=True, text=True, check=False)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertIn("DOCKER_CONTEXT and DOCKER_HOST are both set", output)
+        self.assertFalse(call_log.exists(), "ambiguous daemon selection must stop before Docker or curl calls")
+        self.assertEqual(sorted(path.relative_to(data).as_posix() for path in data.rglob("*")), [
+            "state", "state/fleet-identity", "state/fleet-identity/fixture-node-1.pk8"
+        ])
+
     def test_actual_installer_cli_blocks_downloads_and_host_changes_when_memory_limit_is_false(self):
         temporary, data, call_log, env, args = self.make_cli_fixture(memory_limit=False)
         self.addCleanup(temporary.cleanup)
@@ -185,14 +248,23 @@ class DockerHostPreflightTests(unittest.TestCase):
         }
         for mode in ("--dry-run", "--install"):
             with self.subTest(mode=mode):
+                call_log.write_text("", encoding="utf-8")
                 result = subprocess.run(args + [mode], env=env, capture_output=True, text=True, check=False)
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 2, output)
                 self.assertIn("MemoryLimit", output)
-                calls = call_log.read_text(encoding="utf-8")
-                self.assertIn("info --format", calls)
-                self.assertNotIn("curl ", calls)
-                self.assertNotRegex(calls, r"compose .*\b(pull|up|create|restart)\b")
+                calls = call_log.read_text(encoding="utf-8").splitlines()
+                docker_calls = [line.split("\t") for line in calls if not line.startswith("curl ")]
+                self.assertEqual([call[3] for call in docker_calls], [
+                    "compose version", "info --format {{json .}}"
+                ])
+                self.assertTrue(all(call[:3] == [env["DOCKER_HOST"],
+                                                 env["DOCKER_HOST"][len("unix://"):],
+                                                 str(Path(env["DOCKER_HOST"][len("unix://"):]).stat().st_gid)]
+                                    for call in docker_calls))
+                self.assertFalse(any(line.startswith("curl ") for line in calls))
+                self.assertFalse(any(call[3].startswith("compose ") and call[3] != "compose version"
+                                     for call in docker_calls))
                 after = {
                     path.relative_to(data): (stat.S_IMODE(path.stat().st_mode), path.read_bytes() if path.is_file() else None)
                     for path in (data, *data.rglob("*"))

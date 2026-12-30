@@ -112,8 +112,14 @@ conditions checked by `fossil-supervisord`. Missing, false, malformed, or
 unreachable daemon evidence, an inaccessible local socket, and remote or
 non-Unix Docker contexts stop the installer with exit code 2. Unsupported
 hosts do not download images, provision a Compose project, or write install
-state. This is evidence reported by Docker; it does not prove that a running
-container's memory limit is enforced.
+state. When a local socket is selected, bootstrap pins both `DOCKER_HOST` and
+`DOCKER_SOCKET_PATH` to that exact Unix socket and passes the validated socket
+group as `DOCKER_GID` to subsequent helper operations. The authenticated
+helper persists the socket path, derives the Compose group from that same path,
+and the Compose template mounts that socket and adds that group to the
+supervisor. Setting both `DOCKER_HOST` and `DOCKER_CONTEXT` is rejected as
+ambiguous. This is evidence reported by Docker; it does not prove that a
+running container's memory limit is enforced.
 
 When Docker reports `MemoryLimit=false`, check the local kernel before making
 any Pi-specific change. The bootstrap compares the cgroup v2 controller list
@@ -147,25 +153,66 @@ describes recent kernel and boot argument behavior; see also the official
 
 Memory enforcement is a separate operator qualification. After Docker reports
 memory support, use a small, approved probe image that is already available
-locally and contains Python 3. This disposable container intentionally exceeds
-its 64 MiB memory limit; a `docker run` exit status of 137 demonstrates that
-the process was killed at the limit. `--pull=never` prevents an image download.
-Only run this probe on a host with enough headroom for its brief 128 MiB
-allocation if enforcement is not active.
+locally and contains Python 3. The named disposable container below uses no
+network, has CPU, process, and memory caps, and is always removed by the shell
+trap. `--pull=never` prevents an image download. Only run this probe on a host
+with enough headroom for its brief 128 MiB allocation if enforcement is not
+active. It records the actual cgroup v2 `memory.max` or cgroup v1
+`memory.limit_in_bytes` visible inside the container before allocating memory.
 
-    PROBE_IMAGE=approved-local-python-image
-    set +e
-    docker run --rm --pull=never --network none --read-only --cpus=0.25 \
-      --memory=64m --memory-swap=64m --pids-limit=16 --cap-drop=ALL \
-      --security-opt=no-new-privileges --entrypoint python3 "$PROBE_IMAGE" \
-      -c 'x = bytearray(128 * 1024 * 1024); print(len(x))'
-    status=$?
     set -e
+    PROBE_IMAGE=approved-local-python-image
+    PROBE_NAME="rf-memory-probe-$$"
+    PROBE_LOG="$(mktemp)"
+    probe_pass=0
+    cleanup_probe() {
+      docker rm -f "$PROBE_NAME" >/dev/null 2>&1 || true
+      if [ "$probe_pass" -eq 1 ]; then
+        rm -f -- "$PROBE_LOG"
+      else
+        printf 'Probe output retained at %s\n' "$PROBE_LOG" >&2
+      fi
+    }
+    if docker inspect "$PROBE_NAME" >/dev/null 2>&1; then
+      rm -f -- "$PROBE_LOG"
+      echo "refusing to reuse existing container $PROBE_NAME" >&2
+      exit 1
+    fi
+    trap cleanup_probe EXIT
+    docker image inspect "$PROBE_IMAGE" >/dev/null
+    status=0
+    docker run --name "$PROBE_NAME" --pull=never --network none --read-only --cpus=0.25 \
+      --memory=64m --memory-swap=64m --pids-limit=16 --cap-drop=ALL \
+      --security-opt=no-new-privileges --entrypoint python3 "$PROBE_IMAGE" -c '
+    from pathlib import Path
+    limits = [("v2", Path("/sys/fs/cgroup/memory.max")),
+              ("v1", Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"))]
+    for version, path in limits:
+        if path.is_file():
+            limit = path.read_text().strip()
+            print(f"effective-limit={version}:{limit}", flush=True)
+            if limit != "67108864":
+                raise SystemExit("64 MiB cgroup limit is not effective; allocation skipped")
+            break
+    else:
+        raise SystemExit("container memory cgroup limit file is unavailable")
+    x = bytearray(128 * 1024 * 1024)
+    print(len(x))
+    ' >"$PROBE_LOG" 2>&1 || status=$?
     test "$status" -eq 137
+    case "$(sed -n 's/^effective-limit=//p' "$PROBE_LOG")" in
+      v2:67108864|v1:67108864) ;;
+      *) echo "unexpected effective cgroup memory limit" >&2; exit 1 ;;
+    esac
+    test "$(docker inspect --format '{{.State.ExitCode}}' "$PROBE_NAME")" = 137
+    test "$(docker inspect --format '{{.State.OOMKilled}}' "$PROBE_NAME")" = true
+    probe_pass=1
 
-Do not treat Docker's declared `MemoryLimit` field or `docker inspect` output as
-this enforcement result. If the probe exits differently, preserve the output
-and fail qualification until the operator understands why.
+The probe passes only when the cgroup file shows exactly 64 MiB and Docker
+reports both exit code 137 and `State.OOMKilled=true`. An exit code of 137 by
+itself establishes only that the process received `SIGKILL`; a declared
+container limit by itself is not proof of enforcement. If any check differs,
+preserve the output and fail qualification until the operator understands why.
 
 ## Recovery
 

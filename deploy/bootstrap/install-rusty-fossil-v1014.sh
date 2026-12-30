@@ -193,6 +193,7 @@ def validate_local_socket(path, access=os.access):
     if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_gid == 0
             or stat.S_IMODE(metadata.st_mode) & 0o007 or not access(path, os.R_OK | os.W_OK)):
         fail("local Docker Unix socket is missing, invalid, root-group-owned, or inaccessible; check Docker daemon and socket permission")
+    return metadata.st_gid
 
 
 def selected_docker_endpoint():
@@ -287,9 +288,14 @@ def host_check(project):
     if os.getuid() == 0:
         fail("run as the approved non-root service account")
     endpoint, sock = selected_docker_endpoint()
-    validate_local_socket(sock)
+    socket_gid = validate_local_socket(sock)
+    socket_path = endpoint[len("unix://"):]
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
            "HOME": str(Path.home()), "DOCKER_HOST": endpoint,
+           # The signed Compose template binds DOCKER_SOCKET_PATH and adds the
+           # same socket's group. Pin both values from the exact endpoint that
+           # was validated and queried above, regardless of caller overrides.
+           "DOCKER_SOCKET_PATH": socket_path, "DOCKER_GID": str(socket_gid),
            "RUSTY_FOSSIL_COMPOSE_PROJECT_NAME": project}
     try:
         command(["docker", "compose", "version"], env)
