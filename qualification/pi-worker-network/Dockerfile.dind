@@ -1,0 +1,17 @@
+FROM alpine:3.20.6@sha256:de4fe7064d8f98419ea6b49190df1abbf43450c1702eeb864fe9ced453c1cc5f
+
+RUN apk add --no-cache ca-certificates ip6tables iptables iptables-legacy openssl pigz shadow-uidmap xz
+
+ARG DOCKER_ARCH
+ARG DOCKER_VERSION
+COPY docker.tgz /tmp/docker.tgz
+RUN set -eu; \
+    case "$DOCKER_ARCH" in x86_64|aarch64) ;; *) echo "unsupported Docker static architecture: $DOCKER_ARCH" >&2; exit 2 ;; esac; \
+    case "$DOCKER_VERSION" in 26.1.5|29.9.2) ;; *) echo "unsupported Docker engine version: $DOCKER_VERSION" >&2; exit 2 ;; esac; \
+    tar --extract --file /tmp/docker.tgz --strip-components 1 --directory /usr/local/bin/ --no-same-owner; \
+    rm /tmp/docker.tgz; \
+    dockerd --version
+
+EXPOSE 2375
+ENTRYPOINT ["dockerd"]
+CMD ["--host=unix:///var/run/docker.sock", "--host=tcp://0.0.0.0:2375", "--label=rf.network-qualification=dedicated"]

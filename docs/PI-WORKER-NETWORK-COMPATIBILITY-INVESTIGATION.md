@@ -113,7 +113,7 @@ qualification-only increment; no Rust source changed in this increment:
 - Managed fleet fixture Python tests: 21 passed.
 - `npm run fallow:audit` and `npm run fallow:legacy-audit` reported no issues
   against `7ae3a20`.
-- New qualification preflight/evidence parser suite: 21 passed, including the
+- New qualification preflight/evidence parser suite: 23 passed, including the
   real operator CLI's fail-closed path, exact profile/version matching,
   positive-control gating, DNS resolver parsing, and cleanup rejection.
 - New canary Compose files rendered with both Compose 2.40.3 and the downloaded
@@ -160,7 +160,7 @@ release asset changed.
 [`qualification/pi-worker-network`](../qualification/pi-worker-network/README.md)
 now contains a test-only Compose project, local HTTPS broker and synthetic
 canaries, an exact-version/rootful/cgroup/seccomp preflight, a bounded probe
-runner, evidence parser, and 20 fail-closed unit regressions. The synthetic
+runner, evidence parser, and 23 fail-closed unit regressions. The synthetic
 worker is non-root, read-only, has all capabilities dropped and resource caps,
 receives only a dummy broker token and public CA data, and has no host mounts,
 Docker socket, or published ports. Positive controls surround the denial
@@ -175,16 +175,26 @@ assertion or exact package provenance is missing. CI accepts a completed
 `NO-GO` only after all positive controls, all probes, per-query DNS timeouts,
 and scoped cleanup are verified.
 
-The PR workflow is configured for four fresh hosted cells: upstream
-Docker-in-Docker 26.1.5 / Compose 2.26.1 and Docker-in-Docker 29.9.2 / Compose
-2.40.3 on AMD64 and ARM64. Compose binaries are checksum-verified. These upstream
-OCI images are not Debian `docker.io` packages. The current Cloud environment
-cannot run privileged DinD or inspect a physical bridge, so neither Engine
-matrix has run here; CI execution is pending. The local rootless daemon was not
-used by the harness. A synthetic non-internal bridge canary tests direct
-reachability to a controlled external-network endpoint; it does not contact or
-prove denial to arbitrary public Internet addresses. No public site request is
-made.
+The PR workflow has four fresh hosted cells: Docker Engine 26.1.5 / Compose
+2.26.1 and Docker Engine 29.9.2 / Compose 2.40.3 on AMD64 and ARM64. Each cell
+builds a temporary DIND container from a digest-pinned Alpine base and the
+exact Docker official Linux static archive, then binds its daemon API to
+runner loopback only. The daemon's qualification label is checked before any
+network is created. These are upstream static binaries, not Debian `docker.io`
+packages. Compose binaries are checksum-verified. This tests upstream Engine
+behavior and the Compose versions, not Debian package-specific patches or a
+Raspberry Pi kernel. The local rootless daemon is not used by the harness. A
+synthetic non-internal bridge canary tests direct reachability to a controlled
+external-network endpoint; it does not contact or prove denial to arbitrary
+public Internet addresses. No public site request is made.
+
+The first PR workflow run did not reach the network probes: the Docker Hub
+`docker:26.1.5-dind` tag returned `manifest unknown`, and the Compose plugin
+version check read the runner's existing plugin because the downloaded
+`DOCKER_CONFIG` setting had only been written for later steps. The workflow now
+builds its own pinned, temporary DIND image from Docker's official static
+archive and exports the plugin config in the same step. The next hosted matrix
+run must complete before any probe result is reported.
 
 This is qualification tooling, not a production supervisor network validator.
 It does not exercise the Rust supervisor's real worker creation path and does

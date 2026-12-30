@@ -57,14 +57,19 @@ cleanup removes only this run's project and image.
 
 ## GitHub-hosted matrix
 
-The workflow uses a fresh GitHub-hosted VM for each matrix cell and a separate
-privileged Docker-in-Docker service inside that VM. The service uses the
-upstream `docker:26.1.5-dind` or `docker:29.9.2-dind` OCI tag; those are not
-Debian `docker.io` packages. Compose 2.26.1 and 2.40.3 binaries are installed
-from the official release with the corresponding published `.sha256` file
-checked before use. The matrix covers AMD64 and ARM64. This tests upstream
-Engine behavior and the Compose versions, not Debian package-specific patches
-or a Raspberry Pi kernel.
+The workflow uses a fresh GitHub-hosted VM for each matrix cell. It builds a
+temporary DIND image from a digest-pinned Alpine base and the exact Docker
+official static archive for Engine 26.1.5 or 29.9.2, then starts that engine in
+a privileged, disposable container. Its API is published only on runner
+loopback, and the daemon advertises the qualification-only marker checked by
+the harness. This is an upstream static-binary test, not a Debian `docker.io`
+package test. Compose 2.26.1 and 2.40.3 binaries are installed from the
+official release with the corresponding published `.sha256` file checked
+before use. The downloaded Docker static archive SHA-256 is stored in each raw
+evidence record, and the daemon's reported version is checked against the
+matrix. The matrix covers AMD64 and ARM64. It tests upstream Engine
+behavior and the Compose versions, not Debian package-specific patches or a
+Raspberry Pi kernel.
 
 The workflow artifact is raw per-cell evidence. A cell may record `NO-GO`
 while the workflow confirms that the probe ran and fail-closed disposition was

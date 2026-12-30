@@ -46,27 +46,57 @@ jobs:
             engine: 29.9.2
             compose: 2.40.3
             profile: native-isolated
-    services:
-      docker:
-        image: docker:${{ matrix.engine }}-dind
-        env:
-          DOCKER_TLS_CERTDIR: ""
-        ports:
-          - 127.0.0.1:2375:2375
-        options: >-
-          --privileged
-          --health-cmd "docker info"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 30
     env:
-      DOCKER_HOST: tcp://127.0.0.1:2375
       COMPOSE_VERSION: ${{ matrix.compose }}
       EXPECTED_ENGINE_VERSION: ${{ matrix.engine }}
       EXPECTED_ARCH: ${{ matrix.arch }}
       NETWORK_PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Start isolated pinned Docker Engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset DOCKER_HOST DOCKER_CONTEXT
+          case "$RUNNER_ARCH" in
+            X64) docker_arch=x86_64 ;;
+            ARM64) docker_arch=aarch64 ;;
+            *) echo "unsupported runner architecture: $RUNNER_ARCH" >&2; exit 2 ;;
+          esac
+          container="rf-netqual-dind-${EXPECTED_ENGINE_VERSION//./-}-$EXPECTED_ARCH"
+          image="rf-netqual-dind:$EXPECTED_ENGINE_VERSION"
+          build_context="$(mktemp -d "$RUNNER_TEMP/pi-worker-dind-build.XXXXXX")"
+          trap 'rm -rf "$build_context"' EXIT
+          cp qualification/pi-worker-network/Dockerfile.dind "$build_context/Dockerfile"
+          archive_url="https://download.docker.com/linux/static/stable/$docker_arch/docker-$EXPECTED_ENGINE_VERSION.tgz"
+          curl --fail --silent --show-error --location "$archive_url" --output "$build_context/docker.tgz"
+          docker_archive_sha256="$(sha256sum "$build_context/docker.tgz" | cut -d ' ' -f 1)"
+          echo "Docker static archive SHA-256: $docker_archive_sha256"
+          docker --host=unix:///var/run/docker.sock build --pull \
+            --build-arg "DOCKER_ARCH=$docker_arch" \
+            --build-arg "DOCKER_VERSION=$EXPECTED_ENGINE_VERSION" \
+            --tag "$image" \
+            "$build_context"
+          docker --host=unix:///var/run/docker.sock run --privileged --detach \
+            --name "$container" \
+            --publish 127.0.0.1:2375:2375 \
+            "$image"
+          for attempt in $(seq 1 30); do
+            if DOCKER_HOST=tcp://127.0.0.1:2375 docker info >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              docker --host=unix:///var/run/docker.sock logs "$container"
+              exit 2
+            fi
+            sleep 2
+          done
+          test "$(DOCKER_HOST=tcp://127.0.0.1:2375 docker version --format '{{.Server.Version}}')" = "$EXPECTED_ENGINE_VERSION"
+          echo "DOCKER_ARCHIVE_SHA256=$docker_archive_sha256" >> "$GITHUB_ENV"
+          echo "DOCKER_ARCHIVE_URL=$archive_url" >> "$GITHUB_ENV"
+          echo "DOCKER_HOST=tcp://127.0.0.1:2375" >> "$GITHUB_ENV"
+          echo "DOCKER_CONTEXT=" >> "$GITHUB_ENV"
 
       - name: Install exact Compose release with its published checksum
         shell: bash
@@ -84,6 +114,7 @@ jobs:
           curl --fail --silent --show-error --location "$release/$asset.sha256" -o "$RUNNER_TEMP/compose-download/$asset.sha256"
           (cd "$RUNNER_TEMP/compose-download" && sha256sum --check "$asset.sha256")
           install -m 0755 "$RUNNER_TEMP/compose-download/$asset" "$RUNNER_TEMP/docker-config/cli-plugins/docker-compose"
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
           echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
           test "$(docker compose version --short)" = "$COMPOSE_VERSION"
 
@@ -121,8 +152,8 @@ jobs:
             --docker-host "$DOCKER_HOST" \
             --expected-engine-version "$EXPECTED_ENGINE_VERSION" \
             --expected-compose-version "$COMPOSE_VERSION" \
-            --engine-origin "upstream docker-library/docker:${EXPECTED_ENGINE_VERSION}-dind OCI image; not Debian docker.io" \
-            --engine-package-id "not-applicable (upstream OCI image)" \
+            --engine-origin "${DOCKER_ARCHIVE_URL} sha256:${DOCKER_ARCHIVE_SHA256}; isolated disposable DIND; not Debian docker.io" \
+            --engine-package-id "not-applicable (upstream static binary, not a Debian package)" \
             --compose-package-id "Docker Compose v${COMPOSE_VERSION} upstream binary; release checksum verified" \
             --arch "$EXPECTED_ARCH" \
             --dedicated-engine \
@@ -136,6 +167,17 @@ jobs:
           else
             echo "Recorded PROBES-PASSED-NO-ACTIVATION; no runtime activation is authorized."
           fi
+
+      - name: Remove isolated daemon from runner Docker Engine
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          docker --host=unix:///var/run/docker.sock rm --force \
+            "rf-netqual-dind-${EXPECTED_ENGINE_VERSION//./-}-$EXPECTED_ARCH" >/dev/null 2>&1
+          docker --host=unix:///var/run/docker.sock image rm \
+            "rf-netqual-dind:$EXPECTED_ENGINE_VERSION" >/dev/null 2>&1
+          true
 
       - name: Upload raw qualification evidence
         if: always()
