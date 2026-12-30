@@ -59,29 +59,34 @@ jobs:
         run: |
           set -euo pipefail
           unset DOCKER_HOST DOCKER_CONTEXT
-          case "$RUNNER_ARCH" in
-            X64) docker_arch=x86_64 ;;
-            ARM64) docker_arch=aarch64 ;;
-            *) echo "unsupported runner architecture: $RUNNER_ARCH" >&2; exit 2 ;;
-          esac
           container="rf-netqual-dind-${EXPECTED_ENGINE_VERSION//./-}-$EXPECTED_ARCH"
-          image="rf-netqual-dind:$EXPECTED_ENGINE_VERSION"
-          build_context="$(mktemp -d "$RUNNER_TEMP/pi-worker-dind-build.XXXXXX")"
-          trap 'rm -rf "$build_context"' EXIT
-          cp qualification/pi-worker-network/Dockerfile.dind "$build_context/Dockerfile"
-          archive_url="https://download.docker.com/linux/static/stable/$docker_arch/docker-$EXPECTED_ENGINE_VERSION.tgz"
-          curl --fail --silent --show-error --location "$archive_url" --output "$build_context/docker.tgz"
-          docker_archive_sha256="$(sha256sum "$build_context/docker.tgz" | cut -d ' ' -f 1)"
-          echo "Docker static archive SHA-256: $docker_archive_sha256"
-          docker --host=unix:///var/run/docker.sock build --pull \
-            --build-arg "DOCKER_ARCH=$docker_arch" \
-            --build-arg "DOCKER_VERSION=$EXPECTED_ENGINE_VERSION" \
-            --tag "$image" \
-            "$build_context"
-          docker --host=unix:///var/run/docker.sock run --privileged --detach \
-            --name "$container" \
-            --publish 127.0.0.1:2375:2375 \
-            "$image"
+          run_args=(--privileged --detach --name "$container" --publish 127.0.0.1:2375:2375 --env DOCKER_TLS_CERTDIR=)
+          case "$EXPECTED_ENGINE_VERSION:$NETWORK_PROFILE" in
+            26.1.5:inhibit-ipv4)
+              image="earthly/dind:alpine-3.20-docker-26.1.5-r0-20240729090226@sha256:d5e41b181f38e04078c7b57e4ceae16465931ecd8f55092332a80f53f68a81d9"
+              ;;
+            29.9.2:native-isolated)
+              image="docker:29.9.2-dind@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977"
+              ;;
+            *) echo "unsupported Engine/profile pair: $EXPECTED_ENGINE_VERSION:$NETWORK_PROFILE" >&2; exit 2 ;;
+          esac
+          echo "DOCKER_IMAGE=$image" >> "$GITHUB_ENV"
+          docker --host=unix:///var/run/docker.sock pull "$image"
+          if [ "$EXPECTED_ENGINE_VERSION" = "26.1.5" ]; then
+            docker --host=unix:///var/run/docker.sock run "${run_args[@]}" \
+              --entrypoint dockerd \
+              "$image" \
+              --host=unix:///var/run/docker.sock \
+              --host=tcp://0.0.0.0:2375 \
+              --storage-driver=vfs \
+              --label=rf.network-qualification=dedicated
+          else
+            docker --host=unix:///var/run/docker.sock run "${run_args[@]}" \
+              "$image" \
+              --feature=containerd-snapshotter=false \
+              --storage-driver=vfs \
+              --label=rf.network-qualification=dedicated
+          fi
           for attempt in $(seq 1 30); do
             if DOCKER_HOST=tcp://127.0.0.1:2375 docker info >/dev/null 2>&1; then
               break
@@ -93,8 +98,6 @@ jobs:
             sleep 2
           done
           test "$(DOCKER_HOST=tcp://127.0.0.1:2375 docker version --format '{{.Server.Version}}')" = "$EXPECTED_ENGINE_VERSION"
-          echo "DOCKER_ARCHIVE_SHA256=$docker_archive_sha256" >> "$GITHUB_ENV"
-          echo "DOCKER_ARCHIVE_URL=$archive_url" >> "$GITHUB_ENV"
           echo "DOCKER_HOST=tcp://127.0.0.1:2375" >> "$GITHUB_ENV"
           echo "DOCKER_CONTEXT=" >> "$GITHUB_ENV"
 
@@ -152,8 +155,8 @@ jobs:
             --docker-host "$DOCKER_HOST" \
             --expected-engine-version "$EXPECTED_ENGINE_VERSION" \
             --expected-compose-version "$COMPOSE_VERSION" \
-            --engine-origin "${DOCKER_ARCHIVE_URL} sha256:${DOCKER_ARCHIVE_SHA256}; isolated disposable DIND; not Debian docker.io" \
-            --engine-package-id "not-applicable (upstream static binary, not a Debian package)" \
+            --engine-origin "${DOCKER_IMAGE}; isolated disposable DIND; upstream OCI image, not Debian docker.io" \
+            --engine-package-id "not-applicable (upstream OCI image, not a Debian package)" \
             --compose-package-id "Docker Compose v${COMPOSE_VERSION} upstream binary; release checksum verified" \
             --arch "$EXPECTED_ARCH" \
             --dedicated-engine \
@@ -173,10 +176,12 @@ jobs:
         shell: bash
         run: |
           set +e
+          unset DOCKER_HOST DOCKER_CONTEXT
           docker --host=unix:///var/run/docker.sock rm --force \
+            --volumes \
             "rf-netqual-dind-${EXPECTED_ENGINE_VERSION//./-}-$EXPECTED_ARCH" >/dev/null 2>&1
           docker --host=unix:///var/run/docker.sock image rm \
-            "rf-netqual-dind:$EXPECTED_ENGINE_VERSION" >/dev/null 2>&1
+            "${DOCKER_IMAGE:-}" >/dev/null 2>&1
           true
 
       - name: Upload raw qualification evidence

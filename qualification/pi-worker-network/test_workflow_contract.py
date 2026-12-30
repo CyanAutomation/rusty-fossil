@@ -19,17 +19,19 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertLess(self.workflow.index(export), self.workflow.index(version_check))
 
     def test_matrix_starts_a_pinned_dedicated_daemon(self):
-        dockerfile = (ROOT / "Dockerfile.dind").read_text(encoding="utf-8")
-        self.assertIn("Dockerfile.dind", self.workflow)
-        self.assertIn("run --privileged", self.workflow)
+        self.assertIn("earthly/dind:alpine-3.20-docker-26.1.5-r0-20240729090226@sha256:d5e41b181f38e04078c7b57e4ceae16465931ecd8f55092332a80f53f68a81d9", self.workflow)
+        self.assertIn("docker:29.9.2-dind@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977", self.workflow)
+        self.assertIn('pull "$image"', self.workflow)
+        self.assertIn("run_args=(--privileged", self.workflow)
+        self.assertIn('run "${run_args[@]}"', self.workflow)
+        self.assertIn("--entrypoint dockerd", self.workflow)
         self.assertIn("docker --host=unix:///var/run/docker.sock", self.workflow)
         self.assertIn("127.0.0.1:2375:2375", self.workflow)
-        self.assertNotIn("image: docker:${{ matrix.engine }}-dind", self.workflow)
-        self.assertIn("--label=rf.network-qualification=dedicated", dockerfile)
-        self.assertIn("https://download.docker.com/linux/static/stable", self.workflow)
-        self.assertIn("DOCKER_ARCHIVE_SHA256", self.workflow)
-        self.assertIn("COPY docker.tgz /tmp/docker.tgz", dockerfile)
-        self.assertIn('case "$DOCKER_VERSION" in 26.1.5|29.9.2)', dockerfile)
+        self.assertIn("--label=rf.network-qualification=dedicated", self.workflow)
+        self.assertIn("--storage-driver=vfs", self.workflow)
+        self.assertIn("--feature=containerd-snapshotter=false", self.workflow)
+        self.assertIn("DOCKER_IMAGE", self.workflow)
+        self.assertNotIn("download.docker.com", self.workflow)
 
 
 if __name__ == "__main__":

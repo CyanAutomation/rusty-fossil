@@ -176,12 +176,12 @@ assertion or exact package provenance is missing. CI accepts a completed
 and scoped cleanup are verified.
 
 The PR workflow has four fresh hosted cells: Docker Engine 26.1.5 / Compose
-2.26.1 and Docker Engine 29.9.2 / Compose 2.40.3 on AMD64 and ARM64. Each cell
-builds a temporary DIND container from a digest-pinned Alpine base and the
-exact Docker official Linux static archive, then binds its daemon API to
-runner loopback only. The daemon's qualification label is checked before any
-network is created. These are upstream static binaries, not Debian `docker.io`
-packages. Compose binaries are checksum-verified. This tests upstream Engine
+2.26.1 and Docker Engine 29.9.2 / Compose 2.40.3 on AMD64 and ARM64. It pulls
+digest-pinned multi-architecture DIND images: Earthly's Alpine-based image for
+Engine 26.1.5 and Docker's official DIND image for Engine 29.9.2. Each daemon
+API is bound to runner loopback only, and its qualification label is checked
+before any network is created. These upstream OCI images are not Debian
+`docker.io` packages. Compose binaries are checksum-verified. This tests upstream Engine
 behavior and the Compose versions, not Debian package-specific patches or a
 Raspberry Pi kernel. The local rootless daemon is not used by the harness. A
 synthetic non-internal bridge canary tests direct reachability to a controlled
@@ -191,10 +191,21 @@ public Internet addresses. No public site request is made.
 The first PR workflow run did not reach the network probes: the Docker Hub
 `docker:26.1.5-dind` tag returned `manifest unknown`, and the Compose plugin
 version check read the runner's existing plugin because the downloaded
-`DOCKER_CONFIG` setting had only been written for later steps. The workflow now
-builds its own pinned, temporary DIND image from Docker's official static
-archive and exports the plugin config in the same step. The next hosted matrix
-run must complete before any probe result is reported.
+`DOCKER_CONFIG` setting had only been written for later steps. A second attempt
+also found that Docker's static archive endpoint returns 404 for Engine
+26.1.5. The workflow now uses the digest-pinned Earthly DIND image, which
+contains the exact 26.1.5 engine, and exports the plugin config in the same
+step. The latest hosted matrix must complete before any probe result is
+reported.
+
+The 29.9.2 cell did start the pinned daemon and pass its version/Compose
+preflights, but Compose stopped while building the synthetic canary image:
+BuildKit failed to create a nested overlay cache mount (`invalid argument`)
+inside the hosted runner's Docker overlay filesystem. No worker or network
+probe ran. The hosted matrix now disables the 29.9 containerd snapshotter and
+uses VFS storage in the nested disposable daemons so the canary build does not
+depend on nested overlay mounts. This CI storage setting is not a physical-host
+qualification result.
 
 This is qualification tooling, not a production supervisor network validator.
 It does not exercise the Rust supervisor's real worker creation path and does
