@@ -110,8 +110,8 @@ jobs:
         run: |
           test "$(uname -m)" = aarch64
           docker info --format '{{.Architecture}}' | grep -Eq '^(aarch64|arm64)$'
-      - name: Run the exact Pi entrypoint with fake Soyuz and inference
-        run: PI_PILOT_REQUIRE_NATIVE_ARM64=1 PI_PILOT_TEST_CASE=real_pi_run_is_authorised_diffed_and_replayed_once bash worker/pi/test/run-docker-pilot.sh
+      - name: Run the full Pi fixture with fake Soyuz and inference
+        run: PI_PILOT_REQUIRE_NATIVE_ARM64=1 bash worker/pi/test/run-docker-pilot.sh
 
   compose-config-tests:
     name: Validate Docker Compose service boundaries
