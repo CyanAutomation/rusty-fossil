@@ -113,7 +113,7 @@ qualification-only increment; no Rust source changed in this increment:
 - Managed fleet fixture Python tests: 21 passed.
 - `npm run fallow:audit` and `npm run fallow:legacy-audit` reported no issues
   against `7ae3a20`.
-- New qualification preflight/evidence parser suite: 38 passed, including the
+- New qualification preflight/evidence parser suite: 52 passed, including the
   real operator CLI's fail-closed path, exact profile/version matching,
   positive-control gating, DNS resolver parsing, and cleanup rejection.
 - New canary Compose files rendered with both Compose 2.40.3 and the downloaded
@@ -160,7 +160,7 @@ release asset changed.
 [`qualification/pi-worker-network`](../qualification/pi-worker-network/README.md)
 now contains a test-only Compose project, local HTTPS broker and synthetic
 canaries, an exact-version/rootful/cgroup/seccomp preflight, a bounded probe
-runner, evidence parser, and 38 fail-closed unit regressions. The synthetic
+runner, evidence parser, and 52 fail-closed unit regressions. The synthetic
 worker is non-root, read-only, has all capabilities dropped and resource caps,
 receives only a dummy broker token and public CA data, and has no host mounts,
 Docker socket, or published ports. Positive controls surround the denial
@@ -179,8 +179,20 @@ as `infrastructure-no-go`, `measured-network-no-go`, or
 after all positive controls, all probes, strict timeouts, effective network
 inspection, the independent DNS counter, and scoped cleanup are verified.
 Any HTTP connection counts as reachable for a denied probe, including an
-HTTP error response. IPv6 host control must prove a live scoped connection
-from the independent comparator's actual link-local interface.
+HTTP error response. The worker IPv6 target list comes from the effective
+worker bridge interface, not `docker0`. Every host-side link-local address
+found there must be attempted by the worker using its recorded `eth0` address
+and interface index as the socket scope, and positively reached by a separate
+unprivileged comparator attached to that same bridge using the comparator's
+real scoped link-local interface. When the worker bridge has no
+host-side link-local address, the runner verifies the empty address list in
+both host-namespace observations and labels that worker probe not applicable;
+the independent default-bridge comparator still has to succeed. Missing,
+changed, or unmatched evidence is infrastructure-incomplete. A connection to
+any actual worker-bridge address is a completed measured network `NO-GO`.
+The entrypoint exits 0 for a completed pass, 2 for infrastructure or
+incomplete evidence (including cleanup failure), and 3 only for a complete
+measured network `NO-GO`.
 
 The earlier four-cell hosted matrix used upstream OCI DIND images, not Debian
 `docker.io` packages. In runs 52802192980 and 52802682666, the AMD64 and ARM64

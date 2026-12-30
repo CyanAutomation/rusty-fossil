@@ -47,21 +47,35 @@ server's request counter immediately before and after worker execution; a
 changed counter is a network failure even if the worker did not receive a DNS
 reply. No in-container placeholder values participate in that comparison.
 Every connection and DNS probe has a 1.5 second timeout. An absent or
-unreachable positive control, missing IPv6 link-local interface, missing
-probe, unexpected membership, network address/default route, or reachable
-denied canary produces `NO-GO`; it is never treated as a skip or a pass.
+unreachable positive control, unverified worker-bridge link-local address
+absence, missing per-address probe/comparator, unexpected membership, network
+address/default route, or reachable denied canary produces `NO-GO`; it is never
+treated as a skip or a pass.
 The CI outcome gate requires all nine positive controls, all eight attempted
 probes, valid per-query DNS timeouts, and verified cleanup before it accepts a
 completed candidate `NO-GO` as a test result.
 
-The host IPv6 link-local positive control is independently executed from the
-`host-control` container. It records that container's real `eth0` link-local
-address, the target's link-local status, the interface index used as the
-socket scope, and a successful HTTP response over that scoped connection.
-Missing comparator state or a failed connection classifies the run as
-`infrastructure-no-go`; it cannot be reported as proof that worker isolation
-blocked IPv6. A complete run with a reachable denied canary is instead
-`measured-network-no-go`.
+The default-bridge IPv6 link-local comparator is independently executed from
+the `host-control` container. It records that container's real `eth0`
+link-local address, the target's link-local status, the interface index used
+as the socket scope, and a successful HTTP response over that scoped
+connection. Separately, the harness records link-local addresses on the
+effective worker bridge (`br-*` or its configured bridge name) before and
+after the worker probe. When that bridge has one or more host-side link-local
+addresses, the worker probes every address through its own `eth0`, recording
+its source link-local addresses and using its actual interface index as the
+socket scope. A temporary unprivileged, read-only comparator on the same
+worker bridge must
+prove each target reachable through its own scoped `eth0`. That comparator
+drops all capabilities and has no host mounts, secrets, or published ports.
+Missing or changed addresses, any missing worker probe, or a missing same-link comparator is
+`infrastructure-no-go`; a successful worker connection is
+`measured-network-no-go`, including an HTTP error response. If the worker
+bridge has no host-side link-local address, the harness records and verifies
+that absence in both host-namespace observations and records the worker probe
+as not applicable. The independent default-bridge comparator is still
+required; the evidence does not claim that the worker tested an address that
+does not exist on its bridge.
 
 The harness records Docker Engine and Compose versions, the caller-supplied
 engine origin and package IDs, architecture, cgroup/resource/seccomp reports,
@@ -72,6 +86,11 @@ identity, retained-network rejection, and scoped cleanup. The retained-network
 check creates one unique deliberately mismatched network, verifies that the
 qualification preflight rejects it, then removes only that network. Compose
 cleanup removes only this run's project and image.
+
+The entrypoint exits 0 for a complete probe pass, 2 for preflight,
+infrastructure, incomplete evidence, or cleanup failure, and 3 only for a
+complete measured network `NO-GO` with every positive control and probe
+verified.
 
 ## Hosted CI and native engine boundary
 

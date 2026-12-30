@@ -29,5 +29,13 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn(version_check, self.workflow)
         self.assertLess(self.workflow.index(export), self.workflow.index(version_check))
 
+    def test_render_checks_same_link_comparator_is_worker_net_only_and_unprivileged(self):
+        self.assertIn('bridge_control = document["services"]["worker-bridge-control"]', self.workflow)
+        self.assertIn('list(bridge_control["networks"]) != ["worker_net"]', self.workflow)
+        self.assertIn('bridge_control.get("privileged") is True', self.workflow)
+        self.assertIn('bridge_control.get("cap_add")', self.workflow)
+        self.assertIn('bridge_control.get("volumes")', self.workflow)
+        self.assertIn('bridge_control.get("ports")', self.workflow)
+
 if __name__ == "__main__":
     unittest.main()

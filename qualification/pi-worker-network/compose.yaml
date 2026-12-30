@@ -102,6 +102,16 @@ services:
     security_opt: ["no-new-privileges:true"]
     user: "65532:65532"
 
+  worker-bridge-control:
+    image: ${RF_CANARY_IMAGE:?unique test image required}
+    command: ["worker-bridge-control"]
+    networks: [worker_net]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+    restart: "no"
+
   broker-control:
     image: ${RF_CANARY_IMAGE:?unique test image required}
     command: ["broker-control"]

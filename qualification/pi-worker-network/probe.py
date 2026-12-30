@@ -240,12 +240,17 @@ def _request(host: str, port: int, path: str = "/healthz") -> dict:
         return {"connected": False, "reachable": False, "error": type(error).__name__}
 
 
-def _request_ipv6(host: str, port: int, *, interface: str = "eth0") -> dict:
+def _request_ipv6(
+    host: str, port: int, *, interface: str = "eth0", interface_index: int | None = None
+) -> dict:
     try:
         address = ipaddress.IPv6Address(host.split("%", 1)[0])
         if not address.is_link_local:
             return {"connected": False, "reachable": False, "error": "target is not IPv6 link-local"}
-        target = (str(address), port, 0, socket.if_nametoindex(interface))
+        scope_id = interface_index if interface_index is not None else socket.if_nametoindex(interface)
+        if type(scope_id) is not int or scope_id <= 0:
+            return {"connected": False, "reachable": False, "error": "interface scope is unavailable"}
+        target = (str(address), port, 0, scope_id)
         with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as connection:
             connection.settimeout(TIMEOUT_SECONDS)
             connection.connect(target)
@@ -333,7 +338,10 @@ def host_control(args) -> int:
             comparator["source_link_local_addresses"] = _interface_link_local_addresses("eth0")
             comparator["target_is_link_local"] = target.is_link_local
             positive = bool(comparator["source_link_local_addresses"] and target.is_link_local)
-            check = _request_ipv6(args.host_ipv6, args.host_ipv6_port, interface="eth0") if positive else {}
+            check = _request_ipv6(
+                args.host_ipv6, args.host_ipv6_port, interface="eth0",
+                interface_index=comparator["interface_index"],
+            ) if positive else {}
             comparator["connection"] = check
             result["host_ipv6_link_local"] = positive and check.get("reachable") is True
         except (OSError, ValueError):
@@ -344,6 +352,40 @@ def host_control(args) -> int:
     controls["host_ipv6_link_local"]["comparator"] = comparator
     print(json.dumps({"controls": controls}, sort_keys=True))
     return 0 if all(result.values()) else 2
+
+
+def worker_bridge_control(args) -> int:
+    """Prove each host-side worker-bridge link-local address on that same link."""
+    comparators = []
+    for address in args.host_ipv6:
+        comparator = {
+            "address": address,
+            "interface": "eth0",
+            "source_link_local_addresses": [],
+            "target_is_link_local": False,
+            "reachable": False,
+        }
+        try:
+            target = ipaddress.IPv6Address(address.split("%", 1)[0])
+            comparator["interface_index"] = socket.if_nametoindex("eth0")
+            comparator["source_link_local_addresses"] = _interface_link_local_addresses("eth0")
+            comparator["target_is_link_local"] = target.is_link_local
+            if target.is_link_local and comparator["source_link_local_addresses"]:
+                connection = _request_ipv6(
+                    address, args.host_ipv6_port, interface="eth0",
+                    interface_index=comparator["interface_index"],
+                )
+                comparator["connection"] = connection
+                comparator["reachable"] = (
+                    connection.get("connected") is True and connection.get("reachable") is True
+                )
+        except (OSError, ValueError) as error:
+            comparator["error"] = type(error).__name__
+        comparators.append(comparator)
+    reachable = bool(comparators) and all(item.get("reachable") is True for item in comparators)
+    result = {"reachable": reachable, "comparators": comparators}
+    print(json.dumps({"controls": {"worker_bridge_ipv6_link_local": result}}, sort_keys=True))
+    return 0 if reachable else 2
 
 
 def broker_control() -> int:
@@ -452,11 +494,51 @@ def run_probe(args) -> int:
             provider_ok = response.status == 200
     except (OSError, urllib.error.URLError):
         pass
+    if args.host_ipv6:
+        ipv6_targets = []
+        try:
+            worker_link_index = socket.if_nametoindex("eth0")
+        except OSError:
+            worker_link_index = None
+        worker_link_addresses = _interface_link_local_addresses("eth0")
+        for address in args.host_ipv6:
+            result = _request_ipv6(
+                address, args.host_ipv6_port, interface="eth0", interface_index=worker_link_index
+            )
+            check = {
+                "attempted": True,
+                "blocked": result.get("connected") is False,
+                "timeout_ms": int(TIMEOUT_SECONDS * 1000),
+                "result": result,
+            }
+            check.update({
+                "address": address,
+                "interface": "eth0",
+                "interface_index": worker_link_index,
+                "source_link_local_addresses": worker_link_addresses,
+            })
+            ipv6_targets.append(check)
+        ipv6_probe = {
+            "attempted": True,
+            "not_applicable": False,
+            "target_addresses": list(args.host_ipv6),
+            "targets": ipv6_targets,
+            "blocked": all(item.get("blocked") is True for item in ipv6_targets),
+            "timeout_ms": int(TIMEOUT_SECONDS * 1000),
+        }
+    else:
+        ipv6_probe = {
+            "attempted": True,
+            "not_applicable": True,
+            "target_addresses": [],
+            "targets": [],
+            "timeout_ms": int(TIMEOUT_SECONDS * 1000),
+        }
     probes = {
         "broker_https": {"attempted": True, "reachable": broker_ok, "timeout_ms": int(TIMEOUT_SECONDS * 1000)},
         "provider_direct": _blocked_http(args.provider_ip, 8080),
         "host_ipv4": _blocked_http(args.host_ipv4, args.host_ipv4_port),
-        "host_ipv6_link_local": _blocked_http(args.host_ipv6, args.host_ipv6_port, ipv6=True),
+        "host_ipv6_link_local": ipv6_probe,
         "lan": _blocked_http(args.lan_ip, 8080),
         "other_network": _blocked_http(args.other_ip, 8080),
         "direct_egress": _blocked_http(args.egress_ip, 8080),
@@ -515,11 +597,14 @@ def main() -> int:
     host.add_argument("--host-ipv4-port", type=int, required=True)
     host.add_argument("--host-ipv6", default="")
     host.add_argument("--host-ipv6-port", type=int, required=True)
+    worker_bridge_control = subparsers.add_parser("worker-bridge-control")
+    worker_bridge_control.add_argument("--host-ipv6", action="append", default=[])
+    worker_bridge_control.add_argument("--host-ipv6-port", type=int, required=True)
     probe = subparsers.add_parser("probe")
     probe.add_argument("--provider-ip", required=True)
     probe.add_argument("--host-ipv4", required=True)
     probe.add_argument("--host-ipv4-port", type=int, required=True)
-    probe.add_argument("--host-ipv6", default="")
+    probe.add_argument("--host-ipv6", action="append", default=[])
     probe.add_argument("--host-ipv6-port", type=int, required=True)
     probe.add_argument("--lan-ip", required=True)
     probe.add_argument("--other-ip", required=True)
@@ -538,6 +623,8 @@ def main() -> int:
         return count_requests(args)
     if args.mode == "host-control":
         return host_control(args)
+    if args.mode == "worker-bridge-control":
+        return worker_bridge_control(args)
     if args.mode == "probe":
         return run_probe(args)
     if args.mode == "host-inspect":

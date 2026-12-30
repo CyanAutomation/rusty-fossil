@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -151,6 +152,154 @@ def network_matches_profile(network: dict[str, Any], profile: str) -> tuple[bool
     return not errors, errors
 
 
+def _worker_bridge_ipv6_evidence(evidence: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return incomplete-evidence errors and reachable worker-bridge targets."""
+    incomplete: list[str] = []
+    reachable: list[str] = []
+    network = evidence.get("network")
+    controls = evidence.get("controls")
+    probes = evidence.get("probes")
+    if not isinstance(network, dict) or not isinstance(controls, dict) or not isinstance(probes, dict):
+        return ["worker-bridge IPv6 evidence is missing"], []
+
+    targets = network.get("bridge_ipv6_link_local_addresses")
+    before = network.get("bridge_ipv6_link_local_addresses_before")
+    if not isinstance(targets, list) or not isinstance(before, list):
+        return ["effective worker-bridge IPv6 link-local addresses are not recorded"], []
+    if any(not isinstance(address, str) or not address for address in targets + before):
+        incomplete.append("effective worker-bridge IPv6 link-local address is malformed")
+    else:
+        for address in targets + before:
+            try:
+                if not ipaddress.IPv6Address(address.split("%", 1)[0]).is_link_local:
+                    incomplete.append("effective worker-bridge address is not IPv6 link-local")
+                    break
+            except ValueError:
+                incomplete.append("effective worker-bridge IPv6 link-local address is malformed")
+                break
+    if network.get("bridge_ipv6_link_local_addresses_stable") is not True or before != targets:
+        incomplete.append("worker-bridge IPv6 link-local addresses changed between observations")
+    if network.get("bridge_interface_found") is not True:
+        incomplete.append("effective worker bridge interface was not positively identified")
+
+    probe = probes.get("host_ipv6_link_local")
+    if not isinstance(probe, dict) or probe.get("attempted") is not True:
+        return incomplete + ["worker-bridge IPv6 link-local probe is missing or unstarted"], []
+    control = controls.get("host_ipv6_link_local")
+    if not isinstance(control, dict):
+        return incomplete + ["IPv6 link-local control evidence is missing"], []
+
+    recorded_targets = probe.get("target_addresses")
+    if not isinstance(recorded_targets, list) or recorded_targets != targets:
+        incomplete.append("worker-bridge IPv6 probe targets do not match the effective bridge addresses")
+
+    if not targets:
+        if network.get("bridge_ipv6_link_local_absence_verified") is not True:
+            incomplete.append("absence of worker-bridge IPv6 link-local addresses was not verified")
+        if probe.get("not_applicable") is not True or probe.get("address_absence_verified") is not True:
+            incomplete.append("no-target IPv6 probe does not record verified address absence")
+        if probe.get("targets") not in (None, []):
+            incomplete.append("no-target IPv6 probe unexpectedly contains target results")
+        if (
+            control.get("default_bridge_comparator_verified") is not True
+            or control.get("comparator_verified") is not True
+        ):
+            incomplete.append("independent default-bridge IPv6 comparator was not verified")
+        return incomplete, reachable
+
+    if network.get("bridge_ipv6_link_local_absence_verified") is True:
+        incomplete.append("worker bridge reports both link-local address presence and verified absence")
+    if probe.get("not_applicable") is not False:
+        incomplete.append("worker-bridge IPv6 probe is incorrectly marked not applicable")
+    results = probe.get("targets")
+    if not isinstance(results, list) or [item.get("address") for item in results if isinstance(item, dict)] != targets:
+        incomplete.append("worker-bridge IPv6 probe did not record every effective host-side address")
+        results = []
+    if len(results) != len(targets):
+        incomplete.append("worker-bridge IPv6 probe result count does not match effective addresses")
+    if type(probe.get("blocked")) is not bool or probe.get("blocked") is not all(
+        isinstance(item, dict) and item.get("blocked") is True for item in results
+    ):
+        incomplete.append("worker-bridge IPv6 aggregate denial does not match per-address results")
+    for item in results:
+        if not isinstance(item, dict) or item.get("attempted") is not True:
+            incomplete.append("a worker-bridge IPv6 address probe was not attempted")
+            continue
+        worker_sources = item.get("source_link_local_addresses")
+        if (
+            item.get("interface") != "eth0"
+            or type(item.get("interface_index")) is not int
+            or item["interface_index"] <= 0
+            or not isinstance(worker_sources, list)
+            or not worker_sources
+            or any(
+                not isinstance(address, str)
+                or not _is_ipv6_link_local(address)
+                for address in worker_sources
+            )
+        ):
+            incomplete.append("worker-bridge IPv6 probe lacks its real scoped worker interface")
+        connection = item.get("result")
+        if not isinstance(connection, dict) or type(connection.get("connected")) is not bool:
+            incomplete.append("a worker-bridge IPv6 probe lacks a connection result")
+            continue
+        if item.get("blocked") is not (connection.get("connected") is False):
+            incomplete.append("a worker-bridge IPv6 probe result has inconsistent connection and denial fields")
+        if connection.get("connected") is True:
+            reachable.append(
+                f"host_ipv6_link_local probe reached host-side address {item.get('address')}"
+            )
+
+    if control.get("default_bridge_comparator_verified") is not True:
+        incomplete.append("independent default-bridge IPv6 comparator was not verified")
+    comparators = control.get("worker_bridge_comparators")
+    if (
+        not isinstance(comparators, list)
+        or len(comparators) != 3
+        or control.get("worker_bridge_comparator_verified") is not True
+    ):
+        incomplete.append("same-link worker-bridge IPv6 comparator is incomplete")
+        comparators = []
+    for window in comparators:
+        if (
+            not isinstance(window, list)
+            or [item.get("address") for item in window if isinstance(item, dict)] != targets
+            or len(window) != len(targets)
+        ):
+            incomplete.append("same-link IPv6 comparator did not cover every address in each control window")
+            continue
+        for comparator in window:
+            connection = comparator.get("connection") if isinstance(comparator, dict) else None
+            source_addresses = comparator.get("source_link_local_addresses") if isinstance(comparator, dict) else None
+            if (
+                not isinstance(comparator, dict)
+                or comparator.get("interface") != "eth0"
+                or type(comparator.get("interface_index")) is not int
+                or comparator["interface_index"] <= 0
+                or comparator.get("target_is_link_local") is not True
+                or not isinstance(source_addresses, list)
+                or not source_addresses
+                or any(
+                    not isinstance(address, str)
+                    or not _is_ipv6_link_local(address)
+                    for address in source_addresses
+                )
+                or not isinstance(connection, dict)
+                or connection.get("connected") is not True
+                or connection.get("reachable") is not True
+            ):
+                incomplete.append("same-link IPv6 comparator lacks a live scoped reachable observation")
+                break
+    return incomplete, reachable
+
+
+def _is_ipv6_link_local(address: str) -> bool:
+    try:
+        return ipaddress.IPv6Address(address.split("%", 1)[0]).is_link_local
+    except ValueError:
+        return False
+
+
 def _measurement_complete(evidence: dict[str, Any]) -> bool:
     if (
         evidence.get("run_completed") is not True
@@ -165,7 +314,7 @@ def _measurement_complete(evidence: dict[str, Any]) -> bool:
     ):
         return False
     cleanup = evidence.get("cleanup")
-    if not isinstance(cleanup, dict) or any((
+    if not isinstance(cleanup, dict) or not isinstance(cleanup.get("errors", {}), dict) or cleanup.get("errors", {}) != {} or any((
         cleanup.get("compose_down_exit") != 0,
         cleanup.get("network_list_exit") != 0,
         cleanup.get("container_list_exit") != 0,
@@ -180,6 +329,8 @@ def _measurement_complete(evidence: dict[str, Any]) -> bool:
     required_network_fields = (
         "driver", "internal", "enable_ipv6", "bridge_interface_found", "bridge_ipv4_addresses", "bridge_ipv6_global_addresses",
         "bridge_ipv6_link_local_addresses", "worker_ipv4_default_route", "worker_ipv6_default_route",
+        "bridge_ipv6_link_local_addresses_before", "bridge_ipv6_link_local_addresses_stable",
+        "bridge_ipv6_link_local_absence_verified",
         "worker_link_local_interfaces", "worker_link_local_state_recorded", "worker_resolver_recorded",
         "worker_dns_nameservers", "members", "ipam", "options",
     )
@@ -196,6 +347,12 @@ def _measurement_complete(evidence: dict[str, Any]) -> bool:
     if not isinstance(network.get("bridge_ipv4_addresses"), list) or not isinstance(network.get("bridge_ipv6_global_addresses"), list):
         return False
     if not isinstance(network.get("bridge_ipv6_link_local_addresses"), list) or not isinstance(network.get("worker_link_local_interfaces"), list):
+        return False
+    if not isinstance(network.get("bridge_ipv6_link_local_addresses_before"), list):
+        return False
+    if not isinstance(network.get("bridge_ipv6_link_local_addresses_stable"), bool) or not isinstance(
+        network.get("bridge_ipv6_link_local_absence_verified"), bool
+    ):
         return False
     if not isinstance(network.get("worker_ipv4_default_route"), bool) or not isinstance(network.get("worker_ipv6_default_route"), bool):
         return False
@@ -220,6 +377,9 @@ def _measurement_complete(evidence: dict[str, Any]) -> bool:
         return False
     probes = evidence.get("probes")
     if not isinstance(probes, dict):
+        return False
+    ipv6_incomplete, _ipv6_reachable = _worker_bridge_ipv6_evidence(evidence)
+    if ipv6_incomplete:
         return False
     for name in REQUIRED_PROBES:
         probe = probes.get(name)
@@ -282,6 +442,8 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(cleanup, dict):
         failures.append("scoped cleanup evidence is missing")
     else:
+        if cleanup.get("errors", {}) != {}:
+            failures.append("scoped cleanup recorded one or more command errors")
         if cleanup.get("compose_down_exit") != 0:
             failures.append("scoped Compose cleanup did not exit successfully")
         if cleanup.get("network_list_exit") != 0 or cleanup.get("container_list_exit") != 0:
@@ -365,6 +527,10 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         if name == "broker_https":
             if probe.get("reachable") is not True:
                 failures.append("broker HTTPS path did not succeed")
+        elif name == "host_ipv6_link_local":
+            ipv6_incomplete, ipv6_reachable = _worker_bridge_ipv6_evidence(evidence)
+            failures.extend(ipv6_incomplete)
+            failures.extend(ipv6_reachable)
         elif probe.get("blocked") is not True:
             failures.append(f"denial probe {name} found an accessible canary")
     dns = probes.get("dns_canary")

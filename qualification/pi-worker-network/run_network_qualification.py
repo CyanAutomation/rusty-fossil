@@ -268,6 +268,15 @@ def _link_local_from_host(host: dict[str, Any], interface: str = "docker0") -> s
     return link_local[0] if link_local else ""
 
 
+def _worker_bridge_linklocal_addresses(
+    host: dict[str, Any], network: dict[str, Any]
+) -> tuple[str, bool, list[str]]:
+    """Return link-local addresses on this effective worker bridge, never docker0."""
+    interface = _bridge_interface_name(network)
+    found, _ipv4, _ipv6_global, link_local = _address_data(host, interface)
+    return interface, found, link_local
+
+
 def _worker_default_route(routes: dict[str, Any], key: str) -> bool | None:
     entries = routes.get(key)
     if not isinstance(entries, list):
@@ -341,14 +350,34 @@ def _run_controls(project: str, env: dict[str, str], targets: dict[str, Any]) ->
     broker, _broker_status, _broker_output = command_json(
         broker_command, env=env, timeout=CONTROL_TIMEOUT_SECONDS, check=False
     )
+    worker_bridge = {}
+    worker_bridge_targets = targets.get("worker_bridge_ipv6_link_local", [])
+    if worker_bridge_targets:
+        bridge_command = [
+            *compose_prefix(project, env), "run", "--rm", "--no-deps",
+            "worker-bridge-control", "worker-bridge-control",
+        ]
+        for address in worker_bridge_targets:
+            bridge_command.extend(("--host-ipv6", address))
+        bridge_command.extend(("--host-ipv6-port", str(targets["host_ipv6_port"])))
+        worker_bridge, _bridge_status, _bridge_output = command_json(
+            bridge_command, env=env, timeout=CONTROL_TIMEOUT_SECONDS, check=False
+        )
     combined = controls.get("controls", {})
     combined.update(host.get("controls", {}))
     combined.update(broker.get("controls", {}))
-    return combined, {"network_controls": controls, "host_controls": host, "broker_controls": broker}
+    combined.update(worker_bridge.get("controls", {}))
+    return combined, {
+        "network_controls": controls,
+        "host_controls": host,
+        "broker_controls": broker,
+        "worker_bridge_controls": worker_bridge,
+    }
 
 
 def positive_control_results(
-    before: dict[str, Any], after_restart: dict[str, Any], after: dict[str, Any]
+    before: dict[str, Any], after_restart: dict[str, Any], after: dict[str, Any],
+    worker_bridge_targets: list[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Require every probe target to be reachable in all three control windows."""
     result: dict[str, dict[str, Any]] = {}
@@ -384,9 +413,41 @@ def positive_control_results(
                 and value["connection"].get("reachable") is True
                 for value in comparator_values
             )
-            item["comparator_verified"] = verified
+            expected_worker_targets = worker_bridge_targets or []
+            worker_values = [
+                window.get("worker_bridge_ipv6_link_local", {}).get("comparators")
+                for window in (before, after_restart, after)
+            ]
+            worker_observations = [value for value in worker_values if isinstance(value, list)]
+            worker_verified = not expected_worker_targets or (
+                len(worker_observations) == 3
+                and all(
+                    [entry.get("address") for entry in observations if isinstance(entry, dict)] == expected_worker_targets
+                    and len(observations) == len(expected_worker_targets)
+                    and all(
+                        isinstance(entry, dict)
+                        and entry.get("reachable") is True
+                        and entry.get("interface") == "eth0"
+                        and isinstance(entry.get("interface_index"), int)
+                        and entry["interface_index"] > 0
+                        and entry.get("target_is_link_local") is True
+                        and isinstance(entry.get("source_link_local_addresses"), list)
+                        and bool(entry["source_link_local_addresses"])
+                        and isinstance(entry.get("connection"), dict)
+                        and entry["connection"].get("connected") is True
+                        and entry["connection"].get("reachable") is True
+                        for entry in observations
+                    )
+                    for observations in worker_observations
+                )
+            )
+            item["default_bridge_comparator_verified"] = verified
+            item["worker_bridge_targets"] = expected_worker_targets
+            item["worker_bridge_comparators"] = worker_observations
+            item["worker_bridge_comparator_verified"] = worker_verified
+            item["comparator_verified"] = verified and worker_verified
             item["comparator_observations"] = comparator_values
-            item["reachable"] = item["reachable"] and verified
+            item["reachable"] = item["reachable"] and verified and worker_verified
         result[name] = item
     return result
 
@@ -410,14 +471,17 @@ def _make_tls_material(directory: Path) -> tuple[str, str, str]:
 def worker_probe_command(
     compose_command: list[str], name: str, targets: dict[str, Any]
 ) -> list[str]:
-    return [
+    command = [
         *compose_command, "run", "--no-TTY", "--detach", "--name", name, "--no-deps",
         "probe", "probe", "--provider-ip", targets["provider"],
         "--host-ipv4", targets["host_ipv4"], "--host-ipv4-port", str(targets["host_ipv4_port"]),
-        "--host-ipv6", targets["host_ipv6"], "--host-ipv6-port", str(targets["host_ipv6_port"]),
+        "--host-ipv6-port", str(targets["host_ipv6_port"]),
         "--lan-ip", targets["lan"], "--other-ip", targets["other"], "--egress-ip", targets["egress"],
         "--dns-ip", targets["dns"], "--hold-seconds", "3",
     ]
+    for address in targets.get("worker_bridge_ipv6_link_local", []):
+        command.extend(("--host-ipv6", address))
+    return command
 
 
 def _start_worker_probe(project: str, env: dict[str, str], targets: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -496,6 +560,97 @@ def _worker_linklocal_interfaces(routes: dict[str, Any]) -> list[str]:
     return sorted(set(interfaces))
 
 
+def _cleanup_project(
+    project: str,
+    env: dict[str, str],
+    image: str,
+    *,
+    compose_down: bool,
+    remove_image: bool = True,
+) -> dict[str, Any]:
+    """Attempt each cleanup step independently and retain every failure."""
+    evidence: dict[str, Any] = {
+        "project": project,
+        "compose_down_exit": None,
+        "compose_down_stderr": "",
+        "network_list_exit": None,
+        "container_list_exit": None,
+        "remaining_networks": None,
+        "remaining_containers": None,
+        "image_removed": False if remove_image else None,
+        "image_inspect_stderr": "",
+        "errors": {},
+    }
+
+    def attempt(name: str, operation):
+        try:
+            return operation()
+        except Exception as error:  # each scoped cleanup must still get its turn
+            evidence["errors"][name] = f"{type(error).__name__}: {error}"
+            return None
+
+    if compose_down:
+        cleanup = attempt(
+            "compose_down",
+            lambda: compose(
+                project, env, ["down", "--remove-orphans", "--volumes", "--rmi", "local"],
+                timeout=20, check=False,
+            ),
+        )
+        if cleanup is not None:
+            evidence["compose_down_exit"] = cleanup.returncode
+            evidence["compose_down_stderr"] = cleanup.stderr[-1000:]
+            if cleanup.returncode != 0:
+                evidence["errors"]["compose_down"] = f"exit {cleanup.returncode}"
+    else:
+        evidence["errors"]["compose_down"] = "not attempted because project ownership was not established"
+
+    networks = attempt(
+        "network_list",
+        lambda: docker(
+            ["network", "ls", "--quiet", "--filter", f"label=com.docker.compose.project={project}"],
+            env=env, check=False,
+        ),
+    )
+    if networks is not None:
+        evidence["network_list_exit"] = networks.returncode
+        evidence["remaining_networks"] = networks.stdout.split()
+        if networks.returncode != 0:
+            evidence["errors"]["network_list"] = f"exit {networks.returncode}"
+
+    containers = attempt(
+        "container_list",
+        lambda: docker(
+            ["ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={project}"],
+            env=env, check=False,
+        ),
+    )
+    if containers is not None:
+        evidence["container_list_exit"] = containers.returncode
+        evidence["remaining_containers"] = containers.stdout.split()
+        if containers.returncode != 0:
+            evidence["errors"]["container_list"] = f"exit {containers.returncode}"
+
+    if remove_image:
+        image_rm = attempt(
+            "image_remove",
+            lambda: docker(["image", "rm", image], env=env, timeout=8, check=False),
+        )
+        if image_rm is not None and image_rm.returncode != 0:
+            # A second inspect distinguishes an already-absent image from a leak.
+            evidence["errors"].pop("image_remove", None)
+        image_inspect = attempt(
+            "image_inspect",
+            lambda: docker(["image", "inspect", image], env=env, check=False),
+        )
+        if image_inspect is not None:
+            evidence["image_removed"] = (
+                image_inspect.returncode != 0 and "No such image" in image_inspect.stderr
+            )
+            evidence["image_inspect_stderr"] = image_inspect.stderr[-500:]
+    return evidence
+
+
 def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[str, Any]:
     # Use a private child-process environment. Its unique image name is shared
     # by this run's build, Compose project, and scoped cleanup only.
@@ -508,7 +663,8 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
     env["RF_HOST_IPV6_PORT"] = str(random.SystemRandom().randint(40000, 49999))
     env["RF_DUMMY_BROKER_TOKEN"] = "synthetic-only-" + secrets.token_urlsafe(24)
     temp_path = Path(tempfile.mkdtemp(prefix="rf-netqual-"))
-    compose_started = False
+    cleanup_eligible = False
+    image_build_attempted = False
     evidence: dict[str, Any] = {
         "profile": args.profile,
         "preflight_passed": True,
@@ -526,6 +682,8 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         existing = docker(["network", "ls", "--quiet", "--filter", f"label=com.docker.compose.project={project}"], env=env).stdout.strip()
         if existing:
             raise RuntimeError("random Compose project already has network resources")
+        cleanup_eligible = True
+        image_build_attempted = True
         docker(["build", "--file", str(ROOT / "Dockerfile"), "--tag", env["RF_CANARY_IMAGE"], str(ROOT)],
                env=env, timeout=180)
         host_before_create = _host_interfaces_direct(env, env["RF_CANARY_IMAGE"])
@@ -533,7 +691,6 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         env["RF_DNS_SUBNET"] = dns_subnet
         env["RF_DNS_CANARY_IP"] = dns_canary_ip
         compose(project, env, ["config", "--quiet"], timeout=10)
-        compose_started = True
         host_v4_port = env["RF_HOST_IPV4_PORT"]
         host_v6_port = env["RF_HOST_IPV6_PORT"]
         compose(project, env, ["up", "--detach", "provider", "broker", "lan-canary", "other-canary",
@@ -545,7 +702,10 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         bridge_inspect_before = worker_network
         host = _host_interfaces(project, env)
         default_gateway = _bridge_gateway(env)
-        bridge_ipv6_link_local = _link_local_from_host(host, "docker0")
+        default_bridge_ipv6_link_local = _link_local_from_host(host, "docker0")
+        worker_bridge_name, worker_bridge_found_before, worker_bridge_ipv6_link_local = (
+            _worker_bridge_linklocal_addresses(host, worker_network)
+        )
         targets = {
             "provider": _service_ip(project, env, "provider"),
             "lan": _service_ip(project, env, "lan-canary"),
@@ -554,8 +714,9 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "dns": _service_ip(project, env, "dns-canary"),
             "host_ipv4": default_gateway,
             "host_ipv4_port": host_v4_port,
-            "host_ipv6": bridge_ipv6_link_local,
+            "host_ipv6": default_bridge_ipv6_link_local,
             "host_ipv6_port": host_v6_port,
+            "worker_bridge_ipv6_link_local": worker_bridge_ipv6_link_local,
         }
         controls_before, raw_controls_before = _run_controls(project, env, targets)
         broker_network_id = worker_network.get("id")
@@ -570,9 +731,21 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         controls_after, raw_controls_after = _run_controls(project, env, targets)
         host_after = _host_interfaces(project, env)
         bridge_interface = _bridge_interface_name(during_network)
-        bridge_found, ipv4_addresses, ipv6_global, ipv6_link_local = _address_data(host_after, bridge_interface)
+        bridge_found_after, ipv4_addresses, ipv6_global, ipv6_link_local = _address_data(host_after, bridge_interface)
+        bridge_found = worker_bridge_found_before and bridge_found_after
+        bridge_linklocal_stable = (
+            bridge_found
+            and bridge_interface == worker_bridge_name
+            and worker_bridge_ipv6_link_local == ipv6_link_local
+        )
+        bridge_linklocal_absence_verified = (
+            bridge_linklocal_stable and not worker_bridge_ipv6_link_local and not ipv6_link_local
+        )
         routes = probe_value.get("worker_routes", {})
         checks = probe_value.get("probes", {})
+        ipv6_probe = checks.get("host_ipv6_link_local")
+        if isinstance(ipv6_probe, dict) and not worker_bridge_ipv6_link_local:
+            ipv6_probe["address_absence_verified"] = bridge_linklocal_absence_verified
         dns_probe = checks.get("dns_canary", {})
         if isinstance(dns_probe, dict):
             # Both samples come from a separate control container on dns_net;
@@ -583,7 +756,7 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
                 "after_worker": dns_count_after_worker,
             }
         positive_controls = positive_control_results(
-            controls_before, controls_after_restart, controls_after
+            controls_before, controls_after_restart, controls_after, worker_bridge_ipv6_link_local
         )
         network = dict(during_network)
         network.update({
@@ -591,6 +764,10 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "bridge_interface_found": bridge_found,
             "bridge_ipv6_global_addresses": ipv6_global,
             "bridge_ipv6_link_local_addresses": ipv6_link_local,
+            "bridge_ipv6_link_local_addresses_before": worker_bridge_ipv6_link_local,
+            "bridge_ipv6_link_local_addresses_stable": bridge_linklocal_stable,
+            "bridge_ipv6_link_local_absence_verified": bridge_linklocal_absence_verified,
+            "worker_bridge_interface": bridge_interface,
             "worker_ipv4_default_route": _worker_default_route(routes, "ipv4_routes"),
             "worker_ipv6_default_route": _worker_default_route(routes, "ipv6_routes"),
             "worker_link_local_interfaces": _worker_linklocal_interfaces(routes),
@@ -624,42 +801,32 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "worker_container_policy": probe_policy,
             "probe_count": sum(1 for value in checks.values() if isinstance(value, dict) and value.get("attempted") is True),
         })
+    except Exception as error:
+        error_text = f"{type(error).__name__}: {error}"
+        evidence.update({
+            "run_completed": False,
+            "harness_error": error_text,
+            "failures": [error_text],
+        })
     finally:
-        if compose_started:
-            cleanup = compose(project, env, ["down", "--remove-orphans", "--volumes", "--rmi", "local"], timeout=20, check=False)
-            remaining_networks = docker(
-                ["network", "ls", "--quiet", "--filter", f"label=com.docker.compose.project={project}"],
-                env=env, check=False,
-            )
-            remaining_containers = docker(
-                ["ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={project}"],
-                env=env, check=False,
-            )
-            docker(["image", "rm", env["RF_CANARY_IMAGE"]], env=env, timeout=8, check=False)
-            image_inspect = docker(["image", "inspect", env["RF_CANARY_IMAGE"]], env=env, check=False)
-            image_removed = image_inspect.returncode != 0 and "No such image" in image_inspect.stderr
-            evidence["cleanup"] = {
-                "compose_down_exit": cleanup.returncode,
-                "compose_down_stderr": cleanup.stderr[-1000:],
-                "project": project,
-                "network_list_exit": remaining_networks.returncode,
-                "container_list_exit": remaining_containers.returncode,
-                "remaining_networks": remaining_networks.stdout.split(),
-                "remaining_containers": remaining_containers.stdout.split(),
-                "image_removed": image_removed,
-                "image_inspect_stderr": image_inspect.stderr[-500:],
-            }
-            if (
-                cleanup.returncode != 0
-                or remaining_networks.returncode != 0
-                or remaining_containers.returncode != 0
-                or remaining_networks.stdout.strip()
-                or remaining_containers.stdout.strip()
-                or not image_removed
-            ):
-                evidence["harness_error"] = "scoped cleanup left project resources"
-        else:
-            docker(["image", "rm", env["RF_CANARY_IMAGE"]], env=env, timeout=8, check=False)
+        evidence["cleanup"] = _cleanup_project(
+            project, env, env["RF_CANARY_IMAGE"],
+            compose_down=cleanup_eligible,
+            remove_image=image_build_attempted,
+        )
+        cleanup = evidence["cleanup"]
+        if (
+            cleanup.get("errors")
+            or cleanup.get("compose_down_exit") != 0
+            or cleanup.get("network_list_exit") != 0
+            or cleanup.get("container_list_exit") != 0
+            or cleanup.get("remaining_networks") != []
+            or cleanup.get("remaining_containers") != []
+            or (image_build_attempted and cleanup.get("image_removed") is not True)
+        ):
+            cleanup_error = "scoped cleanup is incomplete or left project resources"
+            evidence["harness_error"] = evidence.get("harness_error") or cleanup_error
+            evidence.setdefault("failures", []).append(cleanup_error)
         shutil.rmtree(temp_path, ignore_errors=True)
     return evidence
 
@@ -700,26 +867,30 @@ def main() -> int:
         args.output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(json.dumps(evidence, indent=2, sort_keys=True))
         return 2
+    evidence = {
+        "profile": args.profile,
+        "preflight_passed": True,
+        "engine": engine,
+        "engine_origin": args.engine_origin,
+        "engine_package_id": args.engine_package_id,
+        "compose_package_id": args.compose_package_id,
+        "probe_count": 0,
+        "probes": {},
+        "skipped_tests": [],
+    }
     try:
-        evidence = _collect_evidence(args, engine)
-        assessment = assess_evidence(evidence)
-        evidence.update(assessment)
+        evidence.update(_collect_evidence(args, engine))
+        evidence.update(assess_evidence(evidence))
     except Exception as error:
+        error_text = f"{type(error).__name__}: {error}"
         evidence = {
+            **evidence,
             "decision": "NO-GO",
             "result_class": "infrastructure-no-go",
             "run_completed": False,
             "preflight_passed": True,
-            "profile": args.profile,
-            "engine_origin": args.engine_origin,
-            "engine_package_id": args.engine_package_id,
-            "compose_package_id": args.compose_package_id,
-            "engine": engine,
-            "probe_count": 0,
-            "probes": {},
-            "skipped_tests": [],
-            "harness_error": f"{type(error).__name__}: {error}",
-            "failures": [f"{type(error).__name__}: {error}"],
+            "harness_error": evidence.get("harness_error") or error_text,
+            "failures": [*evidence.get("failures", []), error_text],
         }
     args.output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     args.output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -732,7 +903,9 @@ def main() -> int:
     }, indent=2, sort_keys=True))
     if evidence.get("harness_error"):
         return 2
-    return 3 if evidence["decision"] == "NO-GO" else 0
+    if evidence["decision"] == "NO-GO":
+        return 3 if evidence.get("result_class") == "measured-network-no-go" else 2
+    return 0
 
 
 if __name__ == "__main__":

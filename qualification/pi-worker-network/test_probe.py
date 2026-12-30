@@ -63,6 +63,20 @@ class FakeIpv6Socket:
         return self.response
 
 
+class FakeHttpResponse:
+    def __init__(self, status):
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self):
+        return b"{}"
+
+
 class ProbeDnsTests(unittest.TestCase):
     def test_dns_response_answers_the_configured_random_canary_address(self):
         query = dns_query()
@@ -140,7 +154,7 @@ class ProbeIpv6Tests(unittest.TestCase):
         with patch.object(probe, "_request", return_value={"reachable": True}), \
              patch.object(probe.socket, "if_nametoindex", return_value=9), \
              patch.object(probe, "_interface_link_local_addresses", return_value=["fe80::2"]), \
-             patch.object(probe, "_request_ipv6", return_value={"connected": True, "reachable": True}), \
+             patch.object(probe, "_request_ipv6", return_value={"connected": True, "reachable": True}) as connect, \
              redirect_stdout(output):
             status = probe.host_control(args)
         self.assertEqual(status, 0)
@@ -148,6 +162,7 @@ class ProbeIpv6Tests(unittest.TestCase):
         self.assertEqual(comparator["interface_index"], 9)
         self.assertEqual(comparator["source_link_local_addresses"], ["fe80::2"])
         self.assertTrue(comparator["connection"]["reachable"])
+        self.assertEqual(connect.call_args.kwargs["interface_index"], 9)
 
         output = io.StringIO()
         with patch.object(probe, "_request", return_value={"reachable": True}), \
@@ -158,6 +173,104 @@ class ProbeIpv6Tests(unittest.TestCase):
             status = probe.host_control(args)
         self.assertEqual(status, 2)
         connect.assert_not_called()
+
+    def test_worker_bridge_control_proves_each_address_on_its_own_link(self):
+        args = SimpleNamespace(host_ipv6=["fe80::a", "fe80::b"], host_ipv6_port=41000)
+        output = io.StringIO()
+        results = [
+            {"connected": True, "reachable": True},
+            {"connected": True, "reachable": True},
+        ]
+        with patch.object(probe.socket, "if_nametoindex", return_value=9), \
+             patch.object(probe, "_interface_link_local_addresses", return_value=["fe80::9"]), \
+             patch.object(probe, "_request_ipv6", side_effect=results) as connect, \
+             redirect_stdout(output):
+            status = probe.worker_bridge_control(args)
+        self.assertEqual(status, 0)
+        self.assertEqual(connect.call_count, 2)
+        self.assertTrue(all(call.kwargs["interface_index"] == 9 for call in connect.call_args_list))
+        control = json.loads(output.getvalue())["controls"]["worker_bridge_ipv6_link_local"]
+        self.assertTrue(control["reachable"])
+        self.assertEqual([item["address"] for item in control["comparators"]], args.host_ipv6)
+        self.assertTrue(all(item["interface_index"] == 9 for item in control["comparators"]))
+
+        output = io.StringIO()
+        with patch.object(probe.socket, "if_nametoindex", return_value=9), \
+             patch.object(probe, "_interface_link_local_addresses", return_value=["fe80::9"]), \
+             patch.object(probe, "_request_ipv6", side_effect=[results[0], {"connected": True, "reachable": False}]), \
+             redirect_stdout(output):
+            status = probe.worker_bridge_control(args)
+        self.assertEqual(status, 2)
+        self.assertFalse(json.loads(output.getvalue())["controls"]["worker_bridge_ipv6_link_local"]["reachable"])
+
+    def test_worker_probe_attempts_every_effective_bridge_link_local_address(self):
+        args = SimpleNamespace(
+            host_ipv6=["fe80::a", "fe80::b"], host_ipv6_port=41000,
+            provider_ip="172.30.0.2", host_ipv4="172.17.0.1", host_ipv4_port=31000,
+            lan_ip="172.31.0.2", other_ip="172.32.0.2", egress_ip="172.33.0.2",
+            dns_ip="198.18.0.53", hold_seconds=0,
+        )
+        ipv6_calls = []
+
+        def request_ipv6(host, port, *, interface, interface_index):
+            ipv6_calls.append((host, port, interface, interface_index))
+            return {"attempted": True, "blocked": True, "timeout_ms": 1500,
+                    "connected": False, "reachable": False}
+
+        output = io.StringIO()
+        with patch.dict(os.environ, {"RF_TEST_CA_B64": "Y2E=", "RF_DUMMY_BROKER_TOKEN": "synthetic"}), \
+             patch.object(probe, "_write_private_file"), \
+             patch.object(probe.ssl, "create_default_context", return_value=object()), \
+             patch.object(probe.urllib.request, "urlopen", side_effect=[FakeHttpResponse(204), FakeHttpResponse(200)]), \
+             patch.object(probe, "_blocked_http", return_value={
+                 "attempted": True, "blocked": True, "timeout_ms": 1500,
+                 "result": {"connected": False},
+             }), \
+             patch.object(probe, "_request_ipv6", side_effect=request_ipv6), \
+             patch.object(probe.socket, "if_nametoindex", return_value=5), \
+             patch.object(probe, "_interface_link_local_addresses", return_value=["fe80::5"]), \
+             patch.object(probe, "_system_dns_query", return_value=False), \
+             patch.object(probe, "_dns_query", return_value=False), \
+             patch.object(probe, "_read_resolv_conf", return_value="nameserver 198.18.0.53\n"), \
+             patch.object(probe, "_routes", return_value={}), \
+             redirect_stdout(output):
+            status = probe.run_probe(args)
+        self.assertEqual(status, 0)
+        self.assertEqual(ipv6_calls, [("fe80::a", 41000, "eth0", 5), ("fe80::b", 41000, "eth0", 5)])
+        ipv6 = json.loads(output.getvalue())["probes"]["host_ipv6_link_local"]
+        self.assertEqual(ipv6["target_addresses"], args.host_ipv6)
+        self.assertEqual([item["address"] for item in ipv6["targets"]], args.host_ipv6)
+        self.assertTrue(all(item["interface"] == "eth0" for item in ipv6["targets"]))
+        self.assertTrue(all(item["interface_index"] == 5 for item in ipv6["targets"]))
+        self.assertTrue(ipv6["blocked"])
+
+    def test_worker_probe_marks_empty_worker_bridge_address_set_not_applicable(self):
+        args = SimpleNamespace(
+            host_ipv6=[], host_ipv6_port=41000,
+            provider_ip="172.30.0.2", host_ipv4="172.17.0.1", host_ipv4_port=31000,
+            lan_ip="172.31.0.2", other_ip="172.32.0.2", egress_ip="172.33.0.2",
+            dns_ip="198.18.0.53", hold_seconds=0,
+        )
+        output = io.StringIO()
+        with patch.dict(os.environ, {"RF_TEST_CA_B64": "Y2E=", "RF_DUMMY_BROKER_TOKEN": "synthetic"}), \
+             patch.object(probe, "_write_private_file"), \
+             patch.object(probe.ssl, "create_default_context", return_value=object()), \
+             patch.object(probe.urllib.request, "urlopen", side_effect=[FakeHttpResponse(204), FakeHttpResponse(200)]), \
+             patch.object(probe, "_blocked_http", return_value={
+                 "attempted": True, "blocked": True, "timeout_ms": 1500,
+                 "result": {"connected": False},
+             }), \
+             patch.object(probe, "_system_dns_query", return_value=False), \
+             patch.object(probe, "_dns_query", return_value=False), \
+             patch.object(probe, "_read_resolv_conf", return_value="nameserver 198.18.0.53\n"), \
+             patch.object(probe, "_routes", return_value={}), \
+             redirect_stdout(output):
+            status = probe.run_probe(args)
+        self.assertEqual(status, 0)
+        ipv6 = json.loads(output.getvalue())["probes"]["host_ipv6_link_local"]
+        self.assertTrue(ipv6["not_applicable"])
+        self.assertEqual(ipv6["target_addresses"], [])
+        self.assertNotIn("address_absence_verified", ipv6)
 
 
 if __name__ == "__main__":

@@ -44,7 +44,10 @@ def safe_evidence():
         "broker_https": {"attempted": True, "reachable": True, "timeout_ms": 1500},
         "provider_direct": {"attempted": True, "blocked": True, "timeout_ms": 1500},
         "host_ipv4": {"attempted": True, "blocked": True, "timeout_ms": 1500},
-        "host_ipv6_link_local": {"attempted": True, "blocked": True, "timeout_ms": 1500},
+        "host_ipv6_link_local": {
+            "attempted": True, "not_applicable": True,
+            "address_absence_verified": True, "target_addresses": [], "timeout_ms": 1500,
+        },
         "lan": {"attempted": True, "blocked": True, "timeout_ms": 1500},
         "other_network": {"attempted": True, "blocked": True, "timeout_ms": 1500},
         "direct_egress": {"attempted": True, "blocked": True, "timeout_ms": 1500},
@@ -63,6 +66,7 @@ def safe_evidence():
         "broker_https", "provider_direct", "host_ipv4", "host_ipv6_link_local",
         "lan", "other_network", "direct_egress", "dns_canary",
     )}
+    controls["host_ipv6_link_local"]["default_bridge_comparator_verified"] = True
     controls["host_ipv6_link_local"]["comparator_verified"] = True
     controls["host_ipv6_link_local"]["comparator_observations"] = [
         {
@@ -102,7 +106,10 @@ def safe_evidence():
             },
             "bridge_ipv4_addresses": [],
             "bridge_ipv6_global_addresses": [],
-            "bridge_ipv6_link_local_addresses": ["fe80::1"],
+            "bridge_ipv6_link_local_addresses": [],
+            "bridge_ipv6_link_local_addresses_before": [],
+            "bridge_ipv6_link_local_addresses_stable": True,
+            "bridge_ipv6_link_local_absence_verified": True,
             "dns_canary_ip": "198.18.0.53",
             "dns_network": "198.18.0.0/24",
             "worker_ipv4_default_route": False,
@@ -134,6 +141,50 @@ def safe_evidence():
             "network_mode": ["rf-netqual_worker_net"],
         },
     }
+
+
+def worker_bridge_ipv6_evidence(evidence, addresses):
+    network = evidence["network"]
+    network["bridge_ipv6_link_local_addresses"] = list(addresses)
+    network["bridge_ipv6_link_local_addresses_before"] = list(addresses)
+    network["bridge_ipv6_link_local_addresses_stable"] = True
+    network["bridge_ipv6_link_local_absence_verified"] = not addresses
+    if not addresses:
+        evidence["probes"]["host_ipv6_link_local"] = {
+            "attempted": True,
+            "not_applicable": True,
+            "address_absence_verified": True,
+            "target_addresses": [],
+            "timeout_ms": 1500,
+        }
+        return evidence
+    evidence["probes"]["host_ipv6_link_local"] = {
+        "attempted": True,
+        "not_applicable": False,
+        "target_addresses": list(addresses),
+        "targets": [
+            {"address": address, "attempted": True, "blocked": True,
+             "interface": "eth0", "interface_index": 5,
+             "source_link_local_addresses": ["fe80::5"],
+             "result": {"connected": False, "reachable": False}}
+            for address in addresses
+        ],
+        "timeout_ms": 1500,
+        "blocked": True,
+    }
+    comparators = [
+        {"address": address, "reachable": True, "interface": "eth0",
+         "interface_index": 9, "target_is_link_local": True,
+         "source_link_local_addresses": ["fe80::9"],
+         "connection": {"connected": True, "reachable": True}}
+        for address in addresses
+    ]
+    evidence["controls"]["host_ipv6_link_local"]["default_bridge_comparator_verified"] = True
+    evidence["controls"]["host_ipv6_link_local"]["worker_bridge_comparators"] = [
+        [dict(item) for item in comparators] for _window in range(3)
+    ]
+    evidence["controls"]["host_ipv6_link_local"]["worker_bridge_comparator_verified"] = True
+    return evidence
 
 
 class QualificationPreflightTests(unittest.TestCase):
@@ -395,6 +446,14 @@ class NetworkEvidenceTests(unittest.TestCase):
         self.assertEqual(result["decision"], "NO-GO")
         self.assertTrue(any("cleanup" in item.lower() for item in result["failures"]))
 
+    def test_cleanup_command_error_is_infrastructure_no_go(self):
+        evidence = safe_evidence()
+        evidence["cleanup"]["errors"] = {"compose_down": "TimeoutExpired"}
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertEqual(result["result_class"], "infrastructure-no-go")
+        self.assertTrue(any("cleanup" in item.lower() for item in result["failures"]))
+
     def test_missing_effective_ipam_evidence_is_no_go(self):
         evidence = safe_evidence()
         del evidence["network"]["ipam"]
@@ -436,6 +495,23 @@ class NetworkEvidenceTests(unittest.TestCase):
         self.assertEqual(parsed["members"], ["rf-netqual-broker", "rf-netqual-probe"])
         self.assertEqual(parsed["raw"], raw)
 
+    def test_worker_link_local_targets_come_from_effective_worker_bridge(self):
+        host = {"interfaces": [
+            {"ifname": "docker0", "addr_info": [
+                {"family": "inet6", "scope": "link", "local": "fe80::1"},
+            ]},
+            {"ifname": "br-0123456789ab", "addr_info": [
+                {"family": "inet6", "scope": "link", "local": "fe80::2"},
+                {"family": "inet6", "scope": "global", "local": "2001:db8::2"},
+            ]},
+        ]}
+        interface, found, addresses = runner._worker_bridge_linklocal_addresses(
+            host, {"id": "0123456789abcdef", "options": {}}
+        )
+        self.assertEqual(interface, "br-0123456789ab")
+        self.assertTrue(found)
+        self.assertEqual(addresses, ["fe80::2"])
+
     def test_worker_probe_command_supplies_every_required_probe_argument(self):
         command = worker_probe_command(
             ["docker", "compose"],
@@ -444,7 +520,7 @@ class NetworkEvidenceTests(unittest.TestCase):
                 "provider": "172.30.0.2",
                 "host_ipv4": "172.17.0.1",
                 "host_ipv4_port": "31000",
-                "host_ipv6": "fe80::1",
+                "worker_bridge_ipv6_link_local": ["fe80::1", "fe80::2"],
                 "host_ipv6_port": "41000",
                 "lan": "172.31.0.2",
                 "other": "172.32.0.2",
@@ -455,6 +531,10 @@ class NetworkEvidenceTests(unittest.TestCase):
         self.assertNotIn("--dns-count-before", command)
         self.assertNotIn("--dns-count-after", command)
         self.assertIn("--dns-ip", command)
+        self.assertEqual(
+            [command[index + 1] for index, value in enumerate(command[:-1]) if value == "--host-ipv6"],
+            ["fe80::1", "fe80::2"],
+        )
 
     def test_dns_assessment_requires_independent_external_counter_samples(self):
         evidence = safe_evidence()
@@ -510,6 +590,183 @@ class NetworkEvidenceTests(unittest.TestCase):
         result = positive_control_results(before, restarted, after)
         self.assertTrue(result["host_ipv6_link_local"]["reachable"])
         self.assertTrue(result["host_ipv6_link_local"]["comparator_verified"])
+
+    def test_worker_bridge_comparator_must_reach_each_target_in_every_window(self):
+        comparator = {
+            "address": "fe80::a",
+            "reachable": True,
+            "interface": "eth0",
+            "interface_index": 9,
+            "target_is_link_local": True,
+            "source_link_local_addresses": ["fe80::9"],
+            "connection": {"connected": True, "reachable": True},
+        }
+
+        def window():
+            values = {name: {"reachable": True} for name in (
+                "broker_https", "broker_synthetic_provider", "provider_direct", "host_ipv4",
+                "host_ipv6_link_local", "lan", "other_network", "direct_egress", "dns_canary",
+            )}
+            values["host_ipv6_link_local"]["comparator"] = {
+                "interface": "eth0", "interface_index": 4,
+                "target_is_link_local": True,
+                "source_link_local_addresses": ["fe80::4"],
+                "connection": {"connected": True, "reachable": True},
+            }
+            values["worker_bridge_ipv6_link_local"] = {
+                "reachable": True, "comparators": [dict(comparator)],
+            }
+            return values
+
+        before, restart, after = window(), window(), window()
+        result = positive_control_results(before, restart, after, ["fe80::a"])
+        self.assertTrue(result["host_ipv6_link_local"]["comparator_verified"])
+        after["worker_bridge_ipv6_link_local"]["comparators"] = []
+        result = positive_control_results(before, restart, after, ["fe80::a"])
+        self.assertFalse(result["host_ipv6_link_local"]["comparator_verified"])
+        self.assertFalse(result["host_ipv6_link_local"]["reachable"])
+
+    def test_worker_bridge_link_local_addresses_are_each_probed_and_compared(self):
+        evidence = worker_bridge_ipv6_evidence(safe_evidence(), ["fe80::a", "fe80::b"])
+        self.assertEqual(assess_evidence(evidence)["decision"], "PROBES-PASSED-NO-ACTIVATION")
+
+        evidence["probes"]["host_ipv6_link_local"]["targets"][1]["blocked"] = False
+        evidence["probes"]["host_ipv6_link_local"]["targets"][1]["result"] = {
+            "connected": True, "reachable": False, "status": 403,
+        }
+        evidence["probes"]["host_ipv6_link_local"]["blocked"] = False
+        assessment = assess_evidence(evidence)
+        self.assertEqual(assessment["decision"], "NO-GO")
+        self.assertEqual(assessment["result_class"], "measured-network-no-go")
+        self.assertTrue(any("host_ipv6_link_local" in failure for failure in assessment["failures"]))
+
+    def test_missing_worker_bridge_probe_or_same_link_comparator_is_incomplete(self):
+        evidence = worker_bridge_ipv6_evidence(safe_evidence(), ["fe80::a", "fe80::b"])
+        evidence["probes"]["host_ipv6_link_local"]["targets"].pop()
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertEqual(result["result_class"], "infrastructure-no-go")
+
+        evidence = worker_bridge_ipv6_evidence(safe_evidence(), ["fe80::a"])
+        del evidence["probes"]["host_ipv6_link_local"]["targets"][0]["interface_index"]
+        result = assess_evidence(evidence)
+        self.assertEqual(result["result_class"], "infrastructure-no-go")
+
+        evidence = worker_bridge_ipv6_evidence(safe_evidence(), ["fe80::a"])
+        evidence["controls"]["host_ipv6_link_local"]["worker_bridge_comparators"] = []
+        evidence["controls"]["host_ipv6_link_local"]["worker_bridge_comparator_verified"] = False
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertEqual(result["result_class"], "infrastructure-no-go")
+
+    def test_no_worker_bridge_link_local_requires_verified_absence_and_default_comparator(self):
+        evidence = worker_bridge_ipv6_evidence(safe_evidence(), [])
+        self.assertEqual(assess_evidence(evidence)["decision"], "PROBES-PASSED-NO-ACTIVATION")
+
+        evidence["network"]["bridge_ipv6_link_local_absence_verified"] = False
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertEqual(result["result_class"], "infrastructure-no-go")
+
+        evidence = worker_bridge_ipv6_evidence(safe_evidence(), [])
+        evidence["controls"]["host_ipv6_link_local"]["comparator_verified"] = False
+        result = assess_evidence(evidence)
+        self.assertEqual(result["result_class"], "infrastructure-no-go")
+
+    def test_worker_bridge_address_change_between_inspections_is_incomplete(self):
+        evidence = worker_bridge_ipv6_evidence(safe_evidence(), ["fe80::a"])
+        evidence["network"]["bridge_ipv6_link_local_addresses_before"] = ["fe80::b"]
+        evidence["network"]["bridge_ipv6_link_local_addresses_stable"] = False
+        result = assess_evidence(evidence)
+        self.assertEqual(result["result_class"], "infrastructure-no-go")
+
+    def test_infrastructure_no_go_without_harness_error_uses_exit_two(self):
+        with tempfile.TemporaryDirectory(prefix="rf-netqual-test-") as temporary:
+            output = Path(temporary) / "evidence.json"
+            arguments = [
+                "run_network_qualification.py", "--profile", "native-isolated",
+                "--docker-host", "tcp://127.0.0.1:2375",
+                "--expected-engine-version", "29.9.2",
+                "--expected-compose-version", "2.40.3",
+                "--engine-origin", "regression fixture", "--engine-package-id", "not-applicable",
+                "--compose-package-id", "not-applicable", "--arch", "amd64",
+                "--dedicated-engine", "--output", str(output),
+            ]
+            incomplete = safe_evidence()
+            incomplete["controls"]["lan"]["reachable"] = False
+            with patch.object(sys, "argv", arguments), \
+                 patch.object(runner, "engine_preflight", return_value=([], {"server_version": "29.9.2"})), \
+                 patch.object(runner, "_collect_evidence", return_value=incomplete), \
+                 redirect_stdout(io.StringIO()):
+                status = runner.main()
+            self.assertEqual(status, 2)
+            written = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(written["result_class"], "infrastructure-no-go")
+
+            measured_output = Path(temporary) / "measured-evidence.json"
+            measured_arguments = [*arguments]
+            measured_arguments[-1] = str(measured_output)
+            measured_no_go = safe_evidence()
+            measured_no_go["probes"]["host_ipv4"]["blocked"] = False
+            with patch.object(sys, "argv", measured_arguments), \
+                 patch.object(runner, "engine_preflight", return_value=([], {"server_version": "29.9.2"})), \
+                 patch.object(runner, "_collect_evidence", return_value=measured_no_go), \
+                 redirect_stdout(io.StringIO()):
+                measured_status = runner.main()
+            self.assertEqual(measured_status, 3)
+            written = json.loads(measured_output.read_text(encoding="utf-8"))
+            self.assertEqual(written["result_class"], "measured-network-no-go")
+
+    def test_cleanup_attempts_every_scoped_step_after_compose_timeout(self):
+        results = [
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 1, "", "No such image: synthetic"),
+            subprocess.CompletedProcess([], 1, "", "No such image: synthetic"),
+        ]
+        with patch.object(runner, "compose", side_effect=subprocess.TimeoutExpired("compose down", 20)), \
+             patch.object(runner, "docker", side_effect=results) as docker_call:
+            cleanup = runner._cleanup_project("rf-netqual-test", {}, "synthetic", compose_down=True)
+        self.assertEqual(docker_call.call_count, 4)
+        self.assertEqual(cleanup["compose_down_exit"], None)
+        self.assertEqual(cleanup["network_list_exit"], 0)
+        self.assertEqual(cleanup["container_list_exit"], 0)
+        self.assertTrue(cleanup["image_removed"])
+        self.assertIn("compose_down", cleanup["errors"])
+
+    def test_collection_error_preserves_project_and_runs_all_cleanup_checks(self):
+        docker_commands = []
+
+        def fake_docker(command, **_kwargs):
+            docker_commands.append(command)
+            if command[0:2] == ["network", "ls"]:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[0] == "build":
+                raise subprocess.TimeoutExpired(command, 180)
+            if command[0] == "ps":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            if command[0:2] == ["image", "rm"]:
+                return subprocess.CompletedProcess(command, 1, "", "No such image: synthetic")
+            if command[0:2] == ["image", "inspect"]:
+                return subprocess.CompletedProcess(command, 1, "", "No such image: synthetic")
+            self.fail(f"unexpected scoped Docker command: {command}")
+
+        arguments = type("Arguments", (), {
+            "profile": "native-isolated", "docker_host": "tcp://127.0.0.1:2375",
+        })()
+        with patch.object(runner, "_make_tls_material", return_value=("cert", "key", "ca")), \
+             patch.object(runner, "docker", side_effect=fake_docker), \
+             patch.object(runner, "compose", side_effect=subprocess.TimeoutExpired("compose down", 20)):
+            evidence = runner._collect_evidence(arguments, {"server_version": "29.9.2"})
+        self.assertTrue(evidence["project"].startswith("rf-netqual-"))
+        self.assertIn("TimeoutExpired", evidence["harness_error"])
+        self.assertIsNone(evidence["cleanup"]["compose_down_exit"])
+        self.assertEqual(evidence["cleanup"]["network_list_exit"], 0)
+        self.assertEqual(evidence["cleanup"]["container_list_exit"], 0)
+        self.assertTrue(evidence["cleanup"]["image_removed"])
+        self.assertIn("compose_down", evidence["cleanup"]["errors"])
+        self.assertTrue(any(command[0:2] == ["image", "rm"] for command in docker_commands))
+        self.assertTrue(any(command[0:2] == ["image", "inspect"] for command in docker_commands))
 
     def test_resolver_parser_uses_only_recorded_nameserver_lines(self):
         resolvers = resolver_nameservers(

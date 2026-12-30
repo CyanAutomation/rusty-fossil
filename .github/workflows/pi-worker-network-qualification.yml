@@ -86,5 +86,20 @@ jobs:
               raise SystemExit(f"effective Compose driver options differ: {options!r}")
           if list(document["services"]["probe"]["networks"]) != ["worker_net"]:
               raise SystemExit("synthetic worker is not limited to the worker network")
+          bridge_control = document["services"]["worker-bridge-control"]
+          if list(bridge_control["networks"]) != ["worker_net"]:
+              raise SystemExit("same-link comparator is not limited to the worker network")
+          if (
+              bridge_control.get("privileged") is True
+              or bridge_control.get("cap_add")
+              or bridge_control.get("cap_drop") != ["ALL"]
+              or bridge_control.get("read_only") is not True
+              or bridge_control.get("user") != "65532:65532"
+              or bridge_control.get("volumes")
+              or bridge_control.get("ports")
+              or bridge_control.get("secrets")
+              or bridge_control.get("devices")
+          ):
+              raise SystemExit("same-link comparator security boundary differs from the synthetic contract")
           PY
           done
