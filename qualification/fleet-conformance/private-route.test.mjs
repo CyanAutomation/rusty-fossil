@@ -37,6 +37,14 @@ test("operator controls are separately classified for secret verification", () =
   assert.equal(route("/__rf/unknown", "POST"), "deny");
 });
 
+test("the configured unprivileged origin is exact", () => {
+  const alternate = new URL("https://soyuz-fixture.test:8443/health");
+  assert.equal(privateRoute(alternate, "GET", "8443"), "health");
+  assert.equal(privateRoute(alternate, "GET", "443"), "deny");
+  assert.equal(privateRoute(new URL("https://soyuz-fixture.test/health"), "GET", "8443"), "deny");
+  assert.equal(privateRoute(new URL("https://soyuz-fixture.test:9443/health"), "GET", "9443"), "deny");
+});
+
 test("controls require a private token and signed requests preserve their URL", async () => {
   const env = { SOYUZ_ENVIRONMENT: "development", RF_FIXTURE_CONTROL: "local-only" };
   const seen = [];

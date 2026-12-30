@@ -5,6 +5,7 @@ not been used to provision either physical node. The local-only Wrangler
 worker is never deployed. Its D1 and Queue bindings use the private local
 state directory. It exposes the reserved HTTPS origin
 `https://soyuz-fixture.test` on one explicitly supplied RFC1918 address.
+The separately selected port 8443 provides an unprivileged alternative.
 
 The wrapper permits only signed fleet worker routes, health, and a small
 set of control routes protected by a random Mac-only control token. The
@@ -28,6 +29,10 @@ bash qualification/fleet-conformance/private-fixture.sh prepare "$SOYUZ_CHECKOUT
 bash qualification/fleet-conformance/private-fixture.sh serve
 ```
 
+If separately reviewed and approved, append `8443` to both commands to
+select `https://soyuz-fixture.test:8443`. The selected port must also be
+passed to the paused renderer. The route rejects every other origin.
+
 Preparation creates only
 `$HOME/.local/share/rf-fleet-v1014-soyuz-fixture`. It clones the pinned
 source, installs its locked dependencies in that directory, applies local
@@ -45,6 +50,10 @@ The node must remain pending or paused with no claims before paused service
 startup. Operator control requests require the Mac-only token in
 `soyuz/.dev.vars`; never copy or print that file.
 
+Port 8443 uses the separate directory
+`$HOME/.local/share/rf-fleet-v1014-soyuz-fixture-8443`. Existing state is
+never overwritten. Selecting a port does not authorize starting a listener.
+
 Stop the foreground listener with Ctrl-C and verify only its listener and
 processes stopped. Preserve the fixture directory, keys, D1 state and
 node identities. Deletion, rollback and any restart require the separately
@@ -53,7 +62,7 @@ an existing fixture.
 
 ## Evidence
 
-The CI smoke runs preparation on an isolated Linux runner and tests TLS on
+The CI smoke runs preparation for both ports on an isolated Linux runner and tests TLS on
 loopback using the reserved hostname and generated CA. It checks route
 denial and authenticated local metrics. It cannot establish Mac port
 availability, cross-subnet reachability, native ARM64 execution or the

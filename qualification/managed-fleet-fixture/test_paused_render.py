@@ -101,6 +101,14 @@ class PausedRenderTests(unittest.TestCase):
         self.assertEqual(controller["environment"]["SOYUZ_WORKER_ID"], "lab_arm_1")
         self.assertEqual(controller["ports"][0]["published"], "18081")
 
+    def test_unprivileged_fixture_port_is_explicit_and_bounded(self):
+        result = RENDER.render(self.base, self.home, "rurilab", "192.168.88.10", fixture_port=8443)
+        for service in result["services"].values():
+            self.assertEqual(service["environment"]["SOYUZ_API_ORIGIN"], "https://soyuz-fixture.test:8443")
+        for port in (0, 80, 9443, "8443", True):
+            with self.subTest(port=port), self.assertRaises(ValueError):
+                RENDER.render(self.base, self.home, "rurilab", "192.168.88.10", fixture_port=port)
+
 
 if __name__ == "__main__":
     unittest.main()

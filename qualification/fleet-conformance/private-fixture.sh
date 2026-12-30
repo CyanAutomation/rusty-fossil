@@ -4,15 +4,18 @@ umask 077
 
 # Preparation never starts a listener. Serving is a separate operator action.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-state="$HOME/.local/share/rf-fleet-v1014-soyuz-fixture"
 revision=39d6a6b989f686f76efd04e839a1687ad1d4c84a
 
 usage() {
-  echo "Usage: $0 prepare CLEAN_SOYUZ_CHECKOUT PRIVATE_IPV4 | serve"
+  echo "Usage: $0 prepare CLEAN_SOYUZ_CHECKOUT PRIVATE_IPV4 [443|8443] | serve [443|8443]"
   echo "Requires separate operator approval, Node >=26, npm, Git and OpenSSL."
 }
 [[ "${1:-}" != "--help" ]] || { usage; exit 0; }
-[[ "${1:-}" == prepare && $# == 3 || "${1:-}" == serve && $# == 1 ]] || { usage >&2; exit 2; }
+[[ "${1:-}" == prepare && ( $# == 3 || $# == 4 ) || "${1:-}" == serve && ( $# == 1 || $# == 2 ) ]] || { usage >&2; exit 2; }
+if [[ "$1" == prepare ]]; then port="${4:-443}"; else port="${2:-443}"; fi
+[[ "$port" == 443 || "$port" == 8443 ]] || { echo "Unsupported fixture port." >&2; exit 2; }
+state="$HOME/.local/share/rf-fleet-v1014-soyuz-fixture"
+if [[ "$port" == 8443 ]]; then state="$state-8443"; fi
 [[ "$(node -p 'Number(process.versions.node.split(".")[0]) >= 26')" == true ]] || {
   echo "Node 26 or newer is required." >&2; exit 2;
 }
@@ -105,6 +108,7 @@ if address.version != 4 or not any(address in ipaddress.ip_network(net) for net 
 PY
 cd "$state/soyuz"
 private_env ./node_modules/.bin/wrangler dev --local --config wrangler.rf-private.jsonc \
-  --persist-to "$state/d1-state" --ip "$address" --port 443 --local-protocol https \
+  --persist-to "$state/d1-state" --ip "$address" --port "$port" --local-protocol https \
+  --var "RF_PRIVATE_HTTPS_PORT:$port" \
   --https-key-path "$state/tls.key" --https-cert-path "$state/server.pem" \
   --infer-origin-from-routes=false --show-interactive-dev-session=false

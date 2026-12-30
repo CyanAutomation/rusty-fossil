@@ -4,9 +4,14 @@ const runRead = new RegExp(`^/v1/worker/runs/${runId}$`);
 const runAction = new RegExp(`^/v1/worker/runs/${runId}/(started|events|completed|failed|cancelled)$`);
 const receipt = new RegExp(`^/__rf/(receipt|expire-claim)/${runId}$`);
 
-export function privateRoute(url, method) {
-  if (url.protocol !== "https:" || url.hostname !== "soyuz-fixture.test"
-    || url.port || url.username || url.password || url.search || url.hash) return "deny";
+function matchesPrivateOrigin(url, port) {
+  return url.protocol === "https:" && url.hostname === "soyuz-fixture.test"
+    && ["443", "8443"].includes(port) && (url.port || "443") === port
+    && !url.username && !url.password && !url.search && !url.hash;
+}
+
+export function privateRoute(url, method, port = "443") {
+  if (!matchesPrivateOrigin(url, port)) return "deny";
   const path = url.pathname;
   if (method === "GET" && path === "/health") return "health";
   if ((method === "POST" && (
