@@ -82,7 +82,8 @@ def command_json(command: list[str], *, env: dict[str, str], timeout: int = COMM
     if check and result.returncode != 0:
         diagnostic = result.stderr
         sensitive = (value for key, value in env.items() if value and re.search(
-            r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|KEY|CERT|_CA(?:_|$)", key, re.IGNORECASE
+            r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|CERT|_CA(?:_|$)"
+            r"|(?:^|_)(?:API|ACCESS|PRIVATE|SIGNING|ENCRYPTION)?KEY(?:_|$)", key, re.IGNORECASE
         ))
         for value in sorted(sensitive, key=len, reverse=True):
             diagnostic = diagnostic.replace(value, "[redacted]")

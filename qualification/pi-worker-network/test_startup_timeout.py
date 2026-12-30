@@ -76,6 +76,20 @@ class StartupTimeoutTests(unittest.TestCase):
         self.assertIn("network canary error: denied", str(failure.exception))
         self.assertNotIn("synthetic-secret", str(failure.exception))
 
+    def test_redaction_distinguishes_key_components_from_ordinary_names(self):
+        ordinary = {name: f"ordinary-{name}" for name in ("MONKEY", "DONKEY", "JOCKEY", "TURKEY")}
+        credentials = {"KEY": "secret-one", "RF_TEST_KEY_B64": "secret-two",
+                       "service_key": "secret-three", "APIKEY": "secret-four"}
+        env = {**ordinary, **credentials}
+        result = subprocess.CompletedProcess([], 2, "", " ".join(env.values()))
+        with patch.object(runner, "run", return_value=result):
+            with self.assertRaises(RuntimeError) as failure:
+                runner.command_json(["docker", "compose"], env=env)
+        for value in ordinary.values():
+            self.assertIn(value, str(failure.exception))
+        for value in credentials.values():
+            self.assertNotIn(value, str(failure.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
