@@ -113,8 +113,8 @@ version, Compose, architecture, and resource controls recorded.
 
 ## Local execution on an approved disposable engine
 
-Do not point this harness at a shared, production, rootless, physical-host, or
-default Docker daemon. Use a separately provisioned disposable Docker Engine
+Do not point this harness at a shared, production, or rootless Docker daemon.
+For `--dedicated-engine`, use a separately provisioned disposable Docker Engine
 exposed only on loopback, with the expected Compose CLI installed as a Docker
 CLI plugin. The `--dedicated-engine` flag is an operator assertion; the script
 also requires an explicit loopback `DOCKER_HOST`, rejects `DOCKER_CONTEXT`,
@@ -144,13 +144,63 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
   --output /tmp/pi-worker-network-evidence.json
 ```
 
-The loopback endpoint above must belong to the disposable test engine, not a
-shared host daemon. The command exits `0` only for `PROBES-PASSED-NO-ACTIVATION`,
+The loopback endpoint above must belong to the disposable test engine. The command
+exits `0` only for `PROBES-PASSED-NO-ACTIVATION`,
 `3` for a completed probe run with `NO-GO`, and `2` for preflight or harness
 failure. Read the evidence JSON in all cases; a post-preflight execution
 failure includes a JSON record with zero probes. A `NO-GO` does not weaken
 runtime settings and does not authorize a fallback to a normal internal
 bridge.
+
+## Dedicated physical Linux host
+
+`--dedicated-physical-host` is a separate operator assertion for a physical Linux
+host reserved exclusively for this qualification. Run the harness directly on
+that host against `unix:///var/run/docker.sock` or `unix:///run/docker.sock`.
+Do not use this mode on a shared or production host, or while another operator
+or service may use Docker. The script cannot establish physical ownership or
+prevent concurrent Docker use. Reserve the host for the entire run. The Docker
+socket grants root-equivalent access.
+
+This mode supports only `native-isolated` and requires the exact Engine 29.9.2
+and Compose 2.40.3 release pair. The same architecture, rootful, cgroup resource
+and seccomp checks apply. Record the actual package identities or explicitly use
+`not-applicable` for an upstream installation. `DOCKER_CONTEXT` must be unset.
+The preflight refuses any existing containers, including stopped containers,
+and any networks except the local built-in `bridge`, `host`, and `none`.
+Existing volumes are allowed and are never removed. A newer Compose version
+fails preflight. A separately installed, checksum-verified Compose 2.40.3 CLI
+plugin can be selected using a dedicated `DOCKER_CONFIG` directory.
+
+After reserving the host and verifying the versions and provenance, an operator
+can run the following command. Replace the provenance placeholders with the
+recorded values before use.
+
+```sh
+unset DOCKER_CONTEXT
+export DOCKER_HOST=unix:///var/run/docker.sock
+python3 qualification/pi-worker-network/run_network_qualification.py \
+  --profile native-isolated \
+  --docker-host "$DOCKER_HOST" \
+  --expected-engine-version 29.9.2 \
+  --expected-compose-version 2.40.3 \
+  --engine-origin 'record the exact installed Engine provenance' \
+  --engine-package-id 'record the exact Engine package identity or not-applicable' \
+  --compose-package-id 'record the exact Compose package identity or not-applicable' \
+  --arch arm64 \
+  --dedicated-physical-host \
+  --output /tmp/pi-worker-physical-evidence.json
+```
+
+The run creates Docker networks and containers, changes host Docker networking
+and starts synthetic host-network listeners on random ports bound to host IPv4
+and IPv6 interfaces. Review host firewall exposure before authorizing a run.
+The image build may pull the Python base image and Alpine packages and retain
+build cache. Cleanup targets only the random project’s labeled containers and
+networks and its unique image tag. It does not prune Docker or delete volumes,
+base images, or build cache. Cleanup failures produce `NO-GO`; inspect the
+evidence and resolve only the named project resources before another run.
+Passing probes never authorizes worker activation.
 
 Run the parser and fail-closed regression suite without Docker with:
 
@@ -159,6 +209,6 @@ python3 -m unittest discover -s qualification/pi-worker-network -p 'test_*.py' -
 ```
 
 This suite tests the evidence decision rules and preflight, not actual network
-isolation. Physical Debian package qualification still requires a separately
-approved disposable engine on the target architecture. It does not authorize
-changing a user host or a shared daemon.
+isolation. Physical-host qualification requires a separately approved live run
+on the target architecture. The suite does not authorize changing a user host
+or a shared daemon.

@@ -55,6 +55,7 @@ def preflight_errors(
     dedicated_engine: bool,
     profile: str,
     expected_arch: str = "amd64",
+    dedicated_physical_host: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     if profile not in PROFILE_OPTIONS:
@@ -72,13 +73,21 @@ def preflight_errors(
             errors.append(
                 f"profile version contract requires Docker Engine {engine_base} and Compose {compose_expected}"
             )
-    if not dedicated_engine:
-        errors.append("dedicated disposable Docker engine marker is required")
+    if not dedicated_engine and not dedicated_physical_host:
+        errors.append("dedicated disposable Docker engine marker or dedicated physical host marker is required")
+    elif dedicated_engine and dedicated_physical_host:
+        errors.append("choose exactly one dedicated Docker engine or physical host marker")
     if docker_context:
         errors.append("DOCKER_CONTEXT must be unset; context selection is ambiguous")
-    host_match = re.fullmatch(r"tcp://(?:127\.0\.0\.1|localhost):([0-9]{1,5})", docker_host)
-    if not host_match or not 1 <= int(host_match.group(1)) <= 65_535:
-        errors.append("DOCKER_HOST must target an explicit loopback TCP test-engine endpoint with a valid loopback TCP port")
+    if dedicated_physical_host:
+        if docker_host not in {"unix:///var/run/docker.sock", "unix:///run/docker.sock"}:
+            errors.append("dedicated physical host requires the local system Docker Unix socket")
+        if profile != "native-isolated":
+            errors.append("dedicated physical host supports only the native-isolated profile")
+    else:
+        host_match = re.fullmatch(r"tcp://(?:127\.0\.0\.1|localhost):([0-9]{1,5})", docker_host)
+        if not host_match or not 1 <= int(host_match.group(1)) <= 65_535:
+            errors.append("DOCKER_HOST must target an explicit loopback TCP test-engine endpoint with a valid loopback TCP port")
     if info.get("OSType") != "linux":
         errors.append("Docker Engine must be Linux")
     if info.get("Architecture") not in {expected_arch, "x86_64" if expected_arch == "amd64" else "aarch64"}:
@@ -97,6 +106,24 @@ def preflight_errors(
         errors.append("rootless Docker cannot qualify a native bridge profile")
     if not isinstance(info.get("CgroupVersion"), str) or not info["CgroupVersion"]:
         errors.append("Docker Engine cgroup version is missing")
+    return errors
+
+
+def physical_inventory_errors(containers: list[str], networks: list[dict[str, Any]]) -> list[str]:
+    """Require an idle daemon with only Docker's three built-in networks."""
+    errors = []
+    if containers:
+        errors.append("dedicated physical host must have no containers, including stopped containers")
+    expected = {"bridge": "bridge", "host": "host", "none": "null"}
+    if (
+        not isinstance(networks, list)
+        or len(networks) != len(expected)
+        or any(not isinstance(network, dict) or not isinstance(network.get("Name"), str)
+               or not isinstance(network.get("Driver"), str) for network in networks)
+        or {network.get("Name"): network.get("Driver") for network in networks} != expected
+        or any(network.get("Scope") != "local" for network in networks)
+    ):
+        errors.append("dedicated physical host must have only the local built-in bridge, host and none networks")
     return errors
 
 

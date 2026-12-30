@@ -726,7 +726,9 @@ class NetworkEvidenceTests(unittest.TestCase):
         ]
         with patch.object(runner, "compose", side_effect=subprocess.TimeoutExpired("compose down", 20)), \
              patch.object(runner, "docker", side_effect=results) as docker_call:
-            cleanup = runner._cleanup_project("rf-netqual-test", {}, "synthetic", compose_down=True)
+            cleanup = runner._cleanup_project(
+                "rf-netqual-123456789abc", {}, "rfnetqual/pi-network-canary:rf-netqual-123456789abc", compose_down=True
+            )
         self.assertEqual(docker_call.call_count, 4)
         self.assertEqual(cleanup["compose_down_exit"], None)
         self.assertEqual(cleanup["network_list_exit"], 0)
@@ -739,7 +741,7 @@ class NetworkEvidenceTests(unittest.TestCase):
 
         def fake_docker(command, **_kwargs):
             docker_commands.append(command)
-            if command[0:2] == ["network", "ls"]:
+            if command[0:2] in (["network", "ls"], ["volume", "ls"]):
                 return subprocess.CompletedProcess(command, 0, "", "")
             if command[0] == "build":
                 raise subprocess.TimeoutExpired(command, 180)
@@ -756,15 +758,16 @@ class NetworkEvidenceTests(unittest.TestCase):
         })()
         with patch.object(runner, "_make_tls_material", return_value=("cert", "key", "ca")), \
              patch.object(runner, "docker", side_effect=fake_docker), \
-             patch.object(runner, "compose", side_effect=subprocess.TimeoutExpired("compose down", 20)):
+             patch.object(runner, "compose") as compose:
             evidence = runner._collect_evidence(arguments, {"server_version": "29.9.2"})
+        compose.assert_not_called()
         self.assertTrue(evidence["project"].startswith("rf-netqual-"))
         self.assertIn("TimeoutExpired", evidence["harness_error"])
-        self.assertIsNone(evidence["cleanup"]["compose_down_exit"])
+        self.assertEqual(evidence["cleanup"]["compose_down_exit"], 0)
         self.assertEqual(evidence["cleanup"]["network_list_exit"], 0)
         self.assertEqual(evidence["cleanup"]["container_list_exit"], 0)
         self.assertTrue(evidence["cleanup"]["image_removed"])
-        self.assertIn("compose_down", evidence["cleanup"]["errors"])
+        self.assertEqual(evidence["cleanup"]["errors"], {})
         self.assertTrue(any(command[0:2] == ["image", "rm"] for command in docker_commands))
         self.assertTrue(any(command[0:2] == ["image", "inspect"] for command in docker_commands))
 
