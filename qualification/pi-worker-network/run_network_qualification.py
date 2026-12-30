@@ -672,9 +672,26 @@ def main() -> int:
         args.output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(json.dumps(evidence, indent=2, sort_keys=True))
         return 2
-    evidence = _collect_evidence(args, engine)
-    assessment = assess_evidence(evidence)
-    evidence.update(assessment)
+    try:
+        evidence = _collect_evidence(args, engine)
+        assessment = assess_evidence(evidence)
+        evidence.update(assessment)
+    except Exception as error:
+        evidence = {
+            "decision": "NO-GO",
+            "run_completed": False,
+            "preflight_passed": True,
+            "profile": args.profile,
+            "engine_origin": args.engine_origin,
+            "engine_package_id": args.engine_package_id,
+            "compose_package_id": args.compose_package_id,
+            "engine": engine,
+            "probe_count": 0,
+            "probes": {},
+            "skipped_tests": [],
+            "harness_error": f"{type(error).__name__}: {error}",
+            "failures": [f"{type(error).__name__}: {error}"],
+        }
     args.output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     args.output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({
@@ -684,6 +701,8 @@ def main() -> int:
         "evidence": str(args.output),
         "engine": engine,
     }, indent=2, sort_keys=True))
+    if evidence.get("harness_error"):
+        return 2
     return 3 if evidence["decision"] == "NO-GO" else 0
 
 

@@ -113,7 +113,7 @@ qualification-only increment; no Rust source changed in this increment:
 - Managed fleet fixture Python tests: 21 passed.
 - `npm run fallow:audit` and `npm run fallow:legacy-audit` reported no issues
   against `7ae3a20`.
-- New qualification preflight/evidence parser suite: 23 passed, including the
+- New qualification preflight/evidence parser suite: 24 passed, including the
   real operator CLI's fail-closed path, exact profile/version matching,
   positive-control gating, DNS resolver parsing, and cleanup rejection.
 - New canary Compose files rendered with both Compose 2.40.3 and the downloaded
@@ -188,24 +188,43 @@ synthetic non-internal bridge canary tests direct reachability to a controlled
 external-network endpoint; it does not contact or prove denial to arbitrary
 public Internet addresses. No public site request is made.
 
-The first PR workflow run did not reach the network probes: the Docker Hub
-`docker:26.1.5-dind` tag returned `manifest unknown`, and the Compose plugin
-version check read the runner's existing plugin because the downloaded
-`DOCKER_CONFIG` setting had only been written for later steps. A second attempt
-also found that Docker's static archive endpoint returns 404 for Engine
-26.1.5. The workflow now uses the digest-pinned Earthly DIND image, which
-contains the exact 26.1.5 engine, and exports the plugin config in the same
-step. The latest hosted matrix must complete before any probe result is
-reported.
+The first two workflow attempts found infrastructure issues before probes:
+Docker Hub had no `docker:26.1.5-dind` tag, and Docker's static archive endpoint
+returned 404 for Engine 26.1.5. The workflow now uses a digest-pinned Earthly
+Alpine DIND image containing Engine 26.1.5. It also installs the exact Compose
+binary into an isolated `DOCKER_CONFIG` in the same step that checks it. A
+second attempt with Engine 29.9.2 hit a nested BuildKit overlay mount error;
+the current disposable daemons use VFS storage for image layers. VFS is a CI
+storage choice and does not change the bridge profile or worker restrictions.
 
-The 29.9.2 cell did start the pinned daemon and pass its version/Compose
-preflights, but Compose stopped while building the synthetic canary image:
-BuildKit failed to create a nested overlay cache mount (`invalid argument`)
-inside the hosted runner's Docker overlay filesystem. No worker or network
-probe ran. The hosted matrix now disables the 29.9 containerd snapshotter and
-uses VFS storage in the nested disposable daemons so the canary build does not
-depend on nested overlay mounts. This CI storage setting is not a physical-host
-qualification result.
+The completed hosted run for commit `09f5e32505280e19a933fee9c0b9717fad10f458`
+still has no passing profile:
+
+- AMD64 and ARM64, upstream Engine 26.1.5 / Compose 2.26.1: daemon/version
+  preflights completed, then both runs failed to start a Compose container.
+  The runtime reported `cannot enter cgroupv2 "/sys/fs/cgroup/docker" with
+  domain controllers -- it is in threaded mode`. Worker probes did not start;
+  these are harness execution failures, not network results. The runner did
+  not write evidence JSON on this version of the harness. The current change
+  adds a regression and writes a failure record with `run_completed=false`,
+  zero probes, and the exact startup error so future failures are retained as
+  artifacts without being counted as tests.
+- AMD64 and ARM64, upstream Engine 29.9.2 / Compose 2.40.3: daemon, rootful,
+  cgroup v2, memory/CPU/PID limits and built-in seccomp checks passed. Each run
+  recorded `probe_count: 8`, but the host IPv6 link-local positive control did
+  not prove reachability. The complete-run gate rejected both with exit status
+  2. These are incomplete `NO-GO` results, not completed candidate failures or
+  passes. No profile has all nine positive controls and the complete eight
+  probe set accepted by the gate.
+
+The matrix uses upstream OCI images, not Debian packages. In particular, the
+Engine 26 image is Alpine-based and is not evidence about Debian's
+`docker.io=26.1.5+dfsg1-9+deb13u1+b1` package or its Raspberry Pi kernel. The
+hosted runner's threaded cgroup parent prevents this DIND setup from exercising
+the resource-limited Engine 26 worker. We will not remove worker resource
+limits or change the runner's cgroup hierarchy to bypass that blocker. The
+Docker 29 runs establish that the IPv6 link-local canary control is unavailable
+in this hosted DIND context; no link-local denial claim can be made from it.
 
 This is qualification tooling, not a production supervisor network validator.
 It does not exercise the Rust supervisor's real worker creation path and does
@@ -269,7 +288,9 @@ rules, daemon settings, boot configuration, or existing networks automatically.
    redacted logs and exact engine/Compose versions. Repeat on the other
    architecture only when a separate isolated native runner is available.
 
-The current Cloud environment cannot perform these tests. The next physical
-step is a separately approved, operator-run Rurilab qualification; Agentlab or
-any other host also requires separate approval. Until those results exist, the
-Pi worker profile remains unqualified and disabled.
+The hosted DIND environment cannot complete the Engine 26 worker start and
+cannot establish the required IPv6 link-local positive control for Engine 29.
+The next physical step is a separately approved, operator-run Rurilab
+qualification using the exact Debian package and kernel; Agentlab or any other
+host also requires separate approval. Until those results exist, the Pi worker
+profile remains unqualified and disabled.

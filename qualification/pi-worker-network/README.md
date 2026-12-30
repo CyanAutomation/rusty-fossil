@@ -77,6 +77,17 @@ The workflow artifact is raw per-cell evidence. A cell may record `NO-GO`
 while the workflow confirms that the probe ran and fail-closed disposition was
 reported. Such a workflow result does not mean the profile passed. Missing
 engine, Compose, rootful/cgroup, canary, or test-count evidence fails the job.
+If worker creation or cleanup fails after preflight, the runner writes an
+incomplete `NO-GO` JSON record with `run_completed: false`, `probe_count: 0`,
+and the error text. `check-run` rejects that record as an execution failure;
+it is not counted as a completed probe run.
+
+The completed hosted run recorded in the investigation document did not
+qualify either profile. Both Engine 26.1.5 cells stopped at worker creation
+because the hosted DIND cgroup parent was threaded. Both Engine 29.9.2 cells
+recorded eight probes but failed the required host IPv6 link-local positive
+control. Their result is incomplete `NO-GO`; it does not prove link-local
+denial. The exact Debian package and Raspberry Pi kernel remain untested.
 
 ## Local execution on an approved disposable engine
 
@@ -114,8 +125,10 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
 The loopback endpoint above must belong to the disposable test engine, not a
 shared host daemon. The command exits `0` only for `PROBES-PASSED-NO-ACTIVATION`,
 `3` for a completed probe run with `NO-GO`, and `2` for preflight or harness
-failure. Read the evidence JSON in all cases. A `NO-GO` does not weaken runtime
-settings and does not authorize a fallback to a normal internal bridge.
+failure. Read the evidence JSON in all cases; a post-preflight execution
+failure includes a JSON record with zero probes. A `NO-GO` does not weaken
+runtime settings and does not authorize a fallback to a normal internal
+bridge.
 
 Run the parser and fail-closed regression suite without Docker with:
 

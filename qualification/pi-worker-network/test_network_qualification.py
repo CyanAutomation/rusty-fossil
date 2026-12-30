@@ -1,10 +1,13 @@
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from network_qualification import (
     assess_evidence,
@@ -13,6 +16,7 @@ from network_qualification import (
     parse_network_inspect,
     preflight_errors,
 )
+import run_network_qualification as runner
 from run_network_qualification import positive_control_results, worker_probe_command
 from probe import resolver_nameservers
 
@@ -241,6 +245,40 @@ class QualificationPreflightTests(unittest.TestCase):
             self.assertFalse(evidence["run_completed"])
             self.assertEqual(evidence["probe_count"], 0)
             self.assertTrue(any("dedicated disposable Docker engine marker" in error for error in evidence["preflight_errors"]))
+
+    def test_worker_start_failure_writes_no_go_evidence_with_zero_probes(self):
+        with tempfile.TemporaryDirectory(prefix="rf-netqual-test-") as temporary:
+            output = Path(temporary) / "evidence.json"
+            arguments = [
+                "run_network_qualification.py",
+                "--profile", "inhibit-ipv4",
+                "--docker-host", "tcp://127.0.0.1:2375",
+                "--expected-engine-version", "26.1.5",
+                "--expected-compose-version", "2.26.1",
+                "--engine-origin", "dedicated synthetic DIND",
+                "--engine-package-id", "not-applicable",
+                "--arch", "amd64",
+                "--dedicated-engine",
+                "--output", str(output),
+            ]
+            with patch.object(sys, "argv", arguments), \
+                 patch.object(runner, "engine_preflight", return_value=([], {"server_version": "26.1.5"})), \
+                 patch.object(runner, "_collect_evidence", side_effect=RuntimeError("worker startup blocked by cgroup")), \
+                 redirect_stdout(io.StringIO()):
+                status = runner.main()
+
+            self.assertEqual(status, 2)
+            evidence = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(evidence["decision"], "NO-GO")
+            self.assertFalse(evidence["run_completed"])
+            self.assertTrue(evidence["preflight_passed"])
+            self.assertEqual(evidence["probe_count"], 0)
+            self.assertEqual(evidence["probes"], {})
+            self.assertEqual(evidence["skipped_tests"], [])
+            self.assertIn("worker startup blocked by cgroup", evidence["harness_error"])
+            self.assertEqual(evidence["engine"]["server_version"], "26.1.5")
+            errors = completed_run_errors(evidence, status)
+            self.assertTrue(any("does not describe a completed probe run" in error for error in errors))
 
 
 class NetworkEvidenceTests(unittest.TestCase):
