@@ -209,6 +209,9 @@ function checkPatchedGraph(manifest, lock) {
     "1.1.0",
     "minimatch must retain the patched helper resolution",
   );
+  assert.equal(manifest.version, PI_VERSION, "the private install manifest must identify the bundled Pi runtime");
+  assert.equal(lock.version, PI_VERSION, "the lockfile root must identify the bundled Pi runtime");
+  assert.equal(lock.packages[""]?.version, PI_VERSION, "the lockfile package root must identify the bundled Pi runtime");
   assert.equal(manifest.dependencies["@earendil-works/pi-coding-agent"], PI_VERSION);
   assert.equal(lock.packages["node_modules/@earendil-works/pi-coding-agent"]?.version, PI_VERSION);
   assert.equal(lock.packages["node_modules/semver"]?.version, "7.8.6");

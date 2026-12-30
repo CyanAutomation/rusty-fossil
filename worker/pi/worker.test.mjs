@@ -35,6 +35,12 @@ const PI_PACKAGE_NAMES = [
   "@earendil-works/pi-tui",
 ];
 
+function assertLockedPiPackage(name, entry) {
+  assert.ok(entry, `${name} must have a lockfile entry`);
+  assert.equal(entry.version, PI_VERSION, `${name} must stay in the selected Pi release`);
+  assert.match(entry.integrity, /^sha512-/, `${name} must have a pinned tarball integrity`);
+}
+
 test("accepts a bounded UTF-8 task prompt without normalizing it", () => {
   const prompt = "Fix the test. Preserve this line.\nAnd this line: π";
   assert.equal(parseTaskPrompt(Buffer.from(prompt, "utf8")), prompt);
@@ -215,15 +221,25 @@ test("rejects empty and malformed model identifiers", () => {
   assert.throws(() => buildPiInvocation("--help"), /invalid Pi model/);
 });
 
+test("reports missing Pi lock entries with a package-specific assertion", () => {
+  const missingName = "@earendil-works/pi-mcp";
+  assert.throws(() => assertLockedPiPackage(missingName, undefined), {
+    name: "AssertionError",
+    message: `${missingName} must have a lockfile entry`,
+  });
+});
+
 test("pins the package and complete Pi package graph to 1.12.0", async () => {
   const manifest = JSON.parse(await readFile(new URL("package.json", workerDirectory), "utf8"));
   const lock = JSON.parse(await readFile(new URL("package-lock.json", workerDirectory), "utf8"));
 
   assert.equal(manifest.dependencies["@earendil-works/pi-coding-agent"], PI_VERSION);
+  assert.equal(manifest.version, PI_VERSION, "the private install manifest must identify the bundled Pi runtime");
   assert.equal(manifest.engines.node, ">=22.19.0");
   assert.equal(lock.lockfileVersion, 3);
   assert.equal(lock.name, manifest.name);
-  assert.equal(lock.version, manifest.version);
+  assert.equal(lock.version, PI_VERSION, "the lockfile root must identify the bundled Pi runtime");
+  assert.equal(lock.packages[""]?.version, PI_VERSION, "the lockfile package root must identify the bundled Pi runtime");
   assert.equal(lock.packages[""]["dependencies"]["@earendil-works/pi-coding-agent"], PI_VERSION);
   assert.ok(
     Object.values(lock.packages)
@@ -232,9 +248,7 @@ test("pins the package and complete Pi package graph to 1.12.0", async () => {
     "every registry dependency must have an integrity hash",
   );
   for (const name of PI_PACKAGE_NAMES) {
-    const entry = lock.packages[`node_modules/${name}`];
-    assert.equal(entry?.version, PI_VERSION, `${name} must stay in the selected Pi release`);
-    assert.match(entry.integrity, /^sha512-/, `${name} must have a pinned tarball integrity`);
+    assertLockedPiPackage(name, lock.packages[`node_modules/${name}`]);
   }
 
   const semver = lock.packages["node_modules/semver"];
