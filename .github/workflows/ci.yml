@@ -121,7 +121,8 @@ jobs:
       - name: Test managed-fleet signed candidate packaging
         run: |
           python3 -m unittest -v qualification/managed-fleet-fixture/test_candidate_build.py \
-            qualification/managed-fleet-fixture/test_signed_candidate.py
+            qualification/managed-fleet-fixture/test_signed_candidate.py \
+            qualification/managed-fleet-fixture/test_paused_render.py
           bash -n qualification/managed-fleet-fixture/verify-feature-runtime.sh
       - name: Test project network preflight
         run: python3 -m unittest discover -s deploy/compose -p 'test_network_preflight.py' -v

@@ -160,6 +160,11 @@ credential resources from Cloud preparation.
 
 ## Expected two-host isolation
 
+The [paused configuration renderer](PAUSED-RENDER.md) prepares a reviewable
+configuration for the signed v1.0.14 candidate. Its tests use synthetic inputs
+and never start containers. The rendered configuration does not establish
+control-plane pause, private route reachability, or execution qualification.
+
 Qualify Rurilab first after the replay gate is resolved and a reviewed, signed
 feature-enabled candidate is published and verified. Obtain separate approval
 for provisioning and execution. Start with its single slot and verify paused
