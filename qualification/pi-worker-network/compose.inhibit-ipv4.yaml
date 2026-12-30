@@ -1,0 +1,4 @@
+networks:
+  worker_net:
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: "true"

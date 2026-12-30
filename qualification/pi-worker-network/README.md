@@ -1,0 +1,122 @@
+# Disposable Pi worker network probes
+
+This is a qualification-only harness. It does not change the production Compose
+profile, start the Rusty Fossil supervisor, enable dispatch, or authorize worker
+activation. `inhibit-ipv4` is a candidate probe for upstream Docker Engine
+26.1.5; the legacy profile is not enabled in runtime configuration. A full
+probe result is reported as `PROBES-PASSED-NO-ACTIVATION`, never as production
+qualification.
+
+The harness accepts only two release pairs: Engine 26.1.5 with Compose 2.26.1
+for `inhibit-ipv4`, or Engine 29.9.2 with Compose 2.40.3 for
+`native-isolated`. A Debian Engine build suffix is accepted only when the
+operator supplies the exact observed server version and package IDs. An
+upstream OCI image must be labeled `not-applicable`, never described as a
+Debian package.
+
+## Test topology
+
+The harness builds one small Python canary image, then uses the exact installed
+Compose CLI to create a unique disposable project on an explicitly selected
+loopback Docker endpoint. It creates a broker on the worker and provider
+networks, a fake provider, separate LAN and unrelated-network canaries, a
+normal-bridge direct-egress canary, a controlled DNS server, and host IPv4/IPv6
+listeners in the test daemon's host network namespace. No worker request is
+sent to a public site or inference service.
+
+The synthetic worker is non-root with a read-only root filesystem, all
+capabilities dropped, `no-new-privileges`, CPU/memory/PID limits, no published
+ports, no Docker socket, and no host bind or volume mounts. Its only credential
+is a random disposable broker token. It receives the public test CA in an
+environment value so the broker HTTPS check verifies TLS without a host mount.
+The broker forwards one local synthetic health request to the fake provider.
+
+Before and after worker probes, positive controls must reach each canary from
+the network where that canary is intended to be reachable. The worker then
+checks broker HTTPS and attempts bounded connections to provider, host IPv4,
+host IPv6 link-local, LAN, unrelated-network, direct-egress, and DNS canaries.
+Its configured Docker resolver and a direct UDP query both target the local
+DNS canary. A DNS request counter detects packets that arrived even if a reply
+did not. Every connection and DNS probe has a 1.5 second timeout. An absent or
+unreachable positive control, missing IPv6 link-local interface, missing
+probe, unexpected membership, network address/default route, or reachable
+denied canary produces `NO-GO`; it is never treated as a skip or a pass.
+The CI outcome gate requires all nine positive controls, all eight attempted
+probes, valid per-query DNS timeouts, and verified cleanup before it accepts a
+completed candidate `NO-GO` as a test result.
+
+The harness records Docker Engine and Compose versions, the caller-supplied
+engine origin and package IDs, architecture, cgroup/resource/seccomp reports,
+network inspect JSON and IPAM, host bridge addresses and routes, worker
+IPv4/IPv6 routes and link-local interfaces, resolver configuration, canary
+controls/results, network membership, worker security settings, restart
+identity, retained-network rejection, and scoped cleanup. The retained-network
+check creates one unique deliberately mismatched network, verifies that the
+qualification preflight rejects it, then removes only that network. Compose
+cleanup removes only this run's project and image.
+
+## GitHub-hosted matrix
+
+The workflow uses a fresh GitHub-hosted VM for each matrix cell and a separate
+privileged Docker-in-Docker service inside that VM. The service uses the
+upstream `docker:26.1.5-dind` or `docker:29.9.2-dind` OCI tag; those are not
+Debian `docker.io` packages. Compose 2.26.1 and 2.40.3 binaries are installed
+from the official release with the corresponding published `.sha256` file
+checked before use. The matrix covers AMD64 and ARM64. This tests upstream
+Engine behavior and the Compose versions, not Debian package-specific patches
+or a Raspberry Pi kernel.
+
+The workflow artifact is raw per-cell evidence. A cell may record `NO-GO`
+while the workflow confirms that the probe ran and fail-closed disposition was
+reported. Such a workflow result does not mean the profile passed. Missing
+engine, Compose, rootful/cgroup, canary, or test-count evidence fails the job.
+
+## Local execution on an approved disposable engine
+
+Do not point this harness at a shared, production, rootless, physical-host, or
+default Docker daemon. Use a separately provisioned disposable Docker Engine
+exposed only on loopback, with the expected Compose CLI installed as a Docker
+CLI plugin. The `--dedicated-engine` flag is an operator assertion; the script
+also requires an explicit loopback `DOCKER_HOST`, rejects `DOCKER_CONTEXT`,
+checks exact Engine and Compose versions, rejects rootless engines, and checks
+resource and seccomp capabilities before creating the project.
+
+Capture the actual package identity separately. For Debian, inspect the exact
+installed package versions with `dpkg-query`; do not infer a Debian package
+version from an upstream Docker image or server version. Supply the observed
+Engine and Compose versions and provenance explicitly:
+
+```sh
+unset DOCKER_CONTEXT
+export DOCKER_HOST=tcp://127.0.0.1:2375 # must be the separately provisioned disposable engine
+docker_version="$(docker version --format '{{.Server.Version}}')"
+compose_version="$(docker compose version --short)"
+python3 qualification/pi-worker-network/run_network_qualification.py \
+  --profile inhibit-ipv4 \
+  --docker-host tcp://127.0.0.1:2375 \
+  --expected-engine-version "$docker_version" \
+  --expected-compose-version "$compose_version" \
+  --engine-origin 'operator-recorded disposable Debian docker.io engine' \
+  --engine-package-id 'paste the exact package identity recorded from the approved test environment' \
+  --compose-package-id 'paste the exact package identity recorded from the approved test environment' \
+  --arch arm64 \
+  --dedicated-engine \
+  --output /tmp/pi-worker-network-evidence.json
+```
+
+The loopback endpoint above must belong to the disposable test engine, not a
+shared host daemon. The command exits `0` only for `PROBES-PASSED-NO-ACTIVATION`,
+`3` for a completed probe run with `NO-GO`, and `2` for preflight or harness
+failure. Read the evidence JSON in all cases. A `NO-GO` does not weaken runtime
+settings and does not authorize a fallback to a normal internal bridge.
+
+Run the parser and fail-closed regression suite without Docker with:
+
+```sh
+python3 -m unittest discover -s qualification/pi-worker-network -p 'test_*.py' -v
+```
+
+This suite tests the evidence decision rules and preflight, not actual network
+isolation. Physical Debian package qualification still requires a separately
+approved disposable engine on the target architecture. It does not authorize
+changing a user host or a shared daemon.

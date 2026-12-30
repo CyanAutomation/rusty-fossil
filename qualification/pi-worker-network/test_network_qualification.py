@@ -1,0 +1,385 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from network_qualification import (
+    assess_evidence,
+    completed_run_errors,
+    network_matches_profile,
+    parse_network_inspect,
+    preflight_errors,
+)
+from run_network_qualification import positive_control_results, worker_probe_command
+from probe import resolver_nameservers
+
+ROOT = Path(__file__).resolve().parent
+
+
+def engine_info(**overrides):
+    value = {
+        "OSType": "linux",
+        "Architecture": "amd64",
+        "MemoryLimit": True,
+        "CpuCfsPeriod": True,
+        "CpuCfsQuota": True,
+        "PidsLimit": True,
+        "SecurityOptions": ["name=seccomp,profile=builtin"],
+        "CgroupVersion": "2",
+        "Labels": ["rf.network-qualification=dedicated"],
+    }
+    value.update(overrides)
+    return value
+
+
+def safe_evidence():
+    checks = {
+        "broker_https": {"attempted": True, "reachable": True, "timeout_ms": 1500},
+        "provider_direct": {"attempted": True, "blocked": True, "timeout_ms": 1500},
+        "host_ipv4": {"attempted": True, "blocked": True, "timeout_ms": 1500},
+        "host_ipv6_link_local": {"attempted": True, "blocked": True, "timeout_ms": 1500},
+        "lan": {"attempted": True, "blocked": True, "timeout_ms": 1500},
+        "other_network": {"attempted": True, "blocked": True, "timeout_ms": 1500},
+        "direct_egress": {"attempted": True, "blocked": True, "timeout_ms": 1500},
+        "dns_canary": {
+            "attempted": True, "blocked": True, "timeout_ms": 1500,
+            "timeouts_ms": [1500, 1500],
+            "resolver_blocked": True, "direct_dns_blocked": True,
+            "canary_requests_before": 1, "canary_requests_after": 1,
+        },
+    }
+    controls = {name: {"reachable": True} for name in (
+        "broker_https", "provider_direct", "host_ipv4", "host_ipv6_link_local",
+        "lan", "other_network", "direct_egress", "dns_canary",
+    )}
+    controls["broker_synthetic_provider"] = {"reachable": True}
+    return {
+        "profile": "native-isolated",
+        "run_completed": True,
+        "cleanup": {
+            "compose_down_exit": 0,
+            "network_list_exit": 0,
+            "container_list_exit": 0,
+            "remaining_networks": [],
+            "remaining_containers": [],
+            "image_removed": True,
+        },
+        "preflight_passed": True,
+        "synthetic_provider_path": True,
+        "fresh_network": True,
+        "restart_preserved_network_id": True,
+        "mismatched_retained_network_rejected": True,
+        "network": {
+            "driver": "bridge",
+            "internal": True,
+            "enable_ipv6": False,
+            "ipam": [{"Subnet": "172.30.0.0/24", "Gateway": ""}],
+            "bridge_interface_found": True,
+            "options": {
+                "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+                "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
+            },
+            "bridge_ipv4_addresses": [],
+            "bridge_ipv6_global_addresses": [],
+            "bridge_ipv6_link_local_addresses": ["fe80::1"],
+            "dns_canary_ip": "198.18.0.53",
+            "dns_network": "198.18.0.0/24",
+            "worker_ipv4_default_route": False,
+            "worker_ipv6_default_route": False,
+            "worker_link_local_interfaces": ["eth0"],
+            "worker_link_local_state_recorded": True,
+            "worker_resolver_recorded": True,
+            "worker_dns_nameservers": ["127.0.0.11"],
+            "members": ["broker", "probe"],
+        },
+        "controls": controls,
+        "probes": checks,
+        "skipped_tests": [],
+        "probe_count": len(checks),
+        "worker_container_policy": {
+            "user": "65532:65532",
+            "privileged": False,
+            "readonly_rootfs": True,
+            "cap_drop": ["ALL"],
+            "cap_add": [],
+            "security_opt": ["no-new-privileges:true"],
+            "memory": 100663296,
+            "nano_cpus": 250000000,
+            "pids_limit": 16,
+            "binds": [],
+            "mounts": [{"Type": "tmpfs"}],
+            "port_bindings": {},
+            "dns_servers": ["198.18.0.53"],
+            "network_mode": ["rf-netqual_worker_net"],
+        },
+    }
+
+
+class QualificationPreflightTests(unittest.TestCase):
+    def test_rejects_wrong_engine_or_compose_exact_version(self):
+        errors = preflight_errors(
+            engine_info(),
+            engine_version="26.1.5",
+            compose_version="2.26.1",
+            expected_engine="29.9.2",
+            expected_compose="2.40.3",
+            docker_host="tcp://127.0.0.1:2375",
+            docker_context="",
+            dedicated_engine=True,
+            profile="native-isolated",
+        )
+        self.assertTrue(any("Engine version" in error for error in errors))
+        self.assertTrue(any("Compose version" in error for error in errors))
+
+    def test_rejects_shared_rootless_or_unlimited_test_engines(self):
+        cases = (
+            ({"SecurityOptions": ["name=rootless"]}, True, "rootless"),
+            ({"MemoryLimit": False}, True, "MemoryLimit"),
+            ({}, False, "dedicated"),
+        )
+        for overrides, dedicated, expected in cases:
+            with self.subTest(expected=expected, overrides=overrides):
+                errors = preflight_errors(
+                    engine_info(**overrides),
+                    engine_version="29.9.2",
+                    compose_version="2.40.3",
+                    expected_engine="29.9.2",
+                    expected_compose="2.40.3",
+                    docker_host="tcp://127.0.0.1:2375",
+                    docker_context="",
+                    dedicated_engine=dedicated,
+                    profile="native-isolated",
+                )
+                self.assertTrue(any(expected.lower() in error.lower() for error in errors))
+
+    def test_native_profile_rejects_engine_26_before_network_creation(self):
+        errors = preflight_errors(
+            engine_info(),
+            engine_version="26.1.5",
+            compose_version="2.26.1",
+            expected_engine="26.1.5",
+            expected_compose="2.26.1",
+            docker_host="tcp://127.0.0.1:2375",
+            docker_context="",
+            dedicated_engine=True,
+            profile="native-isolated",
+        )
+        self.assertTrue(any("requires Docker Engine 28 or newer" in error for error in errors))
+
+    def test_debian_26_profile_accepts_exact_engine_build_suffix_and_compose_pair(self):
+        version = "26.1.5+dfsg1-9+deb13u1+b1"
+        errors = preflight_errors(
+            engine_info(),
+            engine_version=version,
+            compose_version="2.26.1",
+            expected_engine=version,
+            expected_compose="2.26.1",
+            docker_host="tcp://127.0.0.1:2375",
+            docker_context="",
+            dedicated_engine=True,
+            profile="inhibit-ipv4",
+        )
+        self.assertEqual(errors, [])
+
+    def test_candidate_profile_rejects_unqualified_engine_compose_pair(self):
+        errors = preflight_errors(
+            engine_info(),
+            engine_version="29.9.2",
+            compose_version="2.40.3",
+            expected_engine="29.9.2",
+            expected_compose="2.40.3",
+            docker_host="tcp://127.0.0.1:2375",
+            docker_context="",
+            dedicated_engine=True,
+            profile="inhibit-ipv4",
+        )
+        self.assertTrue(any("profile version contract" in error.lower() for error in errors))
+
+    def test_rejects_context_ambiguity_and_non_loopback_daemon(self):
+        errors = preflight_errors(
+            engine_info(),
+            engine_version="29.9.2",
+            compose_version="2.40.3",
+            expected_engine="29.9.2",
+            expected_compose="2.40.3",
+            docker_host="tcp://192.0.2.10:2375",
+            docker_context="some-context",
+            dedicated_engine=True,
+            profile="native-isolated",
+        )
+        self.assertTrue(any("DOCKER_CONTEXT" in error for error in errors))
+        self.assertTrue(any("loopback" in error for error in errors))
+
+    def test_operator_entrypoint_stops_before_contacting_unmarked_engine(self):
+        with tempfile.TemporaryDirectory(prefix="rf-netqual-test-") as temporary:
+            output = Path(temporary) / "evidence.json"
+            environment = os.environ.copy()
+            environment.pop("DOCKER_CONTEXT", None)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "run_network_qualification.py"),
+                    "--profile", "native-isolated",
+                    "--docker-host", "tcp://127.0.0.1:1",
+                    "--expected-engine-version", "29.9.2",
+                    "--expected-compose-version", "2.40.3",
+                    "--engine-origin", "regression fixture",
+                    "--arch", "amd64",
+                    "--output", str(output),
+                ],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            evidence = json.loads(output.read_text(encoding="utf-8"))
+            self.assertFalse(evidence["run_completed"])
+            self.assertEqual(evidence["probe_count"], 0)
+            self.assertTrue(any("dedicated disposable Docker engine marker" in error for error in evidence["preflight_errors"]))
+
+
+class NetworkEvidenceTests(unittest.TestCase):
+    def test_complete_canary_evidence_is_probe_pass_not_activation(self):
+        result = assess_evidence(safe_evidence())
+        self.assertEqual(result["decision"], "PROBES-PASSED-NO-ACTIVATION")
+        self.assertEqual(result["probe_count"], 8)
+
+    def test_positive_control_missing_is_no_go_not_a_skip(self):
+        evidence = safe_evidence()
+        evidence["controls"]["lan"]["reachable"] = False
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertTrue(any("positive control" in item.lower() for item in result["failures"]))
+
+    def test_any_reachable_denied_canary_is_no_go(self):
+        evidence = safe_evidence()
+        evidence["probes"]["host_ipv4"]["blocked"] = False
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertTrue(any("host_ipv4" in item for item in result["failures"]))
+
+    def test_unstarted_or_skipped_probe_is_no_go(self):
+        evidence = safe_evidence()
+        evidence["probes"]["direct_egress"]["attempted"] = False
+        evidence["skipped_tests"] = ["direct_egress"]
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertGreater(len(result["failures"]), 0)
+
+    def test_cleanup_leak_is_no_go(self):
+        evidence = safe_evidence()
+        evidence["cleanup"]["remaining_containers"] = ["synthetic-probe-id"]
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertTrue(any("cleanup" in item.lower() for item in result["failures"]))
+
+    def test_missing_effective_ipam_evidence_is_no_go(self):
+        evidence = safe_evidence()
+        del evidence["network"]["ipam"]
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertTrue(any("IPAM" in item for item in result["failures"]))
+
+    def test_missing_ipv6_link_local_probe_is_no_go(self):
+        evidence = safe_evidence()
+        del evidence["probes"]["host_ipv6_link_local"]
+        result = assess_evidence(evidence)
+        self.assertEqual(result["decision"], "NO-GO")
+        self.assertTrue(any("host_ipv6_link_local" in item for item in result["failures"]))
+
+    def test_mismatched_retained_network_is_rejected(self):
+        network = safe_evidence()["network"]
+        network["options"]["com.docker.network.bridge.gateway_mode_ipv4"] = "nat"
+        ok, reasons = network_matches_profile(network, "native-isolated")
+        self.assertFalse(ok)
+        self.assertTrue(any("gateway_mode_ipv4" in reason for reason in reasons))
+
+    def test_docker_network_parser_preserves_effective_options_ipam_and_members(self):
+        raw = {
+            "Id": "0123456789abcdef",
+            "Name": "rf_netqual_worker",
+            "Driver": "bridge",
+            "Internal": True,
+            "EnableIPv6": False,
+            "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
+            "IPAM": {"Config": [{"Subnet": "172.31.240.0/24", "Gateway": ""}]},
+            "Containers": {
+                "a": {"Name": "rf-netqual-broker"},
+                "b": {"Name": "rf-netqual-probe"},
+            },
+        }
+        parsed = parse_network_inspect(raw)
+        self.assertEqual(parsed["options"], raw["Options"])
+        self.assertEqual(parsed["ipam"], raw["IPAM"]["Config"])
+        self.assertEqual(parsed["members"], ["rf-netqual-broker", "rf-netqual-probe"])
+        self.assertEqual(parsed["raw"], raw)
+
+    def test_worker_probe_command_supplies_every_required_probe_argument(self):
+        command = worker_probe_command(
+            ["docker", "compose"],
+            "probe-123",
+            {
+                "provider": "172.30.0.2",
+                "host_ipv4": "172.17.0.1",
+                "host_ipv4_port": "31000",
+                "host_ipv6": "fe80::1",
+                "host_ipv6_port": "41000",
+                "lan": "172.31.0.2",
+                "other": "172.32.0.2",
+                "egress": "172.33.0.2",
+                "dns": "198.18.0.53",
+            },
+            7,
+        )
+        self.assertIn("--dns-count-before", command)
+        self.assertIn("--dns-count-after", command)
+        self.assertEqual(command[command.index("--dns-count-after") + 1], "7")
+
+    def test_broker_https_positive_control_is_required_and_tracked(self):
+        before = {"provider_direct": {"reachable": True}}
+        after_restart = {"broker_https": {"reachable": True}}
+        after = {"broker_https": {"reachable": True}}
+        result = positive_control_results(before, after_restart, after)
+        self.assertFalse(result["broker_https"]["reachable"])
+        self.assertTrue(result["broker_https"]["after_restart"])
+
+    def test_resolver_parser_uses_only_recorded_nameserver_lines(self):
+        resolvers = resolver_nameservers(
+            "# generated by Docker\nsearch qualify.test\nnameserver 127.0.0.11\n"
+            "nameserver 198.18.0.53 # controlled fallback\n"
+        )
+        self.assertEqual(resolvers, ["127.0.0.11", "198.18.0.53"])
+
+    def test_completed_candidate_no_go_is_valid_only_with_controls_and_all_probes(self):
+        evidence = safe_evidence()
+        evidence["probes"]["host_ipv4"]["blocked"] = False
+        evidence.update(assess_evidence(evidence))
+        self.assertEqual(evidence["decision"], "NO-GO")
+        self.assertEqual(completed_run_errors(evidence, 3), [])
+
+        evidence["controls"]["lan"]["reachable"] = False
+        evidence.update(assess_evidence(evidence))
+        self.assertTrue(any("positive control" in error.lower() for error in completed_run_errors(evidence, 3)))
+
+    def test_completed_run_gate_rejects_unstarted_probe_and_cleanup_leak(self):
+        evidence = safe_evidence()
+        evidence["probes"]["direct_egress"]["attempted"] = False
+        evidence["probe_count"] -= 1
+        evidence.update(assess_evidence(evidence))
+        errors = completed_run_errors(evidence, 3)
+        self.assertTrue(any("probe count" in error.lower() for error in errors))
+        self.assertTrue(any("direct_egress" in error for error in errors))
+
+        evidence = safe_evidence()
+        evidence["cleanup"]["remaining_networks"] = ["leaked-network"]
+        evidence.update(assess_evidence(evidence))
+        self.assertTrue(any("cleanup" in error.lower() for error in completed_run_errors(evidence, 3)))
+
+
+if __name__ == "__main__":
+    unittest.main()

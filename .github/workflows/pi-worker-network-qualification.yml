@@ -1,0 +1,147 @@
+name: Pi worker network qualification probes
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/pi-worker-network-qualification.yml
+      - qualification/pi-worker-network/**
+      - docs/PI-WORKER-NETWORK-COMPATIBILITY-INVESTIGATION.md
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/pi-worker-network-qualification.yml
+      - qualification/pi-worker-network/**
+      - docs/PI-WORKER-NETWORK-COMPATIBILITY-INVESTIGATION.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  network-probes:
+    name: ${{ matrix.arch }} Engine ${{ matrix.engine }} Compose ${{ matrix.compose }} (${{ matrix.profile }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            engine: 26.1.5
+            compose: 2.26.1
+            profile: inhibit-ipv4
+          - runner: ubuntu-24.04
+            arch: amd64
+            engine: 29.9.2
+            compose: 2.40.3
+            profile: native-isolated
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            engine: 26.1.5
+            compose: 2.26.1
+            profile: inhibit-ipv4
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            engine: 29.9.2
+            compose: 2.40.3
+            profile: native-isolated
+    services:
+      docker:
+        image: docker:${{ matrix.engine }}-dind
+        env:
+          DOCKER_TLS_CERTDIR: ""
+        ports:
+          - 127.0.0.1:2375:2375
+        options: >-
+          --privileged
+          --health-cmd "docker info"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      DOCKER_HOST: tcp://127.0.0.1:2375
+      COMPOSE_VERSION: ${{ matrix.compose }}
+      EXPECTED_ENGINE_VERSION: ${{ matrix.engine }}
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      NETWORK_PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install exact Compose release with its published checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_ARCH" in
+            X64) asset_arch=x86_64 ;;
+            ARM64) asset_arch=aarch64 ;;
+            *) echo "unsupported runner architecture: $RUNNER_ARCH" >&2; exit 2 ;;
+          esac
+          asset="docker-compose-linux-$asset_arch"
+          release="https://github.com/docker/compose/releases/download/v$COMPOSE_VERSION"
+          mkdir -p "$RUNNER_TEMP/compose-download" "$RUNNER_TEMP/docker-config/cli-plugins"
+          curl --fail --silent --show-error --location "$release/$asset" -o "$RUNNER_TEMP/compose-download/$asset"
+          curl --fail --silent --show-error --location "$release/$asset.sha256" -o "$RUNNER_TEMP/compose-download/$asset.sha256"
+          (cd "$RUNNER_TEMP/compose-download" && sha256sum --check "$asset.sha256")
+          install -m 0755 "$RUNNER_TEMP/compose-download/$asset" "$RUNNER_TEMP/docker-config/cli-plugins/docker-compose"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
+          test "$(docker compose version --short)" = "$COMPOSE_VERSION"
+
+      - name: Verify dedicated pinned daemon is reachable
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            if docker info >/dev/null 2>&1; then break; fi
+            if [ "$attempt" -eq 30 ]; then
+              docker info
+              exit 2
+            fi
+            sleep 2
+          done
+          test "$(docker version --format '{{.Server.Version}}')" = "$EXPECTED_ENGINE_VERSION"
+          actual_arch="$(docker info --format '{{.Architecture}}')"
+          case "$EXPECTED_ARCH:$actual_arch" in
+            amd64:amd64|amd64:x86_64|arm64:arm64|arm64:aarch64) ;;
+            *) echo "daemon architecture mismatch: expected $EXPECTED_ARCH, got $actual_arch" >&2; exit 2 ;;
+          esac
+
+      - name: Test fail-closed preflight and evidence parser
+        run: python3 -m unittest discover -s qualification/pi-worker-network -p 'test_*.py' -v
+
+      - name: Run synthetic local canaries
+        id: probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/pi-worker-network-${{ matrix.arch }}-${{ matrix.engine }}.json"
+          set +e
+          python3 qualification/pi-worker-network/run_network_qualification.py \
+            --profile "$NETWORK_PROFILE" \
+            --docker-host "$DOCKER_HOST" \
+            --expected-engine-version "$EXPECTED_ENGINE_VERSION" \
+            --expected-compose-version "$COMPOSE_VERSION" \
+            --engine-origin "upstream docker-library/docker:${EXPECTED_ENGINE_VERSION}-dind OCI image; not Debian docker.io" \
+            --engine-package-id "not-applicable (upstream OCI image)" \
+            --compose-package-id "Docker Compose v${COMPOSE_VERSION} upstream binary; release checksum verified" \
+            --arch "$EXPECTED_ARCH" \
+            --dedicated-engine \
+            --output "$evidence"
+          status=$?
+          set -e
+          test -f "$evidence"
+          python3 qualification/pi-worker-network/network_qualification.py check-run "$evidence" "$status"
+          if [ "$status" -eq 3 ]; then
+            echo "Recorded NO-GO after all controls and probes ran; no runtime activation is authorized."
+          else
+            echo "Recorded PROBES-PASSED-NO-ACTIVATION; no runtime activation is authorized."
+          fi
+
+      - name: Upload raw qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-worker-network-${{ matrix.arch }}-engine-${{ matrix.engine }}
+          path: ${{ runner.temp }}/pi-worker-network-${{ matrix.arch }}-${{ matrix.engine }}.json
+          if-no-files-found: warn
+          retention-days: 14
