@@ -7,6 +7,7 @@ import { parse, stringify } from "yaml";
 const AUDIT = "npm audit --omit=dev --audit-level=high --package-lock-only --ignore-scripts";
 const TESTS = "node --test worker/pi/worker.test.mjs worker/pi/release.test.mjs";
 const INSTALL = "npm ci --omit=dev --ignore-scripts --no-audit --no-fund";
+const PI_VERSION = "1.12.0";
 const MAIN = "github.ref == 'refs/heads/main'";
 const GUARD = "set -euo pipefail\nif [[ \"$GITHUB_REF\" != \"refs/heads/main\" ]]; then\n  echo \"::error::Pi worker releases require main\"\n  exit 1\nfi\n";
 
@@ -191,17 +192,32 @@ test("main guard exits successfully only for main, without checkout or registry 
 });
 
 // Temporary same-major overrides for GHSA-ghv9-86vm-4v8m and the three minimatch advisories.
-function checkPatchedGraph(manifest,lock) {
-  for(const [name,version] of Object.entries({"cross-spawn":"7.1.2","minimatch":"11.0.8"})){
-    if(manifest.overrides?.[name]!==version)throw new Error(`${name}: missing security override ${version}`);
-    const entries=Object.entries(lock.packages).filter(([key])=>key.endsWith(`/node_modules/${name}`)||key===`node_modules/${name}`);
-    if(entries.length===0||entries.some(([,pkg])=>pkg.version!==version||!/^sha512-/.test(pkg.integrity)))throw new Error(`${name}: unexpected locked resolution`);
+function checkPatchedGraph(manifest, lock) {
+  for (const [name, version] of Object.entries({ "cross-spawn": "7.1.2", minimatch: "11.0.8" })) {
+    assert.equal(manifest.overrides?.[name], version, `${name}: missing security override`);
+    const entries = Object.entries(lock.packages).filter(
+      ([key]) => key.endsWith(`/node_modules/${name}`) || key === `node_modules/${name}`,
+    );
+    assert.ok(entries.length > 0, `${name}: no locked resolution`);
+    for (const [key, pkg] of entries) {
+      assert.equal(pkg.version, version, `${key}: unexpected locked version`);
+      assert.match(pkg.integrity, /^sha512-/, `${key}: missing integrity hash`);
+    }
   }
-  if(lock.packages["node_modules/@isaacs/nonrecursive-glob-match"].version!=="1.1.0")throw new Error("minimatch requires the patched helper resolution");
-  if(manifest.dependencies["@earendil-works/pi-coding-agent"]!=="1.6.0"||lock.packages["node_modules/@earendil-works/pi-coding-agent"].version!=="1.6.0")throw new Error("Pi must remain pinned");
+  assert.equal(
+    lock.packages["node_modules/@isaacs/nonrecursive-glob-match"]?.version,
+    "1.1.0",
+    "minimatch must retain the patched helper resolution",
+  );
+  assert.equal(manifest.version, PI_VERSION, "the private install manifest must identify the bundled Pi runtime");
+  assert.equal(lock.version, PI_VERSION, "the lockfile root must identify the bundled Pi runtime");
+  assert.equal(lock.packages[""]?.version, PI_VERSION, "the lockfile package root must identify the bundled Pi runtime");
+  assert.equal(manifest.dependencies["@earendil-works/pi-coding-agent"], PI_VERSION);
+  assert.equal(lock.packages["node_modules/@earendil-works/pi-coding-agent"]?.version, PI_VERSION);
+  assert.equal(lock.packages["node_modules/semver"]?.version, "7.8.6");
 }
 
-test("locks patched security overrides without changing Pi 1.6.0", () => {
+test("locks audited dependency pins with Pi pinned exactly to 1.12.0", () => {
   checkPatchedGraph(
     JSON.parse(readFileSync(new URL("package.json", import.meta.url), "utf8")),
     JSON.parse(readFileSync(new URL("package-lock.json", import.meta.url), "utf8")),

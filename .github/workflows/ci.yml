@@ -95,6 +95,24 @@ jobs:
       - name: Test the worker wrapper
         run: node --test worker/pi/worker.test.mjs worker/pi/release.test.mjs
 
+  pi-worker-native-arm64-fixture:
+    name: Run the real Pi fixture on native ARM64
+    needs: pi-worker-tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify native ARM64 Docker Engine
+        run: |
+          test "$(uname -m)" = aarch64
+          docker info --format '{{.Architecture}}' | grep -Eq '^(aarch64|arm64)$'
+      - name: Run the full Pi fixture with fake Soyuz and inference
+        run: PI_PILOT_REQUIRE_NATIVE_ARM64=1 bash worker/pi/test/run-docker-pilot.sh
+
   compose-config-tests:
     name: Validate Docker Compose service boundaries
     runs-on: ubuntu-latest
