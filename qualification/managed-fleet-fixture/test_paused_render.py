@@ -103,6 +103,13 @@ class PausedRenderTests(unittest.TestCase):
             base["services"]["rusty-fossil"]["volumes"][0]["bind"] = options
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.render(base)
+            base = copy.deepcopy(self.base)
+            volumes = base["services"]["fossil-supervisord"]["volumes"]
+            volumes[2]["bind"] = options
+            with self.subTest(socket_options=options), self.assertRaises(ValueError):
+                RENDER.normalize_bind_options("fossil-supervisord", volumes)
+            with self.subTest(socket_render_options=options), self.assertRaises(ValueError):
+                self.render(base)
 
     def test_rendered_json_is_valid_compose_without_a_daemon(self):
         with tempfile.TemporaryDirectory() as temporary:

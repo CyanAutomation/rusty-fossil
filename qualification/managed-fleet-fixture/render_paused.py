@@ -41,7 +41,8 @@ def normalize_bind_options(service, volumes):
             require(options == {} or (isinstance(options, dict) and len(options) == 1
                     and options.get("create_host_path") is False), "unexpected mounts or networks")
             volume["bind"] = {"create_host_path": False}
-        elif service == "fossil-supervisord" and index == 2 and volume.get("bind") == {}:
+        elif service == "fossil-supervisord" and index == 2 and "bind" in volume:
+            require(volume["bind"] == {}, "unexpected mounts or networks")
             del volume["bind"]
     return normalized
 
