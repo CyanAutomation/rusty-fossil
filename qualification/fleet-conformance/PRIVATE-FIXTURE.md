@@ -36,7 +36,12 @@ passed to the paused renderer. The route rejects every other origin.
 Preparation creates only
 `$HOME/.local/share/rf-fleet-v1014-soyuz-fixture`. It clones the pinned
 source, installs its locked dependencies in that directory, applies local
-D1 migrations and generates a one-day CA and matching TLS leaf. The CA
+D1 migrations and generates a one-day CA and matching TLS leaf. Before
+serving, the script verifies the chain and requires at least one hour of
+remaining validity on both certificates. If this check fails, preserve the
+existing state and obtain scoped approval to re-prepare. Any replacement CA
+must be copied to approved node paths through the separately approved process.
+The CA
 private key, TLS key and control token stay on the Mac. Copy only `ca.pem`
 to each approved node's scoped CA path. No host is enrolled by this script.
 The listener requires port 443 to be available to the non-root account.

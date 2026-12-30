@@ -98,6 +98,7 @@ for pair in \
     echo "Prepared fixture files differ from the reviewed source." >&2; exit 2;
   }
 done
+bash "$root/qualification/fleet-conformance/check-private-fixture-tls.sh" "$state"
 address="$(cat "$state/bind-address")"
 python3 - "$address" <<'PY'
 import ipaddress, sys

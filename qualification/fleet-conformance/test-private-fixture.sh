@@ -6,9 +6,11 @@ umask 077
 fixture_port="${1:-443}"
 [[ $# -le 1 && ( "$fixture_port" == 443 || "$fixture_port" == 8443 ) ]] || exit 2
 state="$HOME/.local/share/rf-fleet-v1014-soyuz-fixture"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 origin="https://soyuz-fixture.test"
 if [[ "$fixture_port" == 8443 ]]; then state="$state-8443"; origin="$origin:8443"; fi
 [[ -f "$state/server.pem" && -f "$state/soyuz/.dev.vars" ]] || exit 2
+bash "$root/qualification/fleet-conformance/check-private-fixture-tls.sh" "$state"
 port="$(node -e 'const s=require("node:net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
 pid=""
 stop() {
