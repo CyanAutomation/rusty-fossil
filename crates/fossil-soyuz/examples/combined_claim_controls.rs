@@ -3,7 +3,13 @@ use fossil_core::ids::WorkerId;
 use fossil_soyuz::fleet::Identity;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::json;
-use std::{env, error::Error, fs, path::{Path, PathBuf}, time::Duration};
+use std::{
+    env,
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -44,7 +50,9 @@ async fn signed_status(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mode = env::args().nth(1).ok_or("expected pending, invalid, or busy mode")?;
+    let mode = env::args()
+        .nth(1)
+        .ok_or("expected pending, invalid, or busy mode")?;
     let origin = Url::parse(&env::var("RF_FIXTURE_ORIGIN")?)?;
     if origin.scheme() != "https"
         || !matches!(origin.host_str(), Some("localhost" | "127.0.0.1"))
@@ -76,7 +84,9 @@ async fn main() -> Result<()> {
                 )
                 .into());
             }
-            println!("{{\"signed_pending_admission_denied\":1,\"signed_stale_generation_denied\":1}}");
+            println!(
+                "{{\"signed_pending_admission_denied\":1,\"signed_stale_generation_denied\":1}}"
+            );
         }
         "invalid" => {
             let invalid = signed_status(&client, &origin, &identity_path, 1, 0, false).await?;
