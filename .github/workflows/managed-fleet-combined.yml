@@ -5,9 +5,8 @@ on:
     paths:
       - qualification/managed-fleet-combined/**
       - qualification/fleet-conformance/**
-      - crates/fossil-core/**
-      - crates/fossil-gateway/**
-      - crates/fossil-soyuz/**
+      - .cargo/**
+      - crates/**
       - worker/pi/test/**
       - Cargo.lock
       - Cargo.toml

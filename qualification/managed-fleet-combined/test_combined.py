@@ -162,9 +162,8 @@ class GateTests(unittest.TestCase):
         for path in (
             "Cargo.lock",
             "Cargo.toml",
-            "crates/fossil-core/**",
-            "crates/fossil-gateway/**",
-            "crates/fossil-soyuz/**",
+            ".cargo/**",
+            "crates/**",
             "docker-compose.pi-pilot-test.yml",
             "Dockerfile.pi-pilot-gateway",
             "qualification/fleet-conformance/**",
