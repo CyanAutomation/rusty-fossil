@@ -97,6 +97,63 @@ def check_replay(events, run_id):
     return len(claims), len(completions)
 
 
+
+def valid_workspace_identity(value):
+    return isinstance(value, str) and re.fullmatch(
+        r"wsp_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value) is not None
+
+
+def launch_workspace_identity(path):
+    # Read the trusted, durable launch rather than deriving an allowlist from
+    # the container being audited.
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+        rows = db.execute("SELECT workspace_identity FROM container_launches").fetchall()
+    require(len(rows) == 1 and valid_workspace_identity(rows[0][0]),
+            "missing or ambiguous workspace identity")
+    return rows[0][0]
+
+
+def worker_mounts_match(item, workspace_root, gateway_ca, identity):
+    if not valid_workspace_identity(identity):
+        return False
+    expected = [
+        (str(workspace_root / identity), "/workspace", True),
+        (str(workspace_root / identity / ".git"), "/workspace/.git", False),
+        (str(workspace_root / (identity + ".task-prompt")), "/run/fossil/task-prompt.txt", False),
+        (str(workspace_root / (identity + ".gateway-token")), "/run/fossil/gateway-token", False),
+        (str(gateway_ca), "/run/fossil/gateway-ca.pem", False),
+    ]
+    host = item.get("HostConfig")
+    mounts = item.get("Mounts")
+    if not isinstance(host, dict) or not isinstance(mounts, list):
+        return False
+    binds = host.get("Binds")
+    expected_binds = [src + ":" + dst + (":rw" if rw else ":ro") for src, dst, rw in expected]
+    if (not isinstance(binds, list) or not all(isinstance(b, str) for b in binds)
+            or len(binds) != len(expected_binds) or set(binds) != set(expected_binds)
+            or host.get("Mounts") or host.get("VolumesFrom")):
+        return False
+    tmpfs = host.get("Tmpfs")
+    if not isinstance(tmpfs, dict) or set(tmpfs) != {"/tmp"}:
+        return False
+    observed = []
+    tmpfs_seen = False
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            return False
+        if mount.get("Type") == "tmpfs":
+            # Docker may include the configured /tmp tmpfs in Mounts.
+            if (tmpfs_seen or mount.get("Destination") != "/tmp"
+                    or mount.get("Source") or mount.get("RW") is not True):
+                return False
+            tmpfs_seen = True
+        elif mount.get("Type") == "bind":
+            observed.append((mount.get("Source"), mount.get("Destination"), mount.get("RW")))
+        else:
+            return False
+    return len(observed) == len(expected) and all(entry in observed for entry in expected)
+
+
 def verify_db(path, run_id):
     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
         launches = db.execute("SELECT run_id, state, outcome_class FROM container_launches").fetchall()
@@ -527,6 +584,7 @@ class Fixture:
                         identifier = event["Actor"]["ID"]
                         item = json.loads(docker("container", "inspect", identifier, timeout=10))[0]
                         host = item["HostConfig"]
+                        identity = launch_workspace_identity(self.state / "fossil.sqlite3")
                         self.audit["valid"] = (
                             item["Image"] == image_id
                             and set(item["NetworkSettings"]["Networks"]) ==
@@ -535,9 +593,9 @@ class Fixture:
                             and "ALL" in (host.get("CapDrop") or [])
                             and any("no-new-privileges" in opt for opt in (host.get("SecurityOpt") or []))
                             and host["Memory"] > 0 and host["PidsLimit"] > 0
-                            and not host.get("Binds") is None
+                            and worker_mounts_match(item, self.workspace, self.keys / "gateway/ca.pem", identity)
                             and item["Config"]["User"] == "65532:65532")
-            except (ValueError, KeyError, GateError, OSError):
+            except (ValueError, KeyError, GateError, OSError, sqlite3.Error):
                 self.audit["valid"] = False
         self.audit_thread = threading.Thread(target=audit, daemon=True)
         self.audit_thread.start()

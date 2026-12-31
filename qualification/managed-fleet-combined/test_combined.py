@@ -65,6 +65,57 @@ class GateTests(unittest.TestCase):
                 db.execute("UPDATE container_launches SET state = 'manual_review_required'")
             self.assertTrue(combined.launch_requires_review(path))
 
+    def test_worker_mount_audit_requires_exact_fixture_sources_and_modes(self):
+        root = Path("/fixture/workspaces")
+        ca = Path("/fixture/keys/gateway/ca.pem")
+        identity = "wsp_018f6f7b-3a1c-7cc1-8df2-2f16a7a66d01"
+        expected = [
+            (root / identity, "/workspace", True),
+            (root / identity / ".git", "/workspace/.git", False),
+            (root / (identity + ".task-prompt"), "/run/fossil/task-prompt.txt", False),
+            (root / (identity + ".gateway-token"), "/run/fossil/gateway-token", False),
+            (ca, "/run/fossil/gateway-ca.pem", False),
+        ]
+        binds = [str(src) + ":" + dst + (":rw" if rw else ":ro") for src, dst, rw in expected]
+        mounts = [{"Type": "bind", "Source": str(src), "Destination": dst, "RW": rw}
+                  for src, dst, rw in expected]
+        def inspect(b=binds, m=mounts, **host):
+            return {"HostConfig": dict(Binds=b, Tmpfs={"/tmp": "rw,noexec,nosuid,nodev,size=16777216"},
+                                       **host), "Mounts": m}
+        self.assertTrue(combined.worker_mounts_match(inspect(), root, ca, identity))
+        self.assertTrue(combined.worker_mounts_match(inspect(b=list(reversed(binds)),
+                                                              m=list(reversed(mounts))), root, ca, identity))
+        for bad in (
+            inspect(b=None), inspect(b=binds[:-1]), inspect(b=binds + ["/:/host:rw"]),
+            inspect(b=[binds[0].replace(str(root), "/other")] + binds[1:]),
+            inspect(b=binds[:-1] + [binds[-1].replace(":ro", ":rw")]),
+            inspect(b=binds[:-1] + [binds[0]]),
+            inspect(m=mounts + [{"Type": "volume", "Source": "/var/lib/docker/volumes/x",
+                                "Destination": "/extra", "RW": True}]),
+            inspect(m=[dict(mounts[0], Source="/other")] + mounts[1:]),
+            inspect(m=[dict(mounts[0], RW=False)] + mounts[1:]),
+            inspect(Mounts=[{"Type": "bind"}]), inspect(VolumesFrom=["other"]),
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(combined.worker_mounts_match(bad, root, ca, identity))
+        for bad_id in (None, "../escape", "wsp_018F6F7B-3A1C-7CC1-8DF2-2F16A7A66D01"):
+            with self.subTest(identity=bad_id):
+                self.assertFalse(combined.worker_mounts_match(inspect(), root, ca, bad_id))
+
+    def test_workspace_identity_comes_from_single_durable_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "state.sqlite3"
+            with sqlite3.connect(db_path) as db:
+                db.execute("CREATE TABLE container_launches (workspace_identity TEXT)")
+                db.execute("INSERT INTO container_launches VALUES (?)", (
+                    "wsp_018f6f7b-3a1c-7cc1-8df2-2f16a7a66d01",))
+            self.assertEqual(combined.launch_workspace_identity(db_path),
+                             "wsp_018f6f7b-3a1c-7cc1-8df2-2f16a7a66d01")
+            with sqlite3.connect(db_path) as db:
+                db.execute("INSERT INTO container_launches VALUES ('other')")
+            with self.assertRaises(combined.GateError):
+                combined.launch_workspace_identity(db_path)
+
     def test_gateway_ca_is_readonly_for_supervisor_mount(self):
         with tempfile.TemporaryDirectory() as directory:
             ca = Path(directory) / "ca.pem"
