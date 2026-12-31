@@ -275,7 +275,7 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
 ### Agentlab ARM64 Pi procedure (separate operator approval required)
 
 The IPv6 namespace-policy implementation is pinned to the reviewed code commit
-`c883da3bdae3e45ed3ed711ddf600d1a3e6f4f90`. Stage that exact source commit on
+`1ea9cd00a39a61528297c2c94e4c285bffe0d0dd`. Stage that exact source commit on
 Agentlab and verify `git rev-parse HEAD` before using this procedure. The
 sanitized 31 December Agentlab evidence reached all seven IPv4-only probes and
 eight controls but exited 2 because the host bridge had a kernel-generated
