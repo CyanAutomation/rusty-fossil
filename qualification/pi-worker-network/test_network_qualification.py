@@ -645,6 +645,24 @@ class NetworkEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["ipv6_cases"]["host_ipv6_link_local"]["status"], "not-applicable")
         self.assertFalse(evidence["ipv6_cases"]["host_ipv6_link_local"]["connection_attempted"])
 
+    def test_malformed_worker_bridge_link_local_summary_does_not_report_false_drift(self):
+        for field in (
+            "bridge_ipv6_link_local_addresses",
+            "bridge_ipv6_link_local_addresses_before",
+        ):
+            with self.subTest(field=field):
+                evidence = ipv4_only_disabled_stack_evidence()
+                evidence["network"][field] = None
+
+                outcome = assess_evidence(evidence)
+
+                self.assertEqual(outcome["decision"], "NO-GO")
+                self.assertTrue(any("malformed" in failure for failure in outcome["failures"]))
+                self.assertFalse(any(
+                    "addresses changed before the probe" in failure
+                    for failure in outcome["failures"]
+                ))
+
     def test_ipv4_only_disabled_worker_stack_requires_complete_fail_closed_policy_evidence(self):
         mutations = (
             lambda evidence: evidence["worker_container_policy"].pop("sysctls"),

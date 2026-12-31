@@ -534,16 +534,23 @@ def _ipv4_only_evidence_errors(
 
     bridge_addresses = network.get("bridge_ipv6_link_local_addresses")
     bridge_addresses_before = network.get("bridge_ipv6_link_local_addresses_before")
-    if not isinstance(bridge_addresses, list) or any(
+    bridge_addresses_valid = isinstance(bridge_addresses, list) and not any(
         not isinstance(address, str) or not _is_ipv6_link_local(address)
         for address in bridge_addresses
-    ):
+    )
+    bridge_addresses_before_valid = isinstance(bridge_addresses_before, list) and not any(
+        not isinstance(address, str) or not _is_ipv6_link_local(address)
+        for address in bridge_addresses_before
+    )
+    if not bridge_addresses_valid:
         errors.append("effective worker-bridge IPv6 link-local address evidence is malformed")
-    if not isinstance(bridge_addresses_before, list) or bridge_addresses_before != bridge_addresses:
+    if not bridge_addresses_before_valid:
+        errors.append("effective worker-bridge pre-probe IPv6 link-local address evidence is missing or malformed")
+    elif bridge_addresses_valid and bridge_addresses_before != bridge_addresses:
         errors.append("effective worker-bridge IPv6 link-local addresses changed before the probe")
     if network.get("bridge_ipv6_link_local_addresses_stable") is not True:
         errors.append("effective worker-bridge IPv6 link-local address stability was not verified")
-    if isinstance(bridge, dict):
+    if isinstance(bridge, dict) and bridge_addresses_valid and bridge_addresses_before_valid:
         before_observation = bridge.get("before")
         after_observation = bridge.get("after")
         if (
@@ -556,10 +563,11 @@ def _ipv4_only_evidence_errors(
             or after_observation.get("ipv6_link_local") != bridge_addresses
         ):
             errors.append("worker-bridge post-probe IPv6 summary differs from its address inspection")
-    if bridge_addresses and network.get("bridge_ipv6_link_local_absence_verified") is True:
-        errors.append("worker bridge reports both link-local address presence and verified absence")
-    if not bridge_addresses and network.get("bridge_ipv6_link_local_absence_verified") is not True:
-        errors.append("absence of worker-bridge IPv6 link-local addresses was not verified")
+    if bridge_addresses_valid:
+        if bridge_addresses and network.get("bridge_ipv6_link_local_absence_verified") is True:
+            errors.append("worker bridge reports both link-local address presence and verified absence")
+        if not bridge_addresses and network.get("bridge_ipv6_link_local_absence_verified") is not True:
+            errors.append("absence of worker-bridge IPv6 link-local addresses was not verified")
 
     namespace = network.get("worker_namespace")
     if not isinstance(namespace, dict) or any(not isinstance(namespace.get(phase), dict) for phase in phases):
