@@ -6,7 +6,7 @@ mod support;
 
 use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
-use fossil_core::queue::{CloudflarePullResponse, PublishMode};
+use fossil_core::queue::PublishMode;
 use fossil_soyuz::{SoyuzApi, SoyuzClient, SoyuzClientConfig, StartedRequest, WorkerClaimRequest};
 use fossil_storage::{CallbackPayload, ExecutionDescriptor, SqliteStore};
 use fossil_workspace::{RepositoryPolicy, WorkspaceIdentity};
@@ -120,11 +120,7 @@ async fn export_verified_testacoda_producer_bundle() {
     let start_id = EventId::parse(&Uuid::now_v7().to_string()).unwrap();
     let artifact_id = Uuid::now_v7();
     let event_id = EventId::parse(&Uuid::now_v7().to_string()).unwrap();
-    let raw = serde_json::from_slice::<CloudflarePullResponse>(include_bytes!(
-        "../../fossil-core/tests/fixtures/cloudflare-pull-v1.json"
-    ))
-    .unwrap();
-    let mut envelope = raw.result.unwrap().messages[0].decode_envelope().unwrap();
+    let mut envelope = support::fresh_queue_message().decode_envelope().unwrap();
     envelope.run_id = run_id;
     envelope.request.repo_url = Url::parse(TARGET).unwrap();
     envelope.request.git_ref = "main".to_owned();

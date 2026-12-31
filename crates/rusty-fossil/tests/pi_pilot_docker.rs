@@ -12,7 +12,7 @@ use fossil_core::contract::SoyuzRunStatus;
 use fossil_core::ids::{ClaimCallbackId, EventId, QueueLeaseId, QueueMessageId, RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
 use fossil_core::queue::{
-    CloudflarePullResponse, CloudflareQueueMessage, PublishMode, SoyuzRunRequest,
+    CloudflareQueueMessage, PublishMode, SoyuzRunRequest,
 };
 use fossil_gateway::GatewayTokenSigner;
 use fossil_queue::QueueDisposition;
@@ -3056,16 +3056,7 @@ fn queue_message_with_scenario(
     publish_mode: PublishMode,
     scenario: PilotScenario,
 ) -> CloudflareQueueMessage {
-    let mut message = serde_json::from_slice::<CloudflarePullResponse>(include_bytes!(
-        "../../fossil-core/tests/fixtures/cloudflare-pull-v1.json"
-    ))
-    .unwrap()
-    .result
-    .unwrap()
-    .messages
-    .into_iter()
-    .next()
-    .unwrap();
+    let mut message = support::fresh_queue_message();
     let mut envelope = message.decode_envelope().unwrap();
     envelope.run_id = run_id;
     envelope.request.repo_url = Url::parse(scenario.repository_url()).unwrap();

@@ -1,10 +1,12 @@
 #![cfg(feature = "test-support")]
 
+#[allow(dead_code)]
+mod support;
+
 use bollard::Docker;
 use bollard::models::ContainerStateStatusEnum;
 use fossil_core::ids::{RunId, WorkerId};
 use fossil_core::lifecycle::{CallbackDeliveryState, LocalLifecycleState};
-use fossil_core::queue::CloudflarePullResponse;
 use fossil_queue::QueueDisposition;
 use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
 use fossil_storage::{CallbackPayload, ContainerLaunchRecord, ContainerLaunchState, SqliteStore};
@@ -1076,16 +1078,7 @@ async fn supervisor_sigterm_stops_active_synthetic_work_and_persists_uncertainty
 }
 
 fn queue_message() -> fossil_core::queue::CloudflareQueueMessage {
-    serde_json::from_slice::<CloudflarePullResponse>(include_bytes!(
-        "../../fossil-core/tests/fixtures/cloudflare-pull-v1.json"
-    ))
-    .unwrap()
-    .result
-    .unwrap()
-    .messages
-    .into_iter()
-    .next()
-    .unwrap()
+    support::fresh_queue_message()
 }
 
 fn private_tempdir() -> TempDir {
