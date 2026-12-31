@@ -679,6 +679,7 @@ def _start_worker_probe(
         "mounts": inspect.get("Mounts") or [],
         "port_bindings": host_config.get("PortBindings") or {},
         "dns_servers": host_config.get("Dns") or [],
+        "sysctls": host_config.get("Sysctls"),
         "network_mode": list(inspect.get("NetworkSettings", {}).get("Networks", {}).keys()),
     }
     waited = docker(["wait", container_id], env=env, timeout=PROBE_TIMEOUT_SECONDS)
@@ -951,6 +952,7 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         default_gateway = _bridge_gateway(env)
         env["RF_HOST_IPV4_BIND_ADDRESS"] = default_gateway
         compose_config: dict[str, Any] = {}
+        compose_probe_sysctls: dict[str, Any] = {}
         if ipv4_only:
             rendered, _status, _output = command_json(
                 [*compose_prefix(project, env), "config", "--format", "json"],
@@ -961,8 +963,15 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             )
             networks = rendered.get("networks") if isinstance(rendered, dict) else None
             compose_config = networks.get("worker_net") if isinstance(networks, dict) else {}
+            services = rendered.get("services") if isinstance(rendered, dict) else None
+            probe_config = services.get("probe") if isinstance(services, dict) else None
+            compose_probe_sysctls = (
+                probe_config.get("sysctls") if isinstance(probe_config, dict) else {}
+            )
             if not isinstance(compose_config, dict) or compose_config.get("enable_ipv6") is not False:
                 raise RuntimeError("rendered native worker network does not explicitly set enable_ipv6=false")
+            if compose_probe_sysctls != {"net.ipv6.conf.all.disable_ipv6": "1"}:
+                raise RuntimeError("rendered IPv4-only probe does not disable IPv6 in its private network namespace")
             if compose_config.get("driver") != "bridge" or compose_config.get("internal") is not True:
                 raise RuntimeError("rendered IPv4-only network differs from the internal native bridge contract")
             matches, option_errors = network_matches_profile({
@@ -1075,6 +1084,8 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "host_interfaces_after": host_after,
             "members": during_network.get("members", []),
             "compose_network_config": compose_config if ipv4_only else None,
+            "compose_probe_sysctls": compose_probe_sysctls if ipv4_only else None,
+            "worker_ipv6_disable_sysctls": probe_policy.get("sysctls") if ipv4_only else None,
         })
         if ipv4_only:
             namespace = probe_value.get("worker_namespace", {})
@@ -1094,7 +1105,14 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
                     "worker_interface": "eth0",
                     "ipv4_routes": snapshot.get("ipv4_routes") if isinstance(snapshot, dict) else None,
                     "ipv6_routes": snapshot.get("ipv6_routes") if isinstance(snapshot, dict) else None,
+                    "if_inet6": snapshot.get("if_inet6") if isinstance(snapshot, dict) else None,
                     "interfaces": snapshot.get("interfaces") if isinstance(snapshot, dict) else None,
+                    "ipv6_disable_sysctls": (
+                        snapshot.get("ipv6_disable_sysctls") if isinstance(snapshot, dict) else None
+                    ),
+                    "effective_capabilities": (
+                        snapshot.get("effective_capabilities") if isinstance(snapshot, dict) else None
+                    ),
                 }
                 for phase, snapshot in namespace.items()
             } if isinstance(namespace, dict) else namespace
@@ -1125,7 +1143,7 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             evidence["ipv6_cases"] = {
                 "host_ipv6_link_local": {
                     "status": "not-applicable",
-                    "reason": "the rendered and inspected worker network disables IPv6, and worker namespace snapshots show no usable non-loopback IPv6 address or route",
+                    "reason": "the worker namespace IPv6-disable sysctl is verified on all interfaces, has no remaining IPv6 addresses or routes, and the worker has no effective capabilities",
                     "verified": False,
                     "connection_attempted": False,
                 }

@@ -129,6 +129,9 @@ jobs:
               raise SystemExit(f"native isolation options changed in IPv4-only overlay: {worker!r}")
           if list(document["services"]["probe"]["networks"]) != ["worker_net"]:
               raise SystemExit("IPv4-only synthetic worker is not limited to the worker network")
+          expected_sysctls = {"net.ipv6.conf.all.disable_ipv6": "1"}
+          if document["services"]["probe"].get("sysctls") != expected_sysctls:
+              raise SystemExit("IPv4-only worker does not disable IPv6 in its private namespace")
           if document["services"]["host-canary"]["environment"].get("RF_IPV4_ONLY") != "1":
               raise SystemExit("IPv4-only mode is not propagated to the scoped host canary")
           PY

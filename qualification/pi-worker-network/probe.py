@@ -439,6 +439,25 @@ def _routes() -> dict:
         result["if_inet6"] = open("/proc/net/if_inet6", encoding="ascii").read()
     except OSError as error:
         result["if_inet6"] = f"unavailable: {type(error).__name__}"
+    disable_sysctls = {}
+    for name in ("all", "default", "lo", "eth0"):
+        try:
+            with open(
+                f"/proc/sys/net/ipv6/conf/{name}/disable_ipv6", encoding="ascii"
+            ) as setting:
+                value = setting.read().strip()
+            disable_sysctls[name] = int(value)
+        except (OSError, ValueError) as error:
+            disable_sysctls[name] = f"unavailable: {type(error).__name__}"
+    result["ipv6_disable_sysctls"] = disable_sysctls
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            cap_eff = next(
+                (line.split()[1] for line in status if line.startswith("CapEff:")), None
+            )
+        result["effective_capabilities"] = cap_eff
+    except OSError:
+        result["effective_capabilities"] = None
     return result
 
 
