@@ -104,6 +104,7 @@ class GateTests(unittest.TestCase):
                 "39183/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}],
             }},
             "NetworkSettings": {"Ports": {
+                "8080/tcp": None,
                 "39183/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49152"}],
             }},
         }
@@ -124,10 +125,12 @@ class GateTests(unittest.TestCase):
             combined.published_loopback_port(item, 39183)
         item["NetworkSettings"]["Ports"]["39183/tcp"][0]["HostPort"] = "49152"
 
-        item["NetworkSettings"]["Ports"]["39184/tcp"] = []
+        item["NetworkSettings"]["Ports"]["8080/tcp"] = [
+            {"HostIp": "0.0.0.0", "HostPort": "49153"},
+        ]
         with self.assertRaises(combined.GateError):
             combined.published_loopback_port(item, 39183)
-        del item["NetworkSettings"]["Ports"]["39184/tcp"]
+        item["NetworkSettings"]["Ports"]["8080/tcp"] = None
 
         item["HostConfig"]["PortBindings"]["39183/tcp"][0]["HostPort"] = "49152"
         with self.assertRaises(combined.GateError):
