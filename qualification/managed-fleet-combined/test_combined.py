@@ -101,6 +101,7 @@ class GateTests(unittest.TestCase):
     def test_controller_readiness_port_must_be_loopback_only(self):
         item = {
             "HostConfig": {"PortBindings": {
+                "8080/tcp": None,
                 "39183/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}],
             }},
             "NetworkSettings": {"Ports": {
@@ -131,6 +132,13 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(combined.GateError):
             combined.published_loopback_port(item, 39183)
         item["NetworkSettings"]["Ports"]["8080/tcp"] = None
+
+        item["HostConfig"]["PortBindings"]["8080/tcp"] = [
+            {"HostIp": "0.0.0.0", "HostPort": "49153"},
+        ]
+        with self.assertRaises(combined.GateError):
+            combined.published_loopback_port(item, 39183)
+        item["HostConfig"]["PortBindings"]["8080/tcp"] = None
 
         item["HostConfig"]["PortBindings"]["39183/tcp"][0]["HostPort"] = "49152"
         with self.assertRaises(combined.GateError):

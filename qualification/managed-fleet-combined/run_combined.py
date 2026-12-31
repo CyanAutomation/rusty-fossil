@@ -140,10 +140,13 @@ def published_loopback_port(item, container_port):
     bindings = host.get("PortBindings") if isinstance(host, dict) else None
     published = settings.get("Ports") if isinstance(settings, dict) else None
     expected = str(container_port) + "/tcp"
-    require(isinstance(bindings, dict) and set(bindings) == {expected}
-            and isinstance(published, dict) and expected in published
-            and all(key == expected or value is None or value == []
-                    for key, value in published.items()),
+    maps_are_scoped = all(
+        isinstance(port_map, dict) and expected in port_map
+        and all(key == expected or value is None or value == []
+                for key, value in port_map.items())
+        for port_map in (bindings, published)
+    )
+    require(maps_are_scoped,
             "controller readiness port mapping is unexpected")
     configured = bindings.get(expected)
     require(isinstance(configured, list) and len(configured) == 1
