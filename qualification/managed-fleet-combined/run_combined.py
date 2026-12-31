@@ -140,14 +140,20 @@ def published_loopback_port(item, container_port):
     bindings = host.get("PortBindings") if isinstance(host, dict) else None
     published = settings.get("Ports") if isinstance(settings, dict) else None
     expected = str(container_port) + "/tcp"
-    maps_are_scoped = all(
-        isinstance(port_map, dict) and expected in port_map
-        and all(key == expected or value is None or value == []
-                for key, value in port_map.items())
-        for port_map in (bindings, published)
-    )
-    require(maps_are_scoped,
-            "controller readiness port mapping is unexpected")
+    if not isinstance(bindings, dict) or expected not in bindings:
+        raise GateError("controller configured port map is missing the readiness binding (" +
+                        port_map_shape(bindings, expected) + ")")
+    if not isinstance(published, dict) or expected not in published:
+        raise GateError("controller effective port map is missing the readiness binding (" +
+                        port_map_shape(published, expected) + ")")
+    if not all(key == expected or value is None or value == []
+               for key, value in bindings.items()):
+        raise GateError("controller configured port map contains an extra binding (" +
+                        port_map_shape(bindings, expected) + ")")
+    if not all(key == expected or value is None or value == []
+               for key, value in published.items()):
+        raise GateError("controller effective port map contains an extra binding (" +
+                        port_map_shape(published, expected) + ")")
     configured = bindings.get(expected)
     require(isinstance(configured, list) and len(configured) == 1
             and isinstance(configured[0], dict)
@@ -162,6 +168,20 @@ def published_loopback_port(item, container_port):
     require(isinstance(port, str) and port.isdecimal() and 1 <= int(port) <= 65535,
             "controller readiness port is invalid")
     return int(port)
+
+
+def port_map_shape(value, expected):
+    """Return a bounded summary of Docker port-map keys and binding states."""
+    if not isinstance(value, dict):
+        return "type=" + type(value).__name__
+    keys = sorted(str(key) for key in value)[:8]
+    states = []
+    for key, entries in value.items():
+        if key == expected:
+            continue
+        state = "unbound" if entries is None or entries == [] else "bound_or_unknown"
+        states.append(state)
+    return "keys=" + ",".join(keys) + "; extra_entries=" + ",".join(states[:8])
 
 
 def check_replay(events, run_id):

@@ -129,8 +129,12 @@ class GateTests(unittest.TestCase):
         item["NetworkSettings"]["Ports"]["8080/tcp"] = [
             {"HostIp": "0.0.0.0", "HostPort": "49153"},
         ]
-        with self.assertRaises(combined.GateError):
+        with self.assertRaisesRegex(combined.GateError, "effective port map contains an extra binding"):
             combined.published_loopback_port(item, 39183)
+        self.assertEqual(
+            combined.port_map_shape(item["NetworkSettings"]["Ports"], "39183/tcp"),
+            "keys=39183/tcp,8080/tcp; extra_entries=bound_or_unknown",
+        )
         item["NetworkSettings"]["Ports"]["8080/tcp"] = None
 
         item["HostConfig"]["PortBindings"]["8080/tcp"] = [
