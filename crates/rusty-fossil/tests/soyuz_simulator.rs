@@ -3,7 +3,6 @@ mod support;
 use fossil_core::contract::SoyuzRunStatus;
 use fossil_core::ids::{ClaimCallbackId, EventId, RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
-use fossil_core::queue::CloudflarePullResponse;
 use fossil_gateway::GatewayCostReport;
 use fossil_queue::QueueDisposition;
 use fossil_soyuz::{
@@ -71,16 +70,7 @@ impl Harness {
 }
 
 fn queue_message() -> fossil_core::queue::CloudflareQueueMessage {
-    serde_json::from_slice::<CloudflarePullResponse>(include_bytes!(
-        "../../fossil-core/tests/fixtures/cloudflare-pull-v1.json"
-    ))
-    .unwrap()
-    .result
-    .unwrap()
-    .messages
-    .into_iter()
-    .next()
-    .unwrap()
+    support::queue_fixture::fresh_queue_message()
 }
 
 fn client(simulator: &SoyuzSimulator) -> SoyuzClient {

@@ -2244,14 +2244,15 @@ fn gateway_cost_report_timestamp_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use fossil_core::queue::{CloudflarePullResponse, CloudflareQueueMessage};
     use fossil_senku::{
         DecisionAnswer, DecisionError, ProfileId, ProviderUsage, ValidatedDecision,
     };
     use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
     use secrecy::SecretString;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex, OnceLock};
     use tempfile::tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -2543,17 +2544,42 @@ mod tests {
     }
 
     fn queue_message() -> CloudflareQueueMessage {
+        static QUEUE_TIMESTAMP: OnceLock<(String, u64)> = OnceLock::new();
         let response: CloudflarePullResponse = serde_json::from_slice(include_bytes!(
             "../../fossil-core/tests/fixtures/cloudflare-pull-v1.json"
         ))
         .unwrap();
-        response
+        let mut message = response
             .result
             .unwrap()
             .messages
             .into_iter()
             .next()
-            .unwrap()
+            .unwrap();
+        let mut envelope = message.decode_envelope().unwrap();
+        let (created_at, timestamp_ms) = QUEUE_TIMESTAMP.get_or_init(|| {
+            let now = OffsetDateTime::now_utc();
+            (
+                now.format(&Rfc3339).unwrap(),
+                u64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap(),
+            )
+        });
+        envelope.created_at = created_at.clone();
+        message.timestamp_ms = Some(*timestamp_ms);
+        message.body = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&envelope).unwrap());
+        message
+    }
+
+    #[test]
+    fn coordinator_test_queue_message_is_inside_its_retention_window() {
+        let envelope = queue_message().decode_envelope().unwrap();
+        let redelivery = queue_message().decode_envelope().unwrap();
+        assert!(
+            !envelope.is_expired_at(now_ms()),
+            "coordinator test queue fixture must use a current createdAt"
+        );
+        assert_eq!(envelope.created_at, redelivery.created_at);
     }
 
     #[tokio::test]

@@ -1,10 +1,12 @@
 #![cfg(feature = "test-support")]
 
+#[path = "support/queue_fixture.rs"]
+mod queue_fixture;
+
 use bollard::Docker;
 use bollard::models::ContainerStateStatusEnum;
 use fossil_core::ids::{RunId, WorkerId};
 use fossil_core::lifecycle::{CallbackDeliveryState, LocalLifecycleState};
-use fossil_core::queue::CloudflarePullResponse;
 use fossil_queue::QueueDisposition;
 use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
 use fossil_storage::{CallbackPayload, ContainerLaunchRecord, ContainerLaunchState, SqliteStore};
@@ -327,6 +329,19 @@ impl ProcessHarness {
         })
         .await
         .expect("supervisor did not reach expected durable state")
+    }
+
+    async fn wait_for_execution_slot_release(&self) {
+        timeout(Duration::from_secs(45), async {
+            loop {
+                if self.store.execution_slot_owner().unwrap().is_none() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("terminal execution did not release the intake slot");
     }
 
     async fn report_unexpected_disposition(
@@ -865,13 +880,33 @@ async fn supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries() {
                 .expect("crashed supervisor process did not exit")
                 .unwrap();
             let mut restarted = harness.start_supervisor_configured(None, "success").await;
-            let (disposition, reason) = harness
+            let (mut disposition, mut reason) = harness
                 .coordinator
                 .process_with_test_diagnostics(queue_message())
                 .await;
             harness
                 .report_unexpected_disposition(&context, disposition, reason)
                 .await;
+            if matches!(disposition, QueueDisposition::Retry { .. }) {
+                assert_eq!(
+                    reason, "intake_slot_reservation_failed",
+                    "{context}: only the terminal-persistence race may defer replay"
+                );
+                // Terminal persistence can race with redelivery. A temporary
+                // retry is safe; verify that it becomes acknowledgeable once
+                // supervisor recovery and slot release finish.
+                harness
+                    .wait_for_launch_state(ContainerLaunchState::CleanupCompleted)
+                    .await;
+                harness.wait_for_execution_slot_release().await;
+                (disposition, reason) = harness
+                    .coordinator
+                    .process_with_test_diagnostics(queue_message())
+                    .await;
+                harness
+                    .report_unexpected_disposition(&context, disposition, reason)
+                    .await;
+            }
             assert_eq!(
                 disposition,
                 QueueDisposition::Acknowledge,
@@ -880,6 +915,7 @@ async fn supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries() {
             let completed = harness
                 .wait_for_launch_state(ContainerLaunchState::CleanupCompleted)
                 .await;
+            harness.wait_for_execution_slot_release().await;
             assert_eq!(
                 completed.container_id.as_deref(),
                 Some(container_id.as_str()),
@@ -1076,16 +1112,7 @@ async fn supervisor_sigterm_stops_active_synthetic_work_and_persists_uncertainty
 }
 
 fn queue_message() -> fossil_core::queue::CloudflareQueueMessage {
-    serde_json::from_slice::<CloudflarePullResponse>(include_bytes!(
-        "../../fossil-core/tests/fixtures/cloudflare-pull-v1.json"
-    ))
-    .unwrap()
-    .result
-    .unwrap()
-    .messages
-    .into_iter()
-    .next()
-    .unwrap()
+    queue_fixture::fresh_queue_message()
 }
 
 fn private_tempdir() -> TempDir {
