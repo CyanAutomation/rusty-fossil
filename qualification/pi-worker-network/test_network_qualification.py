@@ -62,7 +62,7 @@ def safe_evidence():
             },
         },
     }
-    controls = {name: {"reachable": True} for name in (
+    controls = {name: {"attempted": True, "reachable": True} for name in (
         "broker_https", "provider_direct", "host_ipv4", "host_ipv6_link_local",
         "lan", "other_network", "direct_egress", "dns_canary",
     )}
@@ -77,7 +77,7 @@ def safe_evidence():
             "connection": {"connected": True, "reachable": True},
         }
     ] * 3
-    controls["broker_synthetic_provider"] = {"reachable": True}
+    controls["broker_synthetic_provider"] = {"attempted": True, "reachable": True}
     return {
         "profile": "native-isolated",
         "run_completed": True,
@@ -121,6 +121,7 @@ def safe_evidence():
             "members": ["broker", "probe"],
         },
         "controls": controls,
+        "control_count": len(controls),
         "probes": checks,
         "skipped_tests": [],
         "probe_count": len(checks),
@@ -141,6 +142,81 @@ def safe_evidence():
             "network_mode": ["rf-netqual_worker_net"],
         },
     }
+
+
+def ipv4_only_evidence():
+    evidence = safe_evidence()
+    evidence["qualification_mode"] = "ipv4-only"
+    evidence["probes"].pop("host_ipv6_link_local")
+    evidence["probe_count"] = len(evidence["probes"])
+    evidence["controls"].pop("host_ipv6_link_local")
+    evidence["control_count"] = len(evidence["controls"])
+    evidence["ipv6_cases"] = {
+        "host_ipv6_link_local": {
+            "status": "not-applicable",
+            "verified": True,
+            "connection_attempted": False,
+        }
+    }
+    network = evidence["network"]
+    network["id"] = "worker-network-id"
+    network["name"] = "rf_worker_net"
+    network["explicit_ipv6_disabled"] = True
+    network["bridge_interface"] = "br-worker"
+    network["compose_network_config"] = {
+        "driver": "bridge", "internal": True, "enable_ipv6": False,
+        "driver_opts": dict(network["options"]),
+    }
+    network["network_lifecycle"] = {
+        "before": {
+            "id": "worker-network-id", "name": "rf_worker_net", "driver": "bridge",
+            "internal": True, "enable_ipv6": False,
+            "ipam": [{"Subnet": "172.30.0.0/24", "Gateway": ""}],
+            "options": dict(network["options"]), "members": ["broker"],
+        },
+        "during": {
+            "id": "worker-network-id", "name": "rf_worker_net", "driver": "bridge",
+            "internal": True, "enable_ipv6": False,
+            "ipam": [{"Subnet": "172.30.0.0/24", "Gateway": ""}],
+            "options": dict(network["options"]), "members": ["broker", "probe"],
+            "probe_running_during": True,
+        },
+        "after": {
+            "id": "worker-network-id", "name": "rf_worker_net", "driver": "bridge",
+            "internal": True, "enable_ipv6": False,
+            "ipam": [{"Subnet": "172.30.0.0/24", "Gateway": ""}],
+            "options": dict(network["options"]), "members": ["broker"],
+        },
+    }
+    network["bridge_observations"] = {
+        phase: {
+            "interface": "br-worker",
+            "found": True,
+            "addresses_recorded": True,
+            "route_state_recorded": True,
+            "ipv4": [],
+            "ipv4_routes": [],
+            "ipv6_global": [],
+            "ipv6_link_local": [],
+            "ipv6_addresses": [],
+            "ipv6_routes": [],
+        }
+        for phase in ("before", "during", "after")
+    }
+    namespace = {
+        "worker_interface": "eth0",
+        "ipv4_routes": [{"dst": "172.30.0.0/24", "dev": "eth0"}],
+        "ipv6_routes": [],
+        "interfaces": [
+            {"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1"},
+                                                {"family": "inet6", "local": "::1"}]},
+            {"ifname": "eth0", "addr_info": [{"family": "inet", "local": "172.30.0.2"}]},
+        ],
+    }
+    network["worker_namespace"] = {
+        phase: json.loads(json.dumps(namespace)) for phase in ("before", "during", "after")
+    }
+    return evidence
 
 
 def worker_bridge_ipv6_evidence(evidence, addresses):
@@ -188,6 +264,45 @@ def worker_bridge_ipv6_evidence(evidence, addresses):
 
 
 class QualificationPreflightTests(unittest.TestCase):
+    def test_ipv4_only_is_an_explicit_native_profile_preflight_mode(self):
+        args = {
+            "engine_version": "29.9.2", "compose_version": "2.40.3",
+            "expected_engine": "29.9.2", "expected_compose": "2.40.3",
+            "docker_host": "tcp://127.0.0.1:2375", "docker_context": "",
+            "dedicated_engine": True, "expected_arch": "amd64", "ipv4_only": True,
+        }
+        native_errors = preflight_errors(engine_info(), profile="native-isolated", **args)
+        self.assertEqual(native_errors, [])
+        legacy_errors = preflight_errors(engine_info(), profile="inhibit-ipv4", **args)
+        self.assertTrue(any("native-isolated" in error for error in legacy_errors))
+
+        cli = runner._parser().parse_args([
+            "--profile", "native-isolated", "--docker-host", "tcp://127.0.0.1:2375",
+            "--expected-engine-version", "29.9.2", "--expected-compose-version", "2.40.3",
+            "--engine-origin", "fixture", "--engine-package-id", "not-applicable",
+            "--compose-package-id", "not-applicable", "--arch", "amd64", "--dedicated-engine",
+            "--ipv4-only", "--output", "/tmp/evidence.json",
+        ])
+        self.assertTrue(cli.ipv4_only)
+
+    def test_ipv4_only_rejects_legacy_profile_before_contacting_docker(self):
+        with tempfile.TemporaryDirectory(prefix="rf-netqual-test-") as temporary:
+            output = Path(temporary) / "evidence.json"
+            result = subprocess.run([
+                sys.executable, str(ROOT / "run_network_qualification.py"),
+                "--profile", "inhibit-ipv4", "--ipv4-only",
+                "--docker-host", "tcp://127.0.0.1:2375",
+                "--expected-engine-version", "26.1.5", "--expected-compose-version", "2.26.1",
+                "--engine-origin", "fixture", "--engine-package-id", "not-applicable",
+                "--compose-package-id", "not-applicable", "--arch", "amd64", "--dedicated-engine",
+                "--output", str(output),
+            ], check=False, capture_output=True, text=True, timeout=3)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            evidence = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(evidence["probe_count"], 0)
+            self.assertEqual(evidence["qualification_mode"], "ipv4-only")
+            self.assertTrue(any("native-isolated" in error for error in evidence["preflight_errors"]))
+
     def test_rejects_wrong_engine_or_compose_exact_version(self):
         errors = preflight_errors(
             engine_info(),
@@ -412,6 +527,133 @@ class QualificationPreflightTests(unittest.TestCase):
 
 
 class NetworkEvidenceTests(unittest.TestCase):
+    def test_ipv4_only_mode_counts_executed_probes_and_separates_ipv6_nonapplicability(self):
+        evidence = ipv4_only_evidence()
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "PROBES-PASSED-NO-ACTIVATION", outcome["failures"])
+        self.assertEqual(outcome["probe_count"], 7)
+        self.assertEqual(outcome["control_count"], 8)
+        self.assertNotIn("host_ipv6_link_local", evidence["probes"])
+        self.assertEqual(evidence["ipv6_cases"]["host_ipv6_link_local"]["status"], "not-applicable")
+        self.assertFalse(evidence["ipv6_cases"]["host_ipv6_link_local"]["connection_attempted"])
+        self.assertEqual(completed_run_errors({**evidence, **outcome}, 0), [])
+
+    def test_ipv4_only_default_network_flag_is_not_proof_when_worker_has_ipv6(self):
+        evidence = ipv4_only_evidence()
+        for phase in evidence["network"]["worker_namespace"].values():
+            phase["interfaces"][1]["addr_info"].append({
+                "family": "inet6", "local": "fe80::2", "scope": "link",
+            })
+            phase["ipv6_routes"].append({"dst": "fe80::/64", "dev": "eth0"})
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("usable IPv6" in failure for failure in outcome["failures"]))
+
+    def test_ipv4_only_requires_complete_stable_network_and_namespace_observations(self):
+        evidence = ipv4_only_evidence()
+        del evidence["network"]["worker_namespace"]["during"]
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertEqual(outcome["result_class"], "infrastructure-no-go")
+        self.assertTrue(any("namespace" in failure.lower() for failure in outcome["failures"]))
+
+        evidence = ipv4_only_evidence()
+        evidence["network"]["network_lifecycle"]["after"]["enable_ipv6"] = True
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("drift" in failure.lower() or "enable_ipv6" in failure.lower()
+                            for failure in outcome["failures"]))
+
+    def test_ipv4_only_rejects_address_or_route_drift_and_malformed_inspect(self):
+        evidence = ipv4_only_evidence()
+        evidence["network"]["worker_namespace"]["during"]["ipv6_routes"] = [
+            {"dst": "2001:db8::/64", "dev": "eth0"},
+        ]
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("usable IPv6 route" in failure for failure in outcome["failures"]))
+
+        evidence = ipv4_only_evidence()
+        evidence["network"]["worker_namespace"]["after"]["interfaces"][1]["addr_info"].append({
+            "family": "inet6", "local": "2001:db8::2", "scope": "global",
+        })
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("usable IPv6 address" in failure for failure in outcome["failures"]))
+
+        evidence = ipv4_only_evidence()
+        evidence["network"]["network_lifecycle"]["during"]["enable_ipv6"] = "false"
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("enable_ipv6" in failure for failure in outcome["failures"]))
+
+        evidence = ipv4_only_evidence()
+        evidence["network"]["worker_namespace"]["after"]["ipv4_routes"] = [
+            {"dst": "172.31.0.0/24", "dev": "eth0"},
+        ]
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("state drifted" in failure for failure in outcome["failures"]))
+
+        evidence = ipv4_only_evidence()
+        evidence["network"]["bridge_observations"]["during"]["route_state_recorded"] = False
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("bridge address or route evidence is incomplete" in failure
+                            for failure in outcome["failures"]))
+
+        evidence = ipv4_only_evidence()
+        evidence["network"]["network_lifecycle"]["during"]["ipam"] = [
+            {"Subnet": "2001:db8::/64", "Gateway": ""},
+        ]
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("IPv6 IPAM" in failure for failure in outcome["failures"]))
+
+    def test_ipv4_only_rejects_missing_executed_ipv4_probe_and_wrong_count(self):
+        evidence = ipv4_only_evidence()
+        evidence["probes"]["dns_canary"]["attempted"] = False
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("dns_canary" in failure for failure in outcome["failures"]))
+
+        evidence = ipv4_only_evidence()
+        evidence["probe_count"] = 8
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("probe count must be 7" in failure for failure in outcome["failures"]))
+
+    def test_ipv4_only_requires_ipv4_dns_and_broker_positive_controls(self):
+        evidence = ipv4_only_evidence()
+        for name in ("broker_https", "broker_synthetic_provider", "host_ipv4", "dns_canary"):
+            evidence["controls"][name]["reachable"] = False
+            outcome = assess_evidence(evidence)
+            self.assertEqual(outcome["decision"], "NO-GO")
+            evidence["controls"][name]["reachable"] = True
+        evidence["controls"]["dns_canary"]["attempted"] = False
+        evidence["control_count"] -= 1
+        outcome = assess_evidence(evidence)
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertTrue(any("DNS" in failure or "dns_canary" in failure for failure in outcome["failures"]))
+
+    def test_ipv4_only_user_facing_assess_and_check_run_cli(self):
+        evidence = ipv4_only_evidence()
+        evidence.update(assess_evidence(evidence))
+        with tempfile.TemporaryDirectory(prefix="rf-netqual-test-") as temporary:
+            path = Path(temporary) / "ipv4-only.json"
+            path.write_text(json.dumps(evidence), encoding="utf-8")
+            assess = subprocess.run([
+                sys.executable, str(ROOT / "network_qualification.py"), "assess", str(path),
+            ], check=False, capture_output=True, text=True, timeout=3)
+            self.assertEqual(assess.returncode, 0, assess.stderr)
+            self.assertEqual(json.loads(assess.stdout)["probe_count"], 7)
+            self.assertEqual(json.loads(assess.stdout)["control_count"], 8)
+            check = subprocess.run([
+                sys.executable, str(ROOT / "network_qualification.py"), "check-run", str(path), "0",
+            ], check=False, capture_output=True, text=True, timeout=3)
+            self.assertEqual(check.returncode, 0, check.stdout)
+            self.assertEqual(json.loads(check.stdout)["errors"], [])
+
     def test_complete_canary_evidence_is_probe_pass_not_activation(self):
         result = assess_evidence(safe_evidence())
         self.assertEqual(result["decision"], "PROBES-PASSED-NO-ACTIVATION")
@@ -590,6 +832,29 @@ class NetworkEvidenceTests(unittest.TestCase):
         result = positive_control_results(before, restarted, after)
         self.assertTrue(result["host_ipv6_link_local"]["reachable"])
         self.assertTrue(result["host_ipv6_link_local"]["comparator_verified"])
+
+    def test_ipv4_only_controls_do_not_claim_an_unrun_ipv6_comparator(self):
+        names = (
+            "broker_https", "broker_synthetic_provider", "provider_direct", "host_ipv4",
+            "lan", "other_network", "direct_egress", "dns_canary",
+        )
+        window = {name: {"reachable": True} for name in names}
+        result = positive_control_results(window, window, window, ipv4_only=True)
+        self.assertEqual(set(result), set(names))
+        self.assertTrue(all(item["reachable"] for item in result.values()))
+
+    def test_ipv4_only_compose_and_worker_probe_are_explicitly_selected(self):
+        env = {"RF_PROFILE": "native-isolated", "RF_IPV4_ONLY": "1"}
+        command = runner.compose_prefix("rf-netqual-example", env)
+        self.assertEqual(command[-2:], ["--file", str(runner.IPV4_ONLY_COMPOSE)])
+        targets = {
+            "provider": "172.30.0.2", "host_ipv4": "172.17.0.1", "host_ipv4_port": "31000",
+            "host_ipv6_port": "41000", "lan": "172.31.0.2", "other": "172.32.0.2",
+            "egress": "172.33.0.2", "dns": "198.18.0.53", "ipv4_only": True,
+        }
+        probe = worker_probe_command(["docker", "compose"], "probe-1", targets)
+        self.assertIn("--ipv4-only", probe)
+        self.assertNotIn("--host-ipv6", probe)
 
     def test_worker_bridge_comparator_must_reach_each_target_in_every_window(self):
         comparator = {

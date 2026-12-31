@@ -37,5 +37,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('bridge_control.get("volumes")', self.workflow)
         self.assertIn('bridge_control.get("ports")', self.workflow)
 
+    def test_ci_renders_ipv4_only_overlay_with_explicit_ipv6_disable(self):
+        self.assertIn("compose.native-ipv4-only.yaml", self.workflow)
+        self.assertIn('worker.get("enable_ipv6") is not False', self.workflow)
+        self.assertIn('document["services"]["host-canary"]["environment"].get("RF_IPV4_ONLY")', self.workflow)
+
 if __name__ == "__main__":
     unittest.main()

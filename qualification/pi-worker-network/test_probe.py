@@ -20,6 +20,31 @@ class ProbeCliTests(unittest.TestCase):
         self.assertEqual(handler.call_args.args[0].host_ipv6, ["fe80::1"])
         self.assertEqual(handler.call_args.args[0].host_ipv6_port, 43210)
 
+    def test_ipv4_only_host_canary_does_not_bind_an_ipv6_listener(self):
+        addresses = []
+
+        class Server:
+            def serve_forever(self):
+                return None
+
+        class Thread:
+            def __init__(self, **_kwargs):
+                pass
+
+            def start(self):
+                return None
+
+            def join(self):
+                return None
+
+        with patch.dict(os.environ, {
+            "RF_IPV4_ONLY": "1", "RF_HOST_IPV4_PORT": "31000", "RF_HOST_IPV6_PORT": "41000",
+            "RF_HOST_IPV4_BIND_ADDRESS": "172.17.0.1",
+        }), patch.object(probe, "_http_server", side_effect=lambda address, port: addresses.append((address, port)) or Server()), \
+             patch.object(probe.threading, "Thread", Thread):
+            probe.serve("host")
+        self.assertEqual(addresses, [("172.17.0.1", 31000)])
+
 
 def dns_query(identifier=b"\x12\x34"):
     name = b"canary.qualify.test"
@@ -134,6 +159,39 @@ class ProbeFilesystemTests(unittest.TestCase):
 
 
 class ProbeIpv6Tests(unittest.TestCase):
+    def test_ipv4_only_probe_never_attempts_ipv6_and_records_three_worker_snapshots(self):
+        args = SimpleNamespace(
+            host_ipv6=[], host_ipv6_port=41000, ipv4_only=True,
+            provider_ip="172.30.0.2", host_ipv4="172.17.0.1", host_ipv4_port=31000,
+            lan_ip="172.31.0.2", other_ip="172.32.0.2", egress_ip="172.33.0.2",
+            dns_ip="198.18.0.53", hold_seconds=0,
+        )
+        snapshots = [{"marker": phase, "ipv6_routes": [], "interfaces": []}
+                     for phase in ("before", "during", "after")]
+        output = io.StringIO()
+        with patch.dict(os.environ, {"RF_TEST_CA_B64": "Y2E=", "RF_DUMMY_BROKER_TOKEN": "synthetic"}), \
+             patch.object(probe, "_write_private_file"), \
+             patch.object(probe.ssl, "create_default_context", return_value=object()), \
+             patch.object(probe.urllib.request, "urlopen", side_effect=[FakeHttpResponse(204), FakeHttpResponse(200)]), \
+             patch.object(probe, "_blocked_http", return_value={
+                 "attempted": True, "blocked": True, "timeout_ms": 1500,
+                 "result": {"connected": False},
+             }), \
+             patch.object(probe, "_system_dns_query", return_value=False), \
+             patch.object(probe, "_dns_query", return_value=False), \
+             patch.object(probe, "_read_resolv_conf", return_value="nameserver 198.18.0.53\n"), \
+             patch.object(probe, "_routes", side_effect=snapshots), \
+             patch.object(probe, "_request_ipv6") as ipv6_connect, \
+             redirect_stdout(output):
+            status = probe.run_probe(args)
+        self.assertEqual(status, 0)
+        evidence = json.loads(output.getvalue())
+        self.assertNotIn("host_ipv6_link_local", evidence["probes"])
+        self.assertEqual([evidence["worker_namespace"][phase]["marker"]
+                          for phase in ("before", "during", "after")],
+                         ["before", "during", "after"])
+        ipv6_connect.assert_not_called()
+
     def test_link_local_connect_uses_the_requested_interface_scope(self):
         fake_socket = FakeIpv6Socket()
         with patch.object(probe.socket, "if_nametoindex", return_value=9), \
@@ -182,6 +240,20 @@ class ProbeIpv6Tests(unittest.TestCase):
              redirect_stdout(output):
             status = probe.host_control(args)
         self.assertEqual(status, 2)
+        connect.assert_not_called()
+
+    def test_ipv4_only_host_control_checks_ipv4_without_attempting_ipv6(self):
+        args = SimpleNamespace(
+            host_ipv4="172.17.0.1", host_ipv4_port=31000,
+            host_ipv6="fe80::1", host_ipv6_port=41000, ipv4_only=True,
+        )
+        output = io.StringIO()
+        with patch.object(probe, "_request", return_value={"reachable": True}), \
+             patch.object(probe, "_request_ipv6") as connect, redirect_stdout(output):
+            status = probe.host_control(args)
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output.getvalue())["controls"]["host_ipv4"]["reachable"], True)
+        self.assertNotIn("host_ipv6_link_local", json.loads(output.getvalue())["controls"])
         connect.assert_not_called()
 
     def test_worker_bridge_control_proves_each_address_on_its_own_link(self):

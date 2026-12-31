@@ -89,8 +89,50 @@ cleanup removes only this run's project and image.
 
 The entrypoint exits 0 for a complete probe pass, 2 for preflight,
 infrastructure, incomplete evidence, or cleanup failure, and 3 only for a
-complete measured network `NO-GO` with every positive control and probe
-verified.
+complete measured network `NO-GO` with every mode-required positive control
+and probe verified. The default native profile runs eight probes and retains
+the IPv6 link-local comparator requirements below.
+
+## Explicit IPv4-only qualification mode
+
+Pass `--ipv4-only` with `--profile native-isolated` to qualify the native
+profile using a worker network whose effective Compose config explicitly sets
+`enable_ipv6: false`. This is an opt-in harness policy; it does not change the
+runtime Compose profile, enable the Pi worker network, or authorize worker
+activation. The `inhibit-ipv4` profile cannot use this mode and is not enabled
+as a compatibility fallback.
+
+The harness records actual network inspect flags and IPv4-only IPAM before,
+during, and after the worker probe, with stable network identity, options, and
+expected membership at every phase. It records the effective host bridge's
+addresses and routes and the same worker container namespace's IPv4/IPv6
+addresses and routes before, during, and after the probe. The worker's default
+bridge `EnableIPv6=false` value alone is not proof. Missing or malformed data,
+identity/address/route drift, any IPv6 IPAM, a usable non-loopback IPv6 address
+or route, or any IPv6 connection attempt fails closed. The IPv6 link-local
+case is recorded separately as verified not applicable; no IPv6 client
+connection or host IPv6 canary listener is started in this mode.
+
+IPv4-only mode requires seven genuinely executed probes and eight positive
+control entries: broker HTTPS and broker-to-synthetic-provider, plus provider,
+host IPv4, LAN, unrelated-network, direct-egress, and DNS controls. DNS denial
+still includes both the configured resolver and direct query, plus an
+independent before/after server counter. The expected counts are mode-aware;
+the IPv6 non-applicable record is not included as an attempted probe. The
+dual-stack mode remains unchanged and still requires all eight probes and its
+independent IPv6 comparators.
+
+The qualification-only Compose overlay is
+[`compose.native-ipv4-only.yaml`](compose.native-ipv4-only.yaml). The current
+`docker-compose.pi.yml` and `deploy/compose/v1.0.13/compose.networks.yaml`
+declare the worker network internal and set both native gateway modes to
+`isolated`, but do not explicitly set `enable_ipv6: false`. The mutable
+bootstrap's `deploy/compose/v1.0.13/network-preflight.py` checks IPv4 subnet
+overlap and signing-key files; it does not verify worker namespace IPv6
+addresses or routes. Do not interpret this harness mode as runtime IPv4-only
+support. Runtime Compose, mutable bootstrap, frozen signed v1.0.14 installer,
+images, and assets are unchanged. Any later runtime policy or release support
+needs its own review and release process.
 
 ## Hosted CI and native engine boundary
 
@@ -199,9 +241,75 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
   --output /tmp/pi-worker-physical-evidence.json
 ```
 
-The run creates Docker networks and containers, changes host Docker networking
-and starts synthetic host-network listeners on random ports bound to host IPv4
-and IPv6 interfaces. Review host firewall exposure before authorizing a run.
+### Agentlab ARM64 Pi procedure for a later approved IPv4-only run
+
+This is a reviewed procedure for a future, separately authorized physical run;
+it is not evidence that Agentlab was qualified. Reserve the physical Debian 13
+ARM64 Pi exclusively for the entire run and ensure no other operator or service
+can use its Docker daemon. Do not use a VM, QEMU, DIND, a remote Docker host, or
+the normal shared daemon. Do not change the installed Docker service, host
+firewall, or global IPv6 settings.
+
+Before the run, record `uname -m`, `/etc/os-release`, Docker's server version,
+Compose's version, and exact package provenance. The required pair is Engine
+29.9.2 and Compose 2.40.3. Use the separately staged, checksum-verified Compose
+plugin through a temporary isolated `DOCKER_CONFIG` directory; do not install
+or replace it in the normal Docker configuration. Set `DOCKER_CONTEXT` unset
+and use the local system Unix socket. The harness preflight must report an idle
+daemon with only built-in `bridge`, `host`, and `none` networks; it refuses all
+existing containers, including stopped ones. If any are present, stop and
+resolve the ownership/reservation issue before running. Do not remove unrelated
+resources to make preflight pass.
+
+Replace the two package provenance strings below with exact locally observed
+package IDs, or `not-applicable` only when the corresponding component is an
+upstream/manual installation rather than a Debian package. The command creates
+one uniquely named Compose project, its labeled networks and containers, and a
+uniquely tagged canary image. It binds the random IPv4 host listener only to
+the default Docker bridge address. It makes no IPv6 connection and starts no
+IPv6 canary listener. Cleanup removes only that project and its unique image;
+it never prunes Docker or deletes volumes, base images, or build cache.
+
+```sh
+unset DOCKER_CONTEXT
+export RF_NETQUAL_CONFIG="$(mktemp -d /tmp/rf-netqual-compose-config.XXXXXX)"
+trap 'rm -rf "$RF_NETQUAL_CONFIG"' EXIT
+mkdir -p "$RF_NETQUAL_CONFIG/cli-plugins"
+COMPOSE_PLUGIN_SOURCE='/path/to/checksum-verified/docker-compose'
+COMPOSE_PLUGIN_SHA256='replace-with-the-recorded-64-character-sha256'
+printf '%s  %s\n' "$COMPOSE_PLUGIN_SHA256" "$COMPOSE_PLUGIN_SOURCE" | sha256sum --check -
+install -m 0755 "$COMPOSE_PLUGIN_SOURCE" "$RF_NETQUAL_CONFIG/cli-plugins/docker-compose"
+printf '%s  %s\n' "$COMPOSE_PLUGIN_SHA256" "$RF_NETQUAL_CONFIG/cli-plugins/docker-compose" | sha256sum --check -
+export DOCKER_CONFIG="$RF_NETQUAL_CONFIG"
+export DOCKER_HOST=unix:///var/run/docker.sock
+test "$(uname -m)" = aarch64
+test "$(docker version --format '{{.Server.Version}}')" = 29.9.2
+test "$(docker compose version --short)" = 2.40.3
+python3 qualification/pi-worker-network/run_network_qualification.py \
+  --profile native-isolated \
+  --ipv4-only \
+  --docker-host "$DOCKER_HOST" \
+  --expected-engine-version 29.9.2 \
+  --expected-compose-version 2.40.3 \
+  --engine-origin 'Agentlab Debian 13 ARM64 physical Pi; record exact Engine provenance' \
+  --engine-package-id 'replace with exact observed package ID or not-applicable' \
+  --compose-package-id 'replace with exact observed package ID or not-applicable' \
+  --arch arm64 \
+  --dedicated-physical-host \
+  --startup-timeout-seconds 30 \
+  --output /tmp/pi-worker-ipv4-only-evidence.json
+```
+
+The harness result remains `PROBES-PASSED-NO-ACTIVATION`; it does not qualify
+the production Pi worker runtime or authorize dispatch. Review the exact host,
+package, network, control, and cleanup evidence. Offline parser, unit, or
+Compose-render checks cannot substitute for this physical run. Previous
+Agentlab startup and IPv4 comparator evidence is not worker isolation evidence.
+
+The run creates Docker networks and containers and starts synthetic host-network
+listeners on random ports. In dual-stack mode it binds IPv4/IPv6 listeners to
+host interfaces; in IPv4-only mode it binds only IPv4 to the Docker bridge
+address. Review host firewall exposure before authorizing a dual-stack run.
 The image build may pull the Python base image and Alpine packages and retain
 build cache. Cleanup targets only the random project’s labeled containers and
 networks and its unique image tag. It does not prune Docker or delete volumes,

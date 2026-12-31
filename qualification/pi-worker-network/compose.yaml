@@ -76,7 +76,9 @@ services:
     command: ["server", "host"]
     environment:
       RF_HOST_IPV4_PORT: ${RF_HOST_IPV4_PORT:?synthetic host port required}
+      RF_HOST_IPV4_BIND_ADDRESS: ${RF_HOST_IPV4_BIND_ADDRESS:-0.0.0.0}
       RF_HOST_IPV6_PORT: ${RF_HOST_IPV6_PORT:?synthetic host port required}
+      RF_IPV4_ONLY: ${RF_IPV4_ONLY:-0}
     network_mode: host
     read_only: true
     cap_drop: [ALL]
