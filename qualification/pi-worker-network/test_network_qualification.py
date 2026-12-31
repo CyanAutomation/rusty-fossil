@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from network_qualification import (
+    _host_bridge_ipv6_route_is_scoped,
     assess_evidence,
     completed_run_errors,
     network_matches_profile,
@@ -21,6 +22,30 @@ from run_network_qualification import positive_control_results, worker_probe_com
 from probe import resolver_nameservers
 
 ROOT = Path(__file__).resolve().parent
+
+
+class HostBridgeIpv6RouteScopeTests(unittest.TestCase):
+    def test_rejects_link_local_prefix_that_extends_beyond_permitted_range(self):
+        self.assertFalse(_host_bridge_ipv6_route_is_scoped(
+            {"dst": "fe80::/9", "dev": "br-worker", "type": "unicast"},
+            "br-worker",
+        ))
+
+    def test_rejects_multicast_prefix_that_extends_beyond_permitted_range(self):
+        self.assertFalse(_host_bridge_ipv6_route_is_scoped(
+            {"dst": "ff00::/7", "dev": "br-worker", "type": "multicast"},
+            "br-worker",
+        ))
+
+    def test_accepts_routes_contained_inside_permitted_ranges(self):
+        for route in (
+            {"dst": "fe80::/10", "dev": "br-worker", "type": "unicast"},
+            {"dst": "fe80::abcd/128", "dev": "br-worker", "type": "local"},
+            {"dst": "ff00::/8", "dev": "br-worker", "type": "multicast"},
+            {"dst": "ff02::1/128", "dev": "br-worker", "type": "anycast"},
+        ):
+            with self.subTest(route=route):
+                self.assertTrue(_host_bridge_ipv6_route_is_scoped(route, "br-worker"))
 
 
 def engine_info(**overrides):

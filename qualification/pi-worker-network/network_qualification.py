@@ -39,6 +39,8 @@ DNS_COUNTER_SOURCE = "control-service-on-dns-network"
 IPV4_ONLY_MODE = "ipv4-only"
 DUAL_STACK_MODE = "dual-stack"
 WORKER_IPV6_DISABLE_SYSCTLS = {"net.ipv6.conf.all.disable_ipv6": "1"}
+IPV6_LINK_LOCAL_RANGE = ipaddress.IPv6Network("fe80::/10")
+IPV6_MULTICAST_RANGE = ipaddress.IPv6Network("ff00::/8")
 
 
 def required_probe_names(qualification_mode: str = DUAL_STACK_MODE) -> tuple[str, ...]:
@@ -363,8 +365,8 @@ def _host_bridge_ipv6_route_is_scoped(route: Any, interface: str) -> bool:
     if network.version != 6:
         return False
     kind = route.get("type", "unicast")
-    link_local = network.network_address.is_link_local
-    multicast = network.network_address.is_multicast
+    link_local = network.subnet_of(IPV6_LINK_LOCAL_RANGE)
+    multicast = network.subnet_of(IPV6_MULTICAST_RANGE)
     return (
         (kind == "unicast" and link_local)
         or (kind in {"local", "anycast"} and (link_local or multicast))

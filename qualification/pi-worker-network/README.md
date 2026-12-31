@@ -274,11 +274,46 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
 
 ### Agentlab ARM64 Pi procedure (separate operator approval required)
 
-The IPv6 namespace-policy implementation is pinned to the reviewed code commit
-`1ea9cd00a39a61528297c2c94e4c285bffe0d0dd`. Stage that exact source commit on
-Agentlab and verify `git rev-parse HEAD` before using this procedure. The
-sanitized 31 December Agentlab evidence reached all seven IPv4-only probes and
-eight controls but exited 2 because the host bridge had a kernel-generated
+Before staging source for Agentlab, the operator must supply the full SHA of the
+exact reviewed and approved commit already merged to `origin/main`. This
+runbook has no default source SHA. Do not substitute a PR candidate, copy a
+historical commit, or use the checkout's `HEAD` without comparing it to the
+operator-supplied SHA. In a trusted staging checkout, verify the supplied
+commit is present in fetched `origin/main`, then stage that exact commit:
+
+```sh
+set -eu
+REVIEWED_MAIN_SHA='<full SHA supplied by the approving operator>'
+case "$REVIEWED_MAIN_SHA" in
+  *[!0123456789abcdef]*|'')
+    printf 'REVIEWED_MAIN_SHA must be a full lowercase commit SHA\n' >&2
+    exit 1
+    ;;
+esac
+test "${#REVIEWED_MAIN_SHA}" -eq 40
+git fetch --no-tags origin refs/heads/main
+git cat-file -e "${REVIEWED_MAIN_SHA}^{commit}"
+git merge-base --is-ancestor "$REVIEWED_MAIN_SHA" FETCH_HEAD
+git checkout --detach "$REVIEWED_MAIN_SHA"
+test "$(git rev-parse HEAD)" = "$REVIEWED_MAIN_SHA"
+test -z "$(git status --porcelain)"
+```
+
+On Agentlab, verify the staged checkout against the same operator-supplied SHA
+before using this procedure:
+
+```sh
+set -eu
+REVIEWED_MAIN_SHA='<same full SHA supplied by the approving operator>'
+test "$(git rev-parse HEAD)" = "$REVIEWED_MAIN_SHA"
+test -z "$(git status --porcelain)"
+```
+
+If the exact approved SHA cannot be supplied and verified, stop before the
+physical run.
+
+The sanitized 31 December Agentlab evidence reached all seven IPv4-only probes
+and eight controls but exited 2 because the host bridge had a kernel-generated
 link-local IPv6 address and the worker's no-attempt evidence was unverified.
 It did not establish worker IPv6 reachability or absence. Cleanup removed only
 the project's resources and unique image, removed its temporary Compose config,
