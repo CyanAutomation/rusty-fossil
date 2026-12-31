@@ -1,0 +1,334 @@
+"""Offline tests for the hosted-only qualification gate."""
+import importlib.util
+import ipaddress
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("combined", HERE / "run_combined.py")
+combined = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(combined)
+
+
+class GateTests(unittest.TestCase):
+    def test_host_guard_rejects_nonhosted_and_custom_daemons(self):
+        env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+               "RUNNER_ARCH": "ARM64", "RUNNER_OS": "Linux"}
+        combined.guard_host(env, "aarch64", "Linux")
+        for override in ({"RUNNER_ENVIRONMENT": "self-hosted"}, {"RUNNER_ARCH": "X64"},
+                         {"DOCKER_HOST": "tcp://example.invalid:2375"},
+                         {"DOCKER_CONTEXT": "remote"}, {"DOCKER_TLS_VERIFY": "1"}):
+            with self.subTest(override=override), self.assertRaises(combined.GateError):
+                combined.guard_host(dict(env, **override), "aarch64", "Linux")
+        for machine, system in (("x86_64", "Linux"), ("arm64", "Darwin")):
+            with self.assertRaises(combined.GateError):
+                combined.guard_host(env, machine, system)
+
+    def test_platform_requires_one_native_child(self):
+        arm = {"platform": {"os": "linux", "architecture": "arm64"}, "digest": "sha256:" + "a" * 64}
+        amd = {"platform": {"os": "linux", "architecture": "amd64"}, "digest": "sha256:" + "b" * 64}
+        self.assertEqual(combined.platform_child({"manifests": [amd, arm]}), arm["digest"])
+        for manifests in ([], [amd], [arm, arm], [dict(arm, digest="mutable")]):
+            with self.subTest(manifests=manifests), self.assertRaises(combined.GateError):
+                combined.platform_child({"manifests": manifests})
+
+    def test_frozen_runtime_and_worker_arm_children_are_both_checked(self):
+        self.assertEqual(
+            combined.RUNTIME_CHILD,
+            "sha256:e7d69210df2b5dd9fff76fea2c08d0fc9a526e274f5bd4864b4c033e1b0b197d",
+        )
+        self.assertEqual(
+            combined.WORKER_CHILD,
+            "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+        )
+        runtime = {"manifests": [{"platform": {"os": "linux", "architecture": "arm64"},
+                                  "digest": combined.RUNTIME_CHILD}]}
+        worker = {"manifests": [{"platform": {"os": "linux", "architecture": "arm64"},
+                                 "digest": combined.WORKER_CHILD}]}
+        combined.require_frozen_children(runtime, worker)
+        runtime["manifests"][0]["digest"] = "sha256:" + "a" * 64
+        with self.assertRaises(combined.GateError):
+            combined.require_frozen_children(runtime, worker)
+
+    def test_runner_resource_preflight_is_bounded_and_fails_closed(self):
+        evidence = combined.require_runner_resources(
+            cpus=4, memory_bytes=4 * 1024**3,
+            docker_free_bytes=9 * 1024**3, scratch_free_bytes=9 * 1024**3,
+        )
+        self.assertEqual(evidence["cpus"], 4)
+        for values in (
+            dict(cpus=3, memory_bytes=8 * 1024**3,
+                 docker_free_bytes=8 * 1024**3, scratch_free_bytes=8 * 1024**3),
+            dict(cpus=4, memory_bytes=2 * 1024**3,
+                 docker_free_bytes=8 * 1024**3, scratch_free_bytes=8 * 1024**3),
+            dict(cpus=4, memory_bytes=8 * 1024**3,
+                 docker_free_bytes=4 * 1024**3, scratch_free_bytes=8 * 1024**3),
+            dict(cpus=4, memory_bytes=8 * 1024**3,
+                 docker_free_bytes=8 * 1024**3, scratch_free_bytes=7 * 1024**3),
+        ):
+            with self.subTest(values=values), self.assertRaises(combined.GateError):
+                combined.require_runner_resources(**values)
+
+    def test_trusted_service_network_audit_requires_only_scoped_internal_route(self):
+        gateway = "172.29.0.1"
+        network = "rf-combined-synthetic_soyuz_internal"
+        item = {
+            "HostConfig": {
+                "NetworkMode": network,
+                "ExtraHosts": ["soyuz-fixture.test:" + gateway],
+                "PortBindings": {},
+            },
+            "NetworkSettings": {"Networks": {network: {"IPAddress": "172.29.0.2"}}},
+        }
+        self.assertTrue(combined.trusted_service_network_matches(item, network, gateway))
+        for bad in (
+            {**item, "HostConfig": {**item["HostConfig"], "NetworkMode": "host"}},
+            {**item, "HostConfig": {**item["HostConfig"], "ExtraHosts": ["soyuz-fixture.test:172.29.0.3"]}},
+            {**item, "NetworkSettings": {"Networks": {network: {}, "bridge": {}}}},
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(combined.trusted_service_network_matches(bad, network, gateway))
+        self.assertTrue(combined.private_network_matches({
+            "Driver": "bridge", "Internal": True, "EnableIPv6": False,
+            "Labels": {combined.LABEL: "a" * 32}, "Containers": {},
+        }, "a" * 32))
+        self.assertFalse(combined.private_network_matches({
+            "Driver": "bridge", "Internal": True, "EnableIPv6": True,
+            "Labels": {combined.LABEL: "a" * 32}, "Containers": {},
+        }, "a" * 32))
+
+    def test_controller_has_no_host_published_ports(self):
+        item = {
+            "HostConfig": {"PortBindings": {"8080/tcp": None}},
+            "NetworkSettings": {"Ports": {"8080/tcp": None}},
+        }
+        self.assertTrue(combined.has_no_published_ports(item))
+
+        item["HostConfig"]["PortBindings"]["39183/tcp"] = [
+            {"HostIp": "127.0.0.1", "HostPort": ""},
+        ]
+        self.assertFalse(combined.has_no_published_ports(item))
+        del item["HostConfig"]["PortBindings"]["39183/tcp"]
+
+        item["NetworkSettings"]["Ports"]["39183/tcp"] = [
+            {"HostIp": "127.0.0.1", "HostPort": "49152"},
+        ]
+        self.assertFalse(combined.has_no_published_ports(item))
+        del item["NetworkSettings"]["Ports"]["39183/tcp"]
+        item["HostConfig"]["PublishAllPorts"] = True
+        self.assertFalse(combined.has_no_published_ports(item))
+
+    def test_controller_readiness_proxy_targets_scoped_service_address(self):
+        item = {"NetworkSettings": {"Networks": {
+            "soyuz_internal": {"IPAddress": "172.28.0.2"},
+        }}}
+        subnet = ipaddress.ip_network("172.28.0.0/24")
+        self.assertEqual(combined.private_service_address(
+            item, "soyuz_internal", subnet, "172.28.0.1"), "172.28.0.2")
+
+        with self.assertRaises(combined.GateError):
+            combined.private_service_address(item, "soyuz_internal", subnet, "172.28.0.2")
+        with self.assertRaises(combined.GateError):
+            combined.private_service_address(item, "soyuz_internal", subnet, "172.29.0.1")
+        item["NetworkSettings"]["Networks"]["soyuz_internal"]["IPAddress"] = "172.29.0.2"
+        with self.assertRaises(combined.GateError):
+            combined.private_service_address(item, "soyuz_internal", subnet, "172.28.0.1")
+        item["NetworkSettings"]["Networks"]["soyuz_internal"]["IPAddress"] = "172.28.0.2"
+        item["NetworkSettings"]["Networks"]["other"] = {"IPAddress": "172.28.0.3"}
+        with self.assertRaises(combined.GateError):
+            combined.private_service_address(item, "soyuz_internal", subnet, "172.28.0.1")
+
+    def test_workflow_pins_exact_attested_source_and_calls_signed_controls(self):
+        root = HERE.parents[1]
+        workflow = (root / ".github/workflows/managed-fleet-combined.yml").read_text()
+        harness = (HERE / "run_combined.py").read_text()
+        signed_helper_path = HERE.parents[1] / "crates/fossil-soyuz/examples/combined_claim_controls.rs"
+        signed_helper = signed_helper_path.read_text()
+        self.assertIn("--source-digest 834e582517fdc7909e32077471791d3f6ce22dcf", workflow)
+        self.assertIn("resource preflight", workflow.lower())
+        self.assertIn('"signed_pending_admission_denied"', harness)
+        self.assertIn('"signed_stale_generation_denied"', harness)
+        self.assertIn('"signed_invalid_claim_denied"', harness)
+        self.assertIn('"signed_tampered_claim_denied"', harness)
+        self.assertIn('"signed_busy_slot_denied"', harness)
+        self.assertIn("pending != StatusCode::UNAUTHORIZED", signed_helper)
+        self.assertIn("stale != StatusCode::UNAUTHORIZED", signed_helper)
+        self.assertNotIn('"--network", "host"', harness)
+
+    def test_workflow_triggers_on_inputs_and_requires_evidence_artifact(self):
+        workflow = (HERE.parents[1] / ".github/workflows/managed-fleet-combined.yml").read_text()
+        for path in (
+            "Cargo.lock",
+            "Cargo.toml",
+            ".cargo/**",
+            "crates/**",
+            "docker-compose.pi-pilot-test.yml",
+            "Dockerfile.pi-pilot-gateway",
+            "qualification/fleet-conformance/**",
+            "worker/pi/test/**",
+        ):
+            self.assertIn("      - " + path, workflow)
+        self.assertIn("if-no-files-found: error", workflow)
+
+    def test_replays_preserve_both_identities(self):
+        events = [{"kind": kind, "request_id": identity, "run_id": "run"}
+                  for kind, identity in (("claim", "a"), ("claim", "a"),
+                                         ("completed", "b"), ("completed", "b"))]
+        self.assertEqual(combined.check_replay(events, "run"), (2, 2))
+        for bad in (events[:3], events[:-1] + [dict(events[-1], request_id="c")],
+                    events[:-1] + [dict(events[-1], run_id="other")]):
+            with self.assertRaises(combined.GateError):
+                combined.check_replay(bad, "run")
+        with self.assertRaises(combined.GateError):
+            combined.check_replay(events + [events[0]], "run")
+
+    def test_unique_launch_and_released_slot_required(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite3"
+            with sqlite3.connect(path) as db:
+                db.executescript("""
+                  CREATE TABLE container_launches(run_id, state, outcome_class);
+                  CREATE TABLE run_records(run_id, callback_delivery);
+                  CREATE TABLE execution_slot(slot_id);
+                  CREATE TABLE callback_outbox(delivery_state);
+                  INSERT INTO container_launches VALUES ('run', 'cleanup_completed', 'pi_completed');
+                  INSERT INTO run_records VALUES ('run', 'delivered');
+                """)
+            self.assertEqual(combined.verify_db(path, "run")["slots_remaining"], 0)
+            self.assertFalse(combined.launch_requires_review(path))
+            with sqlite3.connect(path) as db:
+                db.execute("INSERT INTO execution_slot VALUES (1)")
+            with self.assertRaises(combined.GateError):
+                combined.verify_db(path, "run")
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE container_launches SET state = 'manual_review_required'")
+            self.assertTrue(combined.launch_requires_review(path))
+
+    def test_worker_mount_audit_requires_exact_fixture_sources_and_modes(self):
+        root = Path("/fixture/workspaces")
+        ca = Path("/fixture/keys/gateway/ca.pem")
+        identity = "wsp_018f6f7b-3a1c-7cc1-8df2-2f16a7a66d01"
+        expected = [
+            (root / identity, "/workspace", True),
+            (root / identity / ".git", "/workspace/.git", False),
+            (root / (identity + ".task-prompt"), "/run/fossil/task-prompt.txt", False),
+            (root / (identity + ".gateway-token"), "/run/fossil/gateway-token", False),
+            (ca, "/run/fossil/gateway-ca.pem", False),
+        ]
+        binds = [str(src) + ":" + dst + (":rw" if rw else ":ro") for src, dst, rw in expected]
+        mounts = [{"Type": "bind", "Source": str(src), "Destination": dst, "RW": rw}
+                  for src, dst, rw in expected]
+        def inspect(b=binds, m=mounts, **host):
+            return {"HostConfig": dict(Binds=b, Tmpfs={"/tmp": "rw,noexec,nosuid,nodev,size=16777216"},
+                                       **host), "Mounts": m}
+        self.assertTrue(combined.worker_mounts_match(inspect(), root, ca, identity))
+        self.assertTrue(combined.worker_mounts_match(inspect(b=list(reversed(binds)),
+                                                              m=list(reversed(mounts))), root, ca, identity))
+        for bad in (
+            inspect(b=None), inspect(b=binds[:-1]), inspect(b=binds + ["/:/host:rw"]),
+            inspect(b=[binds[0].replace(str(root), "/other")] + binds[1:]),
+            inspect(b=binds[:-1] + [binds[-1].replace(":ro", ":rw")]),
+            inspect(b=binds[:-1] + [binds[0]]),
+            inspect(m=mounts + [{"Type": "volume", "Source": "/var/lib/docker/volumes/x",
+                                "Destination": "/extra", "RW": True}]),
+            inspect(m=[dict(mounts[0], Source="/other")] + mounts[1:]),
+            inspect(m=[dict(mounts[0], RW=False)] + mounts[1:]),
+            inspect(Mounts=[{"Type": "bind"}]), inspect(VolumesFrom=["other"]),
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(combined.worker_mounts_match(bad, root, ca, identity))
+        for bad_id in (None, "../escape", "wsp_018F6F7B-3A1C-7CC1-8DF2-2F16A7A66D01"):
+            with self.subTest(identity=bad_id):
+                self.assertFalse(combined.worker_mounts_match(inspect(), root, ca, bad_id))
+
+    def test_workspace_identity_comes_from_single_durable_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "state.sqlite3"
+            with sqlite3.connect(db_path) as db:
+                db.execute("CREATE TABLE container_launches (workspace_identity TEXT)")
+                db.execute("INSERT INTO container_launches VALUES (?)", (
+                    "wsp_018f6f7b-3a1c-7cc1-8df2-2f16a7a66d01",))
+            self.assertEqual(combined.launch_workspace_identity(db_path),
+                             "wsp_018f6f7b-3a1c-7cc1-8df2-2f16a7a66d01")
+            with sqlite3.connect(db_path) as db:
+                db.execute("INSERT INTO container_launches VALUES ('other')")
+            with self.assertRaises(combined.GateError):
+                combined.launch_workspace_identity(db_path)
+
+    def test_gateway_ca_is_readonly_for_supervisor_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ca = Path(directory) / "ca.pem"
+            ca.write_text("synthetic certificate")
+            ca.chmod(0o644)
+            combined.freeze_gateway_ca(ca)
+            self.assertEqual(ca.stat().st_mode & 0o222, 0)
+            link = Path(directory) / "link"
+            link.symlink_to(ca)
+            with self.assertRaises(combined.GateError):
+                combined.freeze_gateway_ca(link)
+
+    def test_diagnostics_exclude_unrecognized_log_content(self):
+        raw = "secret=private-token managed assignment claim failed\nprivate-key=secret"
+        self.assertEqual(combined.classify_logs(raw), {"claim_failed": 1})
+        self.assertEqual(combined.classify_logs('disposition_reason="supervisor_launch_failed"'),
+                         {"supervisor_launch_failed": 1})
+
+    def test_cleanup_restores_owned_directory_permissions_without_following_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "scratch"
+            root.mkdir()
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / "file").write_text("fixture")
+            locked.chmod(0o550)
+            outside = Path(directory) / "outside"
+            outside.mkdir(mode=0o500)
+            (root / "link").symlink_to(outside, target_is_directory=True)
+            combined.remove_scratch(root)
+            self.assertFalse(root.exists())
+            self.assertEqual(outside.stat().st_mode & 0o777, 0o500)
+            outside.chmod(0o700)
+
+    def test_instance_identity_and_private_files_are_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = combined.Fixture(root, root)
+            self.assertRegex(fixture.id, r"^[0-9a-f]{32}$")
+            self.assertLessEqual(len(fixture.project + "_pi_worker_internal"), 64)
+            path = root / "credential"
+            combined.private_file(path, "synthetic")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                combined.private_file(path, "replacement")
+            link = root / "link"
+            link.symlink_to(path)
+            with self.assertRaises(FileExistsError):
+                combined.private_file(link, "replacement")
+            self.assertEqual(path.read_text(), "synthetic")
+
+    def test_local_repository_has_exact_pinned_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "source"
+            repo.mkdir(mode=0o700)
+            env = {"PATH": __import__("os").environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_CONFIG_GLOBAL": "/dev/null"}
+            combined.create_source(repo, env)
+            actual = combined.command(["git", "-C", repo, "rev-parse", "HEAD"]).stdout.strip()
+            self.assertEqual(actual, combined.COMMIT)
+
+    def test_pins_and_request_match_release_contract(self):
+        root = HERE.parents[1]
+        self.assertEqual(combined.WORKER, (root / "crates/fossil-storage/src/pi-worker-release-image.txt").read_text().strip())
+        self.assertEqual(combined.REQUEST["publishMode"], "none")
+        self.assertEqual(combined.REQUEST["changedFilesAllowlist"], ["README.md"])
+        self.assertEqual(combined.REQUEST["validationCommands"], ["fixture:readme-exact-v1"])
+        self.assertLessEqual(combined.REQUEST["maxDiffBytes"], 4096)
+        self.assertEqual(len(combined.RUNTIME.split("@sha256:")[1]), 64)
+        self.assertEqual(len(combined.WORKER_CHILD.split(":")[1]), 64)
+        self.assertNotIn("https://", combined.PROMPT)
+
+
+if __name__ == "__main__":
+    unittest.main()
