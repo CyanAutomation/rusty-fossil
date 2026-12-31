@@ -1,0 +1,89 @@
+// Disposable local Wrangler fixture only. Never deploy this worker.
+import fixture from "./rf-loopback-fixture";
+import type { Env } from "./env";
+
+type CombinedEnv = Env & { RF_FIXTURE_CONTROL: string };
+
+function unavailable() {
+  return Response.json({ error: { code: "FIXTURE_RESPONSE_LOST" } }, { status: 503 });
+}
+
+export default {
+  async fetch(request: Request, env: CombinedEnv, context: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (env.SOYUZ_ENVIRONMENT !== "development"
+      || !["localhost", "127.0.0.1"].includes(url.hostname)) {
+      return new Response(null, { status: 403 });
+    }
+    if (url.pathname.startsWith("/__rf/combined/")) {
+      if (!env.RF_FIXTURE_CONTROL
+        || request.headers.get("x-rf-fixture-control") !== env.RF_FIXTURE_CONTROL) {
+        return new Response(null, { status: 403 });
+      }
+      if (url.pathname === "/__rf/combined/release" && request.method === "POST") {
+        await env.DB.prepare("UPDATE rf_combined_control SET hold_claim = 0 WHERE id = 1").run();
+        return Response.json({ released: true });
+      }
+      const result = /^\/__rf\/combined\/result\/([0-9a-f-]{36})$/.exec(url.pathname);
+      if (result && request.method === "GET") {
+        const run = await env.DB.prepare("SELECT status FROM runs WHERE id = ?").bind(result[1]).first();
+        const events = await env.DB.prepare(
+          "SELECT type, COUNT(*) AS count FROM run_events WHERE run_id = ? GROUP BY type",
+        ).bind(result[1]).all();
+        const publications = await env.DB.prepare(
+          "SELECT (SELECT COUNT(*) FROM publication_intents WHERE run_id = ?) + (SELECT COUNT(*) FROM publications WHERE run_id = ?) AS count",
+        ).bind(result[1], result[1]).first<{ count: number }>();
+        const nodes = await env.DB.prepare(
+          "SELECT node_id, generation, state, capacity FROM fleet_nodes ORDER BY node_id",
+        ).all();
+        return Response.json({ run, events: events.results, publications: publications?.count, nodes: nodes.results });
+      }
+      if (url.pathname === "/__rf/combined/status" && request.method === "GET") {
+        const events = await env.DB.prepare(
+          "SELECT kind, request_id, run_id FROM rf_combined_events ORDER BY id",
+        ).all();
+        const control = await env.DB.prepare(
+          "SELECT hold_claim, completion_lost FROM rf_combined_control WHERE id = 1",
+        ).first();
+        return Response.json({ events: events.results, control });
+      }
+      return new Response(null, { status: 404 });
+    }
+
+    const claim = request.method === "POST" && url.pathname === "/v1/worker/assignments/claim";
+    const completed = request.method === "POST"
+      && /^\/v1\/worker\/runs\/[0-9a-f-]{36}\/completed$/.test(url.pathname);
+    const body = claim || completed
+      ? await request.clone().json().catch(() => null) as Record<string, unknown> | null
+      : null;
+    // Forward to the real signed handler first. Faults only follow a successful
+    // authenticated commit, and never turn an invalid request into a success.
+    const response = await fixture.fetch(request, env, context);
+    if (!response.ok || !body) return response;
+    if (claim && typeof body.requestId === "string") {
+      const result = await response.clone().json().catch(() => null) as
+        { data?: { assignment?: { runId?: string } } } | null;
+      const runId = result?.data?.assignment?.runId;
+      if (typeof runId !== "string") return response;
+      await env.DB.prepare(
+        "INSERT INTO rf_combined_events (kind, request_id, run_id) VALUES ('claim', ?, ?)",
+      ).bind(body.requestId, runId).run();
+      const control = await env.DB.prepare(
+        "SELECT hold_claim FROM rf_combined_control WHERE id = 1",
+      ).first<{ hold_claim: number }>();
+      if (control?.hold_claim === 1) return unavailable();
+    }
+    if (completed && typeof body.callbackId === "string") {
+      const runId = url.pathname.split("/")[4];
+      await env.DB.prepare(
+        "INSERT INTO rf_combined_events (kind, request_id, run_id) VALUES ('completed', ?, ?)",
+      ).bind(body.callbackId, runId).run();
+      const lost = await env.DB.prepare(
+        "UPDATE rf_combined_control SET completion_lost = 1 WHERE id = 1 AND completion_lost = 0 RETURNING id",
+      ).first();
+      if (lost) return unavailable();
+    }
+    return response;
+  },
+  queue: fixture.queue,
+};

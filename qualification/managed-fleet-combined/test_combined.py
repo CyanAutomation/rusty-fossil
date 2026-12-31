@@ -1,0 +1,104 @@
+"""Offline tests for the hosted-only qualification gate."""
+import importlib.util
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("combined", HERE / "run_combined.py")
+combined = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(combined)
+
+
+class GateTests(unittest.TestCase):
+    def test_host_guard_rejects_nonhosted_and_custom_daemons(self):
+        env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+               "RUNNER_ARCH": "ARM64", "RUNNER_OS": "Linux"}
+        combined.guard_host(env, "aarch64", "Linux")
+        for override in ({"RUNNER_ENVIRONMENT": "self-hosted"}, {"RUNNER_ARCH": "X64"},
+                         {"DOCKER_HOST": "tcp://example.invalid:2375"},
+                         {"DOCKER_CONTEXT": "remote"}, {"DOCKER_TLS_VERIFY": "1"}):
+            with self.subTest(override=override), self.assertRaises(combined.GateError):
+                combined.guard_host(dict(env, **override), "aarch64", "Linux")
+        for machine, system in (("x86_64", "Linux"), ("arm64", "Darwin")):
+            with self.assertRaises(combined.GateError):
+                combined.guard_host(env, machine, system)
+
+    def test_platform_requires_one_native_child(self):
+        arm = {"platform": {"os": "linux", "architecture": "arm64"}, "digest": "sha256:" + "a" * 64}
+        amd = {"platform": {"os": "linux", "architecture": "amd64"}, "digest": "sha256:" + "b" * 64}
+        self.assertEqual(combined.platform_child({"manifests": [amd, arm]}), arm["digest"])
+        for manifests in ([], [amd], [arm, arm], [dict(arm, digest="mutable")]):
+            with self.subTest(manifests=manifests), self.assertRaises(combined.GateError):
+                combined.platform_child({"manifests": manifests})
+
+    def test_replays_preserve_both_identities(self):
+        events = [{"kind": kind, "request_id": identity, "run_id": "run"}
+                  for kind, identity in (("claim", "a"), ("claim", "a"),
+                                         ("completed", "b"), ("completed", "b"))]
+        self.assertEqual(combined.check_replay(events, "run"), (2, 2))
+        for bad in (events[:3], events[:-1] + [dict(events[-1], request_id="c")],
+                    events[:-1] + [dict(events[-1], run_id="other")]):
+            with self.assertRaises(combined.GateError):
+                combined.check_replay(bad, "run")
+
+    def test_unique_launch_and_released_slot_required(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite3"
+            with sqlite3.connect(path) as db:
+                db.executescript("""
+                  CREATE TABLE container_launches(run_id, state, outcome_class);
+                  CREATE TABLE run_records(run_id, callback_delivery);
+                  CREATE TABLE execution_slot(slot_id);
+                  CREATE TABLE callback_outbox(delivery_state);
+                  INSERT INTO container_launches VALUES ('run', 'cleanup_completed', 'pi_completed');
+                  INSERT INTO run_records VALUES ('run', 'delivered');
+                """)
+            self.assertEqual(combined.verify_db(path, "run")["slots_remaining"], 0)
+            with sqlite3.connect(path) as db:
+                db.execute("INSERT INTO execution_slot VALUES (1)")
+            with self.assertRaises(combined.GateError):
+                combined.verify_db(path, "run")
+
+    def test_instance_identity_and_private_files_are_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = combined.Fixture(root, root)
+            self.assertRegex(fixture.id, r"^[0-9a-f]{32}$")
+            self.assertLessEqual(len(fixture.project + "_pi_worker_internal"), 64)
+            path = root / "credential"
+            combined.private_file(path, "synthetic")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                combined.private_file(path, "replacement")
+            link = root / "link"
+            link.symlink_to(path)
+            with self.assertRaises(FileExistsError):
+                combined.private_file(link, "replacement")
+            self.assertEqual(path.read_text(), "synthetic")
+
+    def test_local_repository_has_exact_pinned_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "source"
+            repo.mkdir(mode=0o700)
+            env = {"PATH": __import__("os").environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_CONFIG_GLOBAL": "/dev/null"}
+            combined.create_source(repo, env)
+            actual = combined.command(["git", "-C", repo, "rev-parse", "HEAD"]).stdout.strip()
+            self.assertEqual(actual, combined.COMMIT)
+
+    def test_pins_and_request_match_release_contract(self):
+        root = HERE.parents[1]
+        self.assertEqual(combined.WORKER, (root / "crates/fossil-storage/src/pi-worker-release-image.txt").read_text().strip())
+        self.assertEqual(combined.REQUEST["publishMode"], "none")
+        self.assertEqual(combined.REQUEST["changedFilesAllowlist"], ["README.md"])
+        self.assertEqual(combined.REQUEST["validationCommands"], ["fixture:readme-exact-v1"])
+        self.assertLessEqual(combined.REQUEST["maxDiffBytes"], 4096)
+        self.assertEqual(len(combined.RUNTIME.split("@sha256:")[1]), 64)
+        self.assertEqual(len(combined.WORKER_CHILD.split(":")[1]), 64)
+        self.assertNotIn("https://", combined.PROMPT)
+
+
+if __name__ == "__main__":
+    unittest.main()
