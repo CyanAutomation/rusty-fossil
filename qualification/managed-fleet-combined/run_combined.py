@@ -134,6 +134,22 @@ def private_file(path, value, mode=0o600):
         output.write(value)
 
 
+def freeze_gateway_ca(path):
+    # The supervisor requires a regular, non-writable CA file for worker mounts.
+    require(not path.is_symlink() and path.is_file(), "invalid gateway CA file")
+    path.chmod(0o444)
+
+
+def launch_requires_review(path):
+    try:
+        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+            return bool(db.execute(
+                "SELECT COUNT(*) FROM container_launches WHERE state = 'manual_review_required'"
+            ).fetchone()[0])
+    except sqlite3.Error:
+        return False
+
+
 def certs(directory):
     ca, key, leaf = (directory / n for n in ("ca.pem", "tls.key", "server.pem"))
     ca_key = directory / "ca.key"
@@ -359,6 +375,7 @@ class Fixture:
                  "-keyout", gateway_keys / "tls-key.pem", "-out", gateway_keys / "ca.pem",
                  "-subj", "/CN=fossil-gateway", "-addext", "subjectAltName=DNS:fossil-gateway"])
         (gateway_keys / "tls-key.pem").chmod(0o444)
+        freeze_gateway_ca(gateway_keys / "ca.pem")
         private_file(self.tmp / "expected-readme", "# Pi fixture\n\nChanged by the real Pi tool call.\n", 0o444)
         self.env.update({
             "PI_PILOT_SECRET_DIR": str(gateway_keys),
@@ -546,6 +563,8 @@ class Fixture:
         docker("start", self.controller)
         wait_for("restarted controller readiness", self.ready, 120)
         def completed():
+            require(not launch_requires_review(self.state / "fossil.sqlite3"),
+                    "supervisor marked the launch for manual review")
             status = self.api("/__rf/combined/status")
             events = status["events"]
             return status if sum(e["kind"] == "completed" for e in events) >= 2 else None

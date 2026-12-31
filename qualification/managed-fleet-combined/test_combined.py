@@ -56,10 +56,26 @@ class GateTests(unittest.TestCase):
                   INSERT INTO run_records VALUES ('run', 'delivered');
                 """)
             self.assertEqual(combined.verify_db(path, "run")["slots_remaining"], 0)
+            self.assertFalse(combined.launch_requires_review(path))
             with sqlite3.connect(path) as db:
                 db.execute("INSERT INTO execution_slot VALUES (1)")
             with self.assertRaises(combined.GateError):
                 combined.verify_db(path, "run")
+            with sqlite3.connect(path) as db:
+                db.execute("UPDATE container_launches SET state = 'manual_review_required'")
+            self.assertTrue(combined.launch_requires_review(path))
+
+    def test_gateway_ca_is_readonly_for_supervisor_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ca = Path(directory) / "ca.pem"
+            ca.write_text("synthetic certificate")
+            ca.chmod(0o644)
+            combined.freeze_gateway_ca(ca)
+            self.assertEqual(ca.stat().st_mode & 0o222, 0)
+            link = Path(directory) / "link"
+            link.symlink_to(ca)
+            with self.assertRaises(combined.GateError):
+                combined.freeze_gateway_ca(link)
 
     def test_diagnostics_exclude_unrecognized_log_content(self):
         raw = "secret=private-token managed assignment claim failed\nprivate-key=secret"
