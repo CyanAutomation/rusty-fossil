@@ -40,6 +40,7 @@ jobs:
             oci://docker.io/cyanautomation/rusty-fossil@sha256:e6d66207473a2e05b5edeb4baa23934100cbd3f7bea08551576f332b14c39929 \
             --repo CyanAutomation/rusty-fossil \
             --signer-workflow CyanAutomation/rusty-fossil/.github/workflows/publish-v1014-candidate.yml \
+            --source-digest 834e582517fdc7909e32077471791d3f6ce22dcf \
             --source-ref refs/heads/main
       - name: Install pinned local Soyuz dependencies
         run: |
@@ -47,7 +48,7 @@ jobs:
           mv .fixture-soyuz "$RUNNER_TEMP/combined-soyuz"
           cd "$RUNNER_TEMP/combined-soyuz"
           npm ci --no-audit --no-fund
-      - name: Run one bounded hosted synthetic lifecycle
+      - name: Run one bounded hosted synthetic lifecycle with resource preflight
         run: |
           set -euo pipefail
           python3 -B qualification/managed-fleet-combined/run_combined.py --run-hosted \

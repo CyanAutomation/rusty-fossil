@@ -2,6 +2,7 @@
 """Native ARM64 hosted-only combined managed-fleet qualification."""
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -25,8 +26,14 @@ HERE = Path(__file__).resolve().parent
 SOYUZ = "39d6a6b989f686f76efd04e839a1687ad1d4c84a"
 RUNTIME = "cyanautomation/rusty-fossil@sha256:e6d66207473a2e05b5edeb4baa23934100cbd3f7bea08551576f332b14c39929"
 WORKER = "docker.io/cyanautomation/rusty-fossil-pi-worker@sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597"
+RUNTIME_CHILD = "sha256:e7d69210df2b5dd9fff76fea2c08d0fc9a526e274f5bd4864b4c033e1b0b197d"
 WORKER_CHILD = "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45"
 COMMIT = "13af0760607eb9a898ea4951515df3c10b93d138"
+SOURCE_COMMIT = "834e582517fdc7909e32077471791d3f6ce22dcf"
+MIN_RUNNER_CPUS = 4
+MIN_RUNNER_MEMORY_BYTES = 3 * 1024**3
+MIN_RUNNER_FREE_BYTES = 8 * 1024**3
+CONTROLLER_PORT = 39183
 PROMPT = ("Read README.md and use the write tool once to replace its entire contents with exactly: "
           "# Pi fixture\n\nChanged by the real Pi tool call.\n . Do not change any other file.")
 REQUEST = {
@@ -87,10 +94,66 @@ def platform_child(manifest):
     return matches[0]
 
 
+def require_frozen_children(runtime_manifest, worker_manifest):
+    require(platform_child(runtime_manifest) == RUNTIME_CHILD,
+            "unexpected ARM64 runtime manifest")
+    require(platform_child(worker_manifest) == WORKER_CHILD,
+            "unexpected ARM64 worker manifest")
+
+
+def require_runner_resources(*, cpus, memory_bytes, docker_free_bytes, scratch_free_bytes):
+    values = (cpus, memory_bytes, docker_free_bytes, scratch_free_bytes)
+    require(all(type(value) is int and value > 0 for value in values),
+            "runner resource inventory is invalid")
+    require(cpus >= MIN_RUNNER_CPUS, "runner CPU capacity is below the qualification minimum")
+    require(memory_bytes >= MIN_RUNNER_MEMORY_BYTES,
+            "runner memory is below the qualification minimum")
+    require(docker_free_bytes >= MIN_RUNNER_FREE_BYTES,
+            "Docker storage free space is below the qualification minimum")
+    require(scratch_free_bytes >= MIN_RUNNER_FREE_BYTES,
+            "runner scratch free space is below the qualification minimum")
+    return {"cpus": cpus, "memory_bytes": memory_bytes,
+            "docker_free_bytes": docker_free_bytes, "scratch_free_bytes": scratch_free_bytes}
+
+
+def private_network_matches(item, instance_id):
+    labels = item.get("Labels") if isinstance(item, dict) else None
+    return (isinstance(item, dict) and item.get("Driver") == "bridge"
+            and item.get("Internal") is True and item.get("EnableIPv6") is False
+            and isinstance(labels, dict) and labels.get(LABEL) == instance_id
+            and item.get("Containers") == {})
+
+
+def trusted_service_network_matches(item, network, gateway):
+    host = item.get("HostConfig") if isinstance(item, dict) else None
+    settings = item.get("NetworkSettings") if isinstance(item, dict) else None
+    networks = settings.get("Networks") if isinstance(settings, dict) else None
+    return (isinstance(host, dict) and host.get("NetworkMode") == network
+            and host.get("PublishAllPorts") is not True
+            and host.get("ExtraHosts") == ["soyuz-fixture.test:" + gateway]
+            and isinstance(networks, dict) and set(networks) == {network})
+
+
+def published_loopback_port(item, container_port):
+    bindings = item.get("HostConfig", {}).get("PortBindings")
+    expected = str(container_port) + "/tcp"
+    require(isinstance(bindings, dict) and set(bindings) == {expected},
+            "controller readiness port mapping is unexpected")
+    entries = bindings.get(expected)
+    require(isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict)
+            and entries[0].get("HostIp") == "127.0.0.1",
+            "controller readiness port is not loopback-only")
+    port = entries[0].get("HostPort", "")
+    require(isinstance(port, str) and port.isdecimal() and 1 <= int(port) <= 65535,
+            "controller readiness port is invalid")
+    return int(port)
+
+
 def check_replay(events, run_id):
     claims = [e for e in events if e["kind"] == "claim"]
     completions = [e for e in events if e["kind"] == "completed"]
-    require(len(claims) >= 2 and len(completions) >= 2, "missing claim or callback replay")
+    require(len(claims) == 2 and len(completions) == 2,
+            "claim or callback replay count differs")
     require(all(e["run_id"] == run_id for e in events), "unexpected run identity")
     require(len({e["request_id"] for e in claims}) == 1, "claim identity changed")
     require(len({e["request_id"] for e in completions}) == 1, "callback identity changed")
@@ -177,9 +240,9 @@ def wait_for(description, fn, seconds=90):
     raise GateError("timed out waiting for " + description)
 
 
-def free_port():
+def free_port(host="127.0.0.1"):
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
+        sock.bind((host, 0))
         return sock.getsockname()[1]
 
 
@@ -207,7 +270,7 @@ def launch_requires_review(path):
         return False
 
 
-def certs(directory):
+def certs(directory, gateway):
     ca, key, leaf = (directory / n for n in ("ca.pem", "tls.key", "server.pem"))
     ca_key = directory / "ca.key"
     command(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -222,7 +285,8 @@ def certs(directory):
     ext = directory / "tls.ext"
     private_file(ext, "basicConstraints=critical,CA:FALSE\n"
                  "keyUsage=critical,digitalSignature,keyEncipherment\n"
-                 "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                 "extendedKeyUsage=serverAuth\n"
+                 "subjectAltName=DNS:localhost,DNS:soyuz-fixture.test,IP:127.0.0.1,IP:" + gateway + "\n"
                  "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
     command(["openssl", "x509", "-req", "-in", directory / "tls.csr", "-CA", ca,
              "-CAkey", ca_key, "-CAcreateserial", "-out", leaf, "-days", "1",
@@ -243,6 +307,74 @@ def control(origin, ca, token, path, body=None, *, authorized=True):
                                          urllib.request.HTTPSHandler(context=context))
     with opener.open(req, timeout=10) as response:
         return json.load(response)
+
+
+class LoopbackProxy:
+    """Forward localhost-only control traffic to this fixture's private bridge listener."""
+
+    def __init__(self, gateway, target_port):
+        self.gateway = gateway
+        self.target_port = target_port
+        self.stop_event = threading.Event()
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(8)
+        self.listener.settimeout(0.5)
+        self.port = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def _copy(source, destination):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                destination.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                destination.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def _connection(self, client):
+        upstream = None
+        try:
+            client.settimeout(15)
+            upstream = socket.create_connection((self.gateway, self.target_port), timeout=5)
+            upstream.settimeout(15)
+            reverse = threading.Thread(target=self._copy, args=(upstream, client), daemon=True)
+            reverse.start()
+            self._copy(client, upstream)
+            reverse.join(timeout=15)
+        except OSError:
+            pass
+        finally:
+            for connection in (client, upstream):
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except OSError:
+                        pass
+
+    def _serve(self):
+        while not self.stop_event.is_set():
+            try:
+                client, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._connection, args=(client,), daemon=True).start()
+
+    def close(self):
+        self.stop_event.set()
+        self.listener.close()
+        self.thread.join(timeout=2)
 
 
 # Only these fixed labels may be derived from service logs. Never retain a
@@ -319,6 +451,10 @@ class Fixture:
         self.source = source
         self.id = secrets.token_hex(16)
         self.project = "rf-combined-" + self.id
+        self.soyuz_network = self.project + "_soyuz_internal"
+        self.soyuz_network_owned = False
+        self.gateway = None
+        self.proxy = None
         self.names = []
         self.compose_owned = False
         self.services_owned = False
@@ -330,6 +466,11 @@ class Fixture:
                     "CI": "true", "WRANGLER_SEND_METRICS": "false",
                     "CLOUDFLARE_SEND_METRICS": "false", "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_CONFIG_GLOBAL": "/dev/null", "DOCKER_HOST": LOCAL_DOCKER}
+        self.cargo_env = dict(
+            self.env,
+            CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
+            RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+        )
         (scratch / "home").mkdir(mode=0o700)
         self.evidence = {"profile": "hosted-native-arm64", "runtime": RUNTIME, "worker": WORKER,
                          "soyuz_revision": SOYUZ, "production_activation": False}
@@ -344,6 +485,13 @@ class Fixture:
                 "native ARM64 Linux Docker Engine required")
         require(not any("rootless" in str(x) for x in info.get("SecurityOptions", [])),
                 "rootful Docker Engine required")
+        docker_root = Path(info.get("DockerRootDir", ""))
+        require(docker_root.is_dir(), "Docker storage root is unavailable")
+        resources = require_runner_resources(
+            cpus=info.get("NCPU"), memory_bytes=info.get("MemTotal"),
+            docker_free_bytes=shutil.disk_usage(docker_root).free,
+            scratch_free_bytes=shutil.disk_usage(self.tmp).free,
+        )
         require(not docker("ps", "-aq"), "runner contains existing containers")
         networks = set(docker("network", "ls", "--format", "{{.Name}}").splitlines())
         require(networks <= {"bridge", "host", "none"}, "runner contains non-default Docker networks")
@@ -354,19 +502,47 @@ class Fixture:
         require((self.source / "node_modules/.bin/wrangler").is_file(), "locked Wrangler not installed")
         require(int(command(["node", "-p", 'process.versions.node.split(".")[0]']).stdout) >= 26,
                 "Node 26 required")
+        cargo = command(["cargo", "--version"], env=self.cargo_env).stdout.strip()
+        command(["rustc", "--version"], env=self.cargo_env)
         self.evidence["docker_version"] = info.get("ServerVersion")
+        self.evidence["cargo_version"] = cargo
+        self.evidence["runtime_source_commit"] = SOURCE_COMMIT
+        self.evidence["runner_resources"] = resources
+        manifests = {}
+        image_ids = {}
         for image in (RUNTIME, WORKER):
-            child = platform_child(json.loads(docker("manifest", "inspect", image, timeout=180)))
-            if image == WORKER:
-                require(child == WORKER_CHILD, "unexpected ARM64 worker manifest")
+            manifests[image] = json.loads(docker("manifest", "inspect", image, timeout=180))
+            child = platform_child(manifests[image])
             docker("pull", "--platform", "linux/arm64", image, timeout=600)
             inspected = json.loads(docker("image", "inspect", image))[0]
             require(inspected["Os"] == "linux" and inspected["Architecture"] == "arm64",
                     "pulled image is not native ARM64")
+            require(re.fullmatch(r"sha256:[0-9a-f]{64}", inspected.get("Id", "")) is not None,
+                    "pulled image identity is invalid")
+            image_ids[image] = inspected["Id"]
             self.evidence["runtime_child" if image == RUNTIME else "worker_child"] = child
+        require_frozen_children(manifests[RUNTIME], manifests[WORKER])
+        self.runtime_image_id = image_ids[RUNTIME]
+        self.worker_image_id = image_ids[WORKER]
+        self.evidence["runtime_image_id"] = self.runtime_image_id
+        self.evidence["worker_image_id"] = self.worker_image_id
 
     def start_soyuz(self):
-        ca, key, leaf = certs(self.tmp)
+        docker("network", "create", "--driver", "bridge", "--internal",
+               "--label", LABEL + "=" + self.id, self.soyuz_network)
+        self.soyuz_network_owned = True
+        network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
+        require(private_network_matches(network, self.id),
+                "scoped Soyuz fixture network is not private and empty")
+        configs = network.get("IPAM", {}).get("Config", [])
+        gateways = [item.get("Gateway") for item in configs
+                    if isinstance(item, dict) and item.get("Gateway")]
+        require(len(gateways) == 1, "scoped Soyuz fixture gateway is ambiguous")
+        gateway = ipaddress.ip_address(gateways[0])
+        require(gateway.version == 4 and gateway.is_private and not gateway.is_loopback
+                and not gateway.is_link_local, "scoped Soyuz fixture gateway is invalid")
+        self.gateway = str(gateway)
+        ca, key, leaf = certs(self.tmp, self.gateway)
         self.ca = ca
         soyuz = self.tmp / "soyuz"
         command(["git", "clone", "--quiet", "--shared", "--no-checkout", self.source, soyuz])
@@ -380,6 +556,7 @@ class Fixture:
         config["name"] = self.project
         config["main"] = "src/rf-combined.ts"
         config["vars"]["RUN_QUEUE_NAME"] = self.project
+        config["vars"]["RF_FIXTURE_HOSTNAME"] = "soyuz-fixture.test"
         config["vars"]["FLEET_GLOBAL_CONCURRENCY_CAP"] = "1"
         config["d1_databases"][0]["database_name"] = self.project
         config["queues"]["producers"][0]["queue"] = self.project
@@ -391,16 +568,18 @@ class Fixture:
                 env=self.env, cwd=soyuz, timeout=180)
         command([wrangler, "d1", "execute", "DB", "--file", HERE / "fault-state.sql", *common],
                 env=self.env, cwd=soyuz, timeout=180)
-        self.origin = "https://localhost:" + str(free_port())
-        port = self.origin.rsplit(":", 1)[1]
+        self.fixture_port = free_port(self.gateway)
+        self.service_origin = "https://soyuz-fixture.test:" + str(self.fixture_port)
         self.log = open(self.tmp / "wrangler.log", "w", opener=lambda p, f: os.open(p, f, 0o600))
-        self.worker = subprocess.Popen([str(wrangler), "dev", *map(str, common), "--ip", "127.0.0.1",
-                                        "--port", port, "--local-protocol", "https",
+        self.worker = subprocess.Popen([str(wrangler), "dev", *map(str, common), "--ip", self.gateway,
+                                        "--port", str(self.fixture_port), "--local-protocol", "https",
                                         "--https-key-path", str(key), "--https-cert-path", str(leaf),
                                         "--infer-origin-from-routes=false",
                                         "--show-interactive-dev-session=false"],
                                        cwd=soyuz, env=self.env, stdout=self.log, stderr=self.log,
                                        start_new_session=True)
+        self.proxy = LoopbackProxy(self.gateway, self.fixture_port)
+        self.origin = "https://localhost:" + str(self.proxy.port)
         def healthy():
             require(self.worker.poll() is None, "local Soyuz exited")
             try:
@@ -409,9 +588,41 @@ class Fixture:
             except (OSError, urllib.error.URLError):
                 return False
         wait_for("local HTTPS fixture", healthy, 90)
+        self.evidence["fixture_route"] = {
+            "driver": "bridge", "internal": True,
+            "trusted_service_host": "soyuz-fixture.test",
+            "host_control_listener": "loopback_proxy_to_private_gateway",
+            "controller_readiness_binding": "127.0.0.1",
+        }
 
     def api(self, path, body=None, authorized=True):
         return control(self.origin, self.ca, self.control_token, path, body, authorized=authorized)
+
+    def signed_controls(self, mode):
+        identity = self.state / "fleet-identity/lab_arm_1-1.pk8"
+        env = dict(self.cargo_env, RF_FIXTURE_ORIGIN=self.origin,
+                   RF_FIXTURE_CA=str(self.ca), RF_FIXTURE_IDENTITY=str(identity))
+        result = command([
+            "cargo", "run", "--quiet", "--locked", "--manifest-path", ROOT / "Cargo.toml",
+            "-p", "fossil-soyuz", "--example", "combined_claim_controls",
+            "--features", "conformance-test", "--", mode,
+        ], env=env, cwd=ROOT, timeout=600)
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        require(bool(lines), "signed admission control returned no evidence")
+        try:
+            evidence = json.loads(lines[-1])
+        except json.JSONDecodeError as error:
+            raise GateError("signed admission control returned invalid evidence") from error
+        expected = {
+            "pending": {"signed_pending_admission_denied": 1,
+                        "signed_stale_generation_denied": 1},
+            "invalid": {"signed_invalid_claim_denied": 1,
+                        "signed_tampered_claim_denied": 1},
+            "busy": {"signed_busy_slot_denied": 1},
+        }.get(mode)
+        require(expected is not None, "signed admission control mode is invalid")
+        require(evidence == expected, "signed admission control evidence differs")
+        self.evidence.setdefault("signed_admission_controls", {}).update(evidence)
 
     def prepare_broker(self):
         self.state = self.tmp / "state"
@@ -454,7 +665,8 @@ class Fixture:
 
     def base(self, role):
         return ["create", "--name", self.project + "-" + role, "--label", LABEL + "=" + self.id,
-                "--network", "host", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m",
+                "--network", self.soyuz_network, "--add-host", "soyuz-fixture.test:" + self.gateway,
+                "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--user", str(os.getuid()) + ":" + str(os.getgid())]
 
@@ -466,29 +678,35 @@ class Fixture:
         return result
 
     def enroll(self):
-        result = docker("run", "--rm", "--network", "host", "--read-only", "--cap-drop", "ALL",
+        self.services_owned = True
+        result = docker("run", "--rm", "--network", self.soyuz_network,
+                        "--label", LABEL + "=" + self.id,
+                        "--add-host", "soyuz-fixture.test:" + self.gateway,
+                        "--read-only", "--cap-drop", "ALL",
                         "--security-opt", "no-new-privileges", "--user",
                         str(os.getuid()) + ":" + str(os.getgid()),
                         *self.mount(self.state / "fleet-identity"), *self.mount(self.ca, True), RUNTIME,
-                        "enroll", "--origin", self.origin, "--worker-id", "lab_arm_1",
+                        "enroll", "--origin", self.service_origin, "--worker-id", "lab_arm_1",
                         "--directory", self.state / "fleet-identity", "--generation", "1",
                         "--fixture-ca-file", self.ca, timeout=90)
         match = re.search(r"Compare this public key in Soyuz Fleet before approval: ([0-9a-f]{64})", result)
         require(match and "Enrollment state: pending" in result, "enrollment was not pending")
         self.fingerprint = hashlib.sha256(bytes.fromhex(match.group(1))).hexdigest()
+        network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
+        require(private_network_matches(network, self.id),
+                "enrollment left an unexpected fixture network attachment")
 
     def create_services(self):
         identity = self.state / "fleet-identity/lab_arm_1-1.pk8"
         common = {
             "RUSTY_FOSSIL_MANAGED_FLEET_ENABLED": "true",
             "RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE": "true",
-            "SOYUZ_API_ORIGIN": self.origin, "SOYUZ_WORKER_ID": "lab_arm_1",
+            "SOYUZ_API_ORIGIN": self.service_origin, "SOYUZ_WORKER_ID": "lab_arm_1",
             "SOYUZ_FLEET_GENERATION": "1", "SOYUZ_FLEET_IDENTITY_FILE": identity,
             "SOYUZ_FLEET_FIXTURE_CA_FILE": self.ca,
         }
-        port = free_port()
         controller = dict(common, RUSTY_FOSSIL_ENV="production", RUSTY_FOSSIL_QUEUE_INTAKE="paused",
-                          RUSTY_FOSSIL_BIND="127.0.0.1:" + str(port), RUSTY_FOSSIL_STATE_DIR=self.state,
+                          RUSTY_FOSSIL_BIND="0.0.0.0:" + str(CONTROLLER_PORT), RUSTY_FOSSIL_STATE_DIR=self.state,
                           RUSTY_FOSSIL_SUPERVISOR_SOCKET=self.ipc / "supervisor.sock",
                           RUSTY_FOSSIL_SUPERVISOR_IPC_TOKEN_FILE=self.keys / "ipc")
         supervisor = dict(common, FOSSIL_SUPERVISOR_EXECUTION_MODE="synthetic",
@@ -513,12 +731,22 @@ class Fixture:
                 *self.mount(sock), *self.mount(self.workspace), *self.mount(self.repo, True),
                 *self.mount(self.keys / "gateway/ca.pem", True), *self.mount(self.keys / "signing-key", True),
                 *self.mount(self.keys / "auth-token", True)], ["--entrypoint", "/usr/local/bin/fossil-supervisord"]),
-            ("controller", controller, [], []),
+            ("controller", controller, ["--publish", "127.0.0.1::" + str(CONTROLLER_PORT) + "/tcp"], []),
         ):
             name = self.project + "-" + role
             docker(*self.base(role), *shared, *extra, *self.env_args(env), *entry, RUNTIME)
             self.names.append(name)
             docker("start", name)
+            item = json.loads(docker("container", "inspect", name))[0]
+            require(item.get("Image") == self.runtime_image_id,
+                    "trusted service image identity differs from frozen runtime")
+            require(trusted_service_network_matches(item, self.soyuz_network, self.gateway),
+                    "trusted service network attachment or fixture route differs")
+            if role == "controller":
+                port = published_loopback_port(item, CONTROLLER_PORT)
+            else:
+                bindings = item.get("HostConfig", {}).get("PortBindings") or {}
+                require(bindings == {}, "supervisor published an unexpected port")
             if role == "supervisor":
                 wait_for("supervisor IPC socket", lambda: (self.ipc / "supervisor.sock").is_socket(), 60)
         self.controller = self.project + "-controller"
@@ -565,7 +793,6 @@ class Fixture:
                                                "wrong_ca", "wrong_hostname"]
 
     def start_audit(self):
-        image_id = json.loads(docker("image", "inspect", WORKER))[0]["Id"]
         self.audit = {"creates": 0, "starts": 0, "valid": False}
         args = ["docker", "--host", LOCAL_DOCKER, "events", "--since", str(int(time.time()) - 1),
                 "--filter", "type=container", "--filter",
@@ -586,7 +813,7 @@ class Fixture:
                         host = item["HostConfig"]
                         identity = launch_workspace_identity(self.state / "fossil.sqlite3")
                         self.audit["valid"] = (
-                            item["Image"] == image_id
+                            item["Image"] == self.worker_image_id
                             and set(item["NetworkSettings"]["Networks"]) ==
                                 {self.project + "_pi_worker_internal"}
                             and host["ReadonlyRootfs"] is True and host["Privileged"] is False
@@ -606,6 +833,7 @@ class Fixture:
         self.api(action, {"action": "approve", "expectedFingerprint": self.fingerprint,
                           "capacity": 1, "capabilities": ["task:patch"]})
         self.api(action, {"action": "enable", "expectedFingerprint": self.fingerprint})
+        self.signed_controls("invalid")
         self.start_audit()
         submitted = self.api("/__rf/submit", REQUEST)
         run_id = submitted.get("data", {}).get("id", "")
@@ -617,6 +845,7 @@ class Fixture:
             return any(e["kind"] == "claim" for e in events)
         wait_for("committed claim with lost response", held_claim, 240)
         docker("stop", "--time", "20", self.controller, timeout=40)
+        self.signed_controls("busy")
         self.api("/__rf/combined/release", {})
         docker("start", self.controller)
         wait_for("restarted controller readiness", self.ready, 120)
@@ -652,6 +881,8 @@ class Fixture:
                               "lifecycle_events": {k: counts[k] for k in
                                   ("run.claimed", "run.started", "run.completed")},
                               "worker_audit": dict(self.audit), "publications": 0,
+                              "negative_control_attempts": len(self.evidence["negative_controls"])
+                                  + sum(self.evidence["signed_admission_controls"].values()),
                               "controller_restarted": True})
 
     def capture_diagnostics(self):
@@ -761,6 +992,8 @@ class Fixture:
             except subprocess.TimeoutExpired:
                 os.killpg(self.worker.pid, signal.SIGKILL)
                 self.worker.wait()
+        if self.proxy is not None:
+            self.proxy.close()
         if self.log:
             self.log.close()
         if self.compose_owned:
@@ -777,6 +1010,23 @@ class Fixture:
                                    "label=com.docker.compose.project=" + self.project),
                         "owned compose services remain")
             attempt(verify_cleanup)
+        if self.soyuz_network_owned:
+            def remove_private_network():
+                inspected = command(["docker", "--host", LOCAL_DOCKER, "network", "inspect",
+                                     self.soyuz_network], check=False)
+                if inspected.returncode:
+                    return
+                item = json.loads(inspected.stdout)[0]
+                require(item.get("Labels", {}).get(LABEL) == self.id
+                        and item.get("Internal") is True and item.get("Driver") == "bridge"
+                        and item.get("Containers") == {},
+                        "scoped Soyuz network changed or still has attachments")
+                docker("network", "rm", self.soyuz_network)
+            attempt(remove_private_network)
+            def verify_private_network_removed():
+                listed = docker("network", "ls", "-q", "--filter", "label=" + LABEL + "=" + self.id)
+                require(not listed, "scoped Soyuz network remains")
+            attempt(verify_private_network_removed)
         return not failures
 
 
@@ -805,6 +1055,7 @@ def main():
         fixture.prepare_broker()
         stage = "pending enrollment"
         fixture.enroll()
+        fixture.signed_controls("pending")
         stage = "standalone services"
         fixture.create_services()
         stage = "signed lifecycle and replay"

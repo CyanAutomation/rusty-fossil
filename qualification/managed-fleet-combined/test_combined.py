@@ -33,6 +33,93 @@ class GateTests(unittest.TestCase):
             with self.subTest(manifests=manifests), self.assertRaises(combined.GateError):
                 combined.platform_child({"manifests": manifests})
 
+    def test_frozen_runtime_and_worker_arm_children_are_both_checked(self):
+        self.assertEqual(
+            combined.RUNTIME_CHILD,
+            "sha256:e7d69210df2b5dd9fff76fea2c08d0fc9a526e274f5bd4864b4c033e1b0b197d",
+        )
+        self.assertEqual(
+            combined.WORKER_CHILD,
+            "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45",
+        )
+        runtime = {"manifests": [{"platform": {"os": "linux", "architecture": "arm64"},
+                                  "digest": combined.RUNTIME_CHILD}]}
+        worker = {"manifests": [{"platform": {"os": "linux", "architecture": "arm64"},
+                                 "digest": combined.WORKER_CHILD}]}
+        combined.require_frozen_children(runtime, worker)
+        runtime["manifests"][0]["digest"] = "sha256:" + "a" * 64
+        with self.assertRaises(combined.GateError):
+            combined.require_frozen_children(runtime, worker)
+
+    def test_runner_resource_preflight_is_bounded_and_fails_closed(self):
+        evidence = combined.require_runner_resources(
+            cpus=4, memory_bytes=4 * 1024**3,
+            docker_free_bytes=9 * 1024**3, scratch_free_bytes=9 * 1024**3,
+        )
+        self.assertEqual(evidence["cpus"], 4)
+        for values in (
+            dict(cpus=3, memory_bytes=8 * 1024**3,
+                 docker_free_bytes=8 * 1024**3, scratch_free_bytes=8 * 1024**3),
+            dict(cpus=4, memory_bytes=2 * 1024**3,
+                 docker_free_bytes=8 * 1024**3, scratch_free_bytes=8 * 1024**3),
+            dict(cpus=4, memory_bytes=8 * 1024**3,
+                 docker_free_bytes=4 * 1024**3, scratch_free_bytes=8 * 1024**3),
+            dict(cpus=4, memory_bytes=8 * 1024**3,
+                 docker_free_bytes=8 * 1024**3, scratch_free_bytes=7 * 1024**3),
+        ):
+            with self.subTest(values=values), self.assertRaises(combined.GateError):
+                combined.require_runner_resources(**values)
+
+    def test_trusted_service_network_audit_requires_only_scoped_internal_route(self):
+        gateway = "172.29.0.1"
+        network = "rf-combined-synthetic_soyuz_internal"
+        item = {
+            "HostConfig": {
+                "NetworkMode": network,
+                "ExtraHosts": ["soyuz-fixture.test:" + gateway],
+                "PortBindings": {},
+            },
+            "NetworkSettings": {"Networks": {network: {"IPAddress": "172.29.0.2"}}},
+        }
+        self.assertTrue(combined.trusted_service_network_matches(item, network, gateway))
+        for bad in (
+            {**item, "HostConfig": {**item["HostConfig"], "NetworkMode": "host"}},
+            {**item, "HostConfig": {**item["HostConfig"], "ExtraHosts": ["soyuz-fixture.test:172.29.0.3"]}},
+            {**item, "NetworkSettings": {"Networks": {network: {}, "bridge": {}}}},
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(combined.trusted_service_network_matches(bad, network, gateway))
+        self.assertTrue(combined.private_network_matches({
+            "Driver": "bridge", "Internal": True, "EnableIPv6": False,
+            "Labels": {combined.LABEL: "a" * 32}, "Containers": {},
+        }, "a" * 32))
+        self.assertFalse(combined.private_network_matches({
+            "Driver": "bridge", "Internal": True, "EnableIPv6": True,
+            "Labels": {combined.LABEL: "a" * 32}, "Containers": {},
+        }, "a" * 32))
+
+    def test_controller_readiness_port_must_be_loopback_only(self):
+        item = {"HostConfig": {"PortBindings": {
+            "39183/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49152"}],
+        }}}
+        self.assertEqual(combined.published_loopback_port(item, 39183), 49152)
+        item["HostConfig"]["PortBindings"]["39183/tcp"][0]["HostIp"] = "0.0.0.0"
+        with self.assertRaises(combined.GateError):
+            combined.published_loopback_port(item, 39183)
+
+    def test_workflow_pins_exact_attested_source_and_calls_signed_controls(self):
+        root = HERE.parents[1]
+        workflow = (root / ".github/workflows/managed-fleet-combined.yml").read_text()
+        harness = (HERE / "run_combined.py").read_text()
+        self.assertIn("--source-digest 834e582517fdc7909e32077471791d3f6ce22dcf", workflow)
+        self.assertIn("resource preflight", workflow.lower())
+        self.assertIn('"signed_pending_admission_denied"', harness)
+        self.assertIn('"signed_stale_generation_denied"', harness)
+        self.assertIn('"signed_invalid_claim_denied"', harness)
+        self.assertIn('"signed_tampered_claim_denied"', harness)
+        self.assertIn('"signed_busy_slot_denied"', harness)
+        self.assertNotIn('"--network", "host"', harness)
+
     def test_replays_preserve_both_identities(self):
         events = [{"kind": kind, "request_id": identity, "run_id": "run"}
                   for kind, identity in (("claim", "a"), ("claim", "a"),
@@ -42,6 +129,8 @@ class GateTests(unittest.TestCase):
                     events[:-1] + [dict(events[-1], run_id="other")]):
             with self.assertRaises(combined.GateError):
                 combined.check_replay(bad, "run")
+        with self.assertRaises(combined.GateError):
+            combined.check_replay(events + [events[0]], "run")
 
     def test_unique_launch_and_released_slot_required(self):
         with tempfile.TemporaryDirectory() as directory:

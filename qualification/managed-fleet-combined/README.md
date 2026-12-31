@@ -1,111 +1,147 @@
 # Combined managed-fleet qualification
 
-This gate exercises the released standalone controller and supervisor together
-with the real pinned Pi worker and a local, synthetic Soyuz implementation.
-It is a GitHub-hosted native ARM64 test only. It does not qualify a physical
-host, activate a deployment, publish an image, or use a live Queue, inference
-provider, publication service or enrollment.
+This hosted-only gate runs the frozen v1.0.14 controller and standalone
+supervisor, then launches the exact pinned Pi worker against one local
+README-only synthetic task. It is not physical-host evidence and does not
+activate a deployment, publish an image, use a live Queue, call real inference,
+or publish a result.
 
-## Hosted evidence
+## Hosted evidence and pins
 
 The [workflow](../../.github/workflows/managed-fleet-combined.yml) verifies the
-runtime index's GitHub attestation from the v1.0.14 publisher, then runs one
-bounded lifecycle on a GitHub-hosted ARM64 Linux runner. The runner must have a
-local rootful Unix Docker socket, no existing containers, and only default
-networks. The script rejects custom Docker endpoints and self-hosted runners.
-The runtime and worker index pins are fixed in the script. The worker's ARM64
-child must match the release contract. The runtime's ARM64 child is resolved
-from its attested index and recorded.
+runtime index attestation from source commit
+`834e582517fdc7909e32077471791d3f6ce22dcf` and the v1.0.14 publisher workflow.
+The test then compares both native ARM64 children to the frozen release pins:
 
-The pinned Soyuz source runs in a disposable local Wrangler instance with
-local D1 and Queue storage. HTTPS uses a fresh, strictly verified local CA.
-No CA is installed in the host or worker trust store. Only the synthetic
-controller and supervisor receive the CA and generation-1 identity. The
-controller's legacy Queue intake stays paused. A single approved node has
-capacity one and the local global cap is one.
+| Image | Frozen OCI index | ARM64 child checked by this gate |
+| --- | --- | --- |
+| Runtime | `sha256:e6d66207473a2e05b5edeb4baa23934100cbd3f7bea08551576f332b14c39929` | `sha256:e7d69210df2b5dd9fff76fea2c08d0fc9a526e274f5bd4864b4c033e1b0b197d` |
+| Pi worker | `sha256:a6c3dac7394760453107a2eb8a139248239849509031599fc57035a7a1d8b597` | `sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45` |
 
-The fixture submits exactly one fixed README patch with `PublishMode::None`.
-The signed handler commits the claim and the fixture withholds its response.
-The controller is stopped and restarted on the same SQLite state, then the
-claim response is released. The first successful completion response is also
-withheld to exercise the trusted callback outbox. The gate requires the same
-logical claim and completion identifiers on replay, one claimed/started/completed
-event, one worker create/start, an exact worker-only network attachment and
-restricted container policy, successful Pi validation, zero publication
-records, a delivered callback and a released local slot. It also checks
-unauthorized fixture controls, unsigned heartbeat, wrong CA and wrong hostname.
-A failure stops the gate without a second run.
+Combined execution runs only on a GitHub-hosted native ARM64 runner, matching
+the Pi architecture. This gate does not execute a combined AMD64 lifecycle.
+The runtime index is attested; no image is rebuilt or retagged by this test.
 
-The redacted JSON and SHA-256 are retained as a workflow artifact for 14 days.
-They contain no private keys, tokens, prompts, raw request bodies or logs.
-Cleanup checks ownership before removing only the unique service containers,
-worker, Compose project, locally built image tags and temporary files.
-It leaves pulled release images and unrelated resources alone. If cleanup
-fails, the gate fails and keeps the restricted temporary directory for
-inspection on the hosted runner. No Docker prune or host-wide configuration
-changes are used.
+The runner must be rootful Linux ARM64 with a local Unix Docker socket, no
+existing containers, and only default networks before the gate creates its
+scoped resources. Resource preflight requires at least 4 CPUs, 3 GiB of
+reported memory, and 8 GiB free at both the Docker storage root and the
+temporary workspace. The evidence records those values. If a check is missing
+or below its threshold, the test stops before creating its fixture network.
 
-Offline tests require only Python:
+## Private fixture route
 
-    python3 -B -m unittest discover -s qualification/managed-fleet-combined -p 'test_*.py' -v
+The test creates one uniquely labeled Docker bridge with `--internal` and
+IPv6 disabled. The
+released runtime containers and the enrollment container attach only to that
+bridge. They resolve `soyuz-fixture.test` to that bridge's gateway and trust
+only the fresh local fixture CA. Wrangler listens on the gateway address, not
+on a host-wide interface. Host-side controls use a loopback-only TCP forwarder
+whose destination is fixed to that gateway and fixture port. The controller's
+readiness endpoint is published only on `127.0.0.1`; the supervisor publishes
+no ports. The worker remains attached only to the existing `pi_worker_internal`
+network, with the exact five audited mounts and existing capability, identity,
+resource, and read-only constraints. No route, host firewall, daemon setting,
+or host networking mode is changed.
 
-The hosted entry point requires an explicit `--run-hosted` and is intentionally
-unavailable on physical Agentlab and Rurilab. Review the successful workflow
-run and its redacted artifact before using it as combined entry-point evidence.
-A local HTTPS smoke or offline test is insufficient.
+The gate audits each trusted container's exact network, fixture host mapping,
+and port bindings. It verifies the private network label and `Internal` flag,
+then removes that network only after its owned services have exited. The
+network and container cleanup checks fail closed if ownership or attachment
+differs.
 
-## Proposed Agentlab window
+## Lifecycle and controls
 
-This is a review plan. No physical execution configuration, worker launch,
-rollback or fixture cleanup is authorized by the hosted workflow or this PR.
+The pinned Soyuz source runs in local Wrangler with local D1 and Queue storage.
+One synthetic node is enrolled, approved for one slot, and enabled. Before
+approval, actual signed claim requests must prove that pending admission is
+denied and generation 2 is rejected as stale. After approval, an actual signed
+claim with an invalid schema must be rejected. The lifecycle then submits one
+fixed README task with `PublishMode::None`. The signed claim commits while the
+fixture withholds its response. The controller is stopped and restarted on the
+same SQLite state; claim and completion retries must each preserve one logical
+request ID and occur exactly twice. The first successful completion response
+is withheld to exercise the durable callback outbox.
 
-1. Review the exact PR head, successful native ARM64 run, attestation and
-   redacted evidence. Confirm the v1.0.14 runtime index and worker index and
-   child against the signed release. Record the review and approve one
-   explicit UTC start and stop time, a single run, and scoped rollback.
-2. Immediately before the window, recheck `rf-fleet-v1013-agentlab`,
-   `lab_arm_1`, the original
-   `$HOME/.local/share/rusty-fossil-v1.0.13-agentlab` state directory,
-   loopback port 18081, the local rootful Docker socket and the six retained
-   volumes. Verify the controller is healthy, legacy intake paused, supervisor
-   execution disabled, and there are no assigned or active jobs or workers.
-   Verify the private `soyuz-fixture.test:8443` route, strict CA/leaf validity,
-   generation-1 node state and credential validity. Stop on stale trust,
-   expired enrollment or any mismatch. Obtain separate scoped renewal approval
-   if needed.
-3. Review the rendered configuration and exact run-scoped repository,
-   workspace, broker, network and credential paths before approving the window.
-   The proposed configuration uses the runtime and worker index pins in
-   `run_combined.py`, `RUSTY_FOSSIL_QUEUE_INTAKE=paused`,
-   `RUSTY_FOSSIL_MANAGED_FLEET_SYNTHETIC_FIXTURE=true`,
-   `FOSSIL_SUPERVISOR_EXECUTION_MODE=synthetic` and
-   `FOSSIL_SUPERVISOR_SCENARIO=success`. Both trusted processes use
-   `https://soyuz-fixture.test:8443`, generation 1 and the scoped CA.
-   Use the fixed request in `run_combined.py` and the pinned local source
-   commit `13af0760607eb9a898ea4951515df3c10b93d138`. The proposed worker
-   limit is 500 mCPU, 256 MiB, 32 PIDs, 16 MiB temporary storage, 300 seconds
-   and 64 KiB output. The operator must supply the exact reviewed paths,
-   private network and UTC window before any physical configuration.
-   Keep publication off, one slot, the pinned worker, the fixed local README
-   task and the internal mock inference endpoint.
-   Keep publication off, one slot, the pinned worker, the fixed local README
-   task and the internal mock inference endpoint. Verify no production origin,
-   credential, Queue transport or publication path is present. Start only the
-   approved synthetic supervisor and the one signed fixture assignment after
-   those checks. Never enable production intake.
-4. Require one worker launch, one trusted completion callback, released slot,
-   exact README validation and no publication. Use only the approved fault and
-   restart sequence if explicitly included in the window. Stop on the first
-   unexpected response and preserve redacted evidence outside temporary paths.
-5. Return the supervisor to disabled and the controller to paused, preserving
-   state and the existing identity. Verify health, no active workers or jobs,
-   zero capacity as required by the paused configuration, unchanged retained
-   volumes and absence of run-owned resources. Pausing a Soyuz node retains
-   its configured capacity. Review and approve a supported fixture-only
-   procedure to restore capacity zero before starting. Do not revoke the
-   identity or edit database state as a shortcut. Remove only the individually
-   approved run-owned resources. Keep the private Soyuz fixture and existing
-   state unless separate cleanup is approved.
+While the first claim occupies the only slot and the controller is stopped for
+the replay boundary, a fresh signed claim must receive `204 No Content`. It
+creates no second task or worker launch.
 
-No Rurilab changes, production activation, live inference, live Queue access,
-publication, host-wide networking changes or pruning are part of this plan.
+The gate requires one worker create and start, one claimed/started/completed
+event, the exact worker image ID and security policy, successful local README
+validation, zero publication records, one delivered completion, and a released
+slot. It also checks unauthorized fixture controls, unsigned heartbeat, wrong
+CA, wrong TLS hostname, pending and stale signed claims, an invalid signed
+claim, a tampered signed claim, and a claim rejected while the slot is
+occupied. Any missing evidence, unexpected duplicate, route
+mismatch, extra mount, unexpected image, or cleanup failure fails the gate.
+
+The workflow retains bounded redacted JSON evidence and its SHA-256 for 14
+days. It does not retain raw credentials, keys, request bodies, prompts, or
+service logs. Cleanup removes only labeled fixture containers, the worker,
+scoped Compose resources, temporary fixture images, the private bridge, and
+temporary files. Pulled release images and unrelated resources are left alone.
+
+Offline entry-point tests:
+
+```sh
+python3 -B -m unittest discover -s qualification/managed-fleet-combined -p 'test_*.py' -v
+```
+
+The hosted lifecycle requires `--run-hosted` and rejects non-hosted and
+non-native runners. Offline tests and local HTTPS checks do not establish the
+combined release behavior. Review the exact-head hosted ARM64 run and its
+redacted artifact.
+
+## Future Agentlab execution overlay
+
+This is a bounded plan for a separate review. This PR performs no physical
+configuration, worker launch, enrollment renewal, fixture cleanup, or rollback
+on Agentlab. A successful hosted ARM64 result is required but does not approve
+the physical task. The operator must provide the exact reviewed and approved
+merged `main` SHA; do not infer a candidate SHA from a branch head or use a
+floating `HEAD`.
+
+Before any separate approval, review the final exact-head CI, attestation,
+frozen ARM64 runtime and worker children, and redacted combined evidence. Then
+recheck Agentlab's architecture and daemon, UTC clock, paused controller,
+disabled supervisor, queue intake, capacity, active assignments, workers,
+ports, network, state path, six retained volumes, disk headroom, and exact
+run-owned resource labels. Recheck the enrolled node generation, certificate
+chain and hostname, CA and identity file permissions, and every credential and
+certificate expiry. If any value is stale, expired, or different, stop. There
+is no automatic renewal; renewal needs its own explicit approval.
+
+Use only the existing explicitly scoped private route to
+`soyuz-fixture.test:8443`. Confirm the route terminates at the approved local
+fixture over its private interface, has no public or host-network fallback,
+and presents a currently valid certificate for the exact hostname under the
+scoped CA. If the route or trust chain cannot be proven, stop without
+configuration changes. Do not add a host route, firewall exception, global
+listener, or daemon networking change as part of this plan.
+
+The proposed overlay remains paused and synthetic: legacy Queue intake paused,
+supervisor execution disabled until the approved start, one slot, one fixed
+README-only request, `PublishMode::None`, the frozen runtime and worker pins,
+the internal mock inference endpoint, and no production origin, credential,
+Queue, inference, or publication path. Confirm the exact rendered paths,
+worker network, mounts, resource limits, certificate route, and fresh
+enrollment lifetime before the operator authorizes one bounded UTC window and
+one run. No second run or renewal is implied.
+
+During that separately approved window, require the single worker launch, the
+signed assignment and completion replay across the reviewed restart boundary,
+exact README validation, one completion callback, zero publications, and a
+released slot. Stop on the first unexpected status, identity, trace, network,
+image, or resource value. Preserve only allowlisted redacted evidence. For
+rollback, disable supervisor execution and keep Queue intake paused; confirm
+no active run, no assignment or callback pending, no worker, the expected slot
+state, unchanged retained volumes, and absence of run-owned resources. Keep
+the existing identity and state. Remove only individually reviewed run-owned
+resources; do not revoke, edit database rows, prune, or clean the existing
+fixture as a shortcut.
+
+Operator approval of this overlay and the exact execution window remains a
+separate gate after hosted evidence review. No Rurilab changes, production
+activation, real inference, live Queue access, publication, or physical host
+operation is included here.

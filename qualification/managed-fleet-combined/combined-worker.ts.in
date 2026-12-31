@@ -2,7 +2,7 @@
 import fixture from "./rf-loopback-fixture";
 import type { Env } from "./env";
 
-type CombinedEnv = Env & { RF_FIXTURE_CONTROL: string };
+type CombinedEnv = Env & { RF_FIXTURE_CONTROL: string; RF_FIXTURE_HOSTNAME: string };
 
 function unavailable() {
   return Response.json({ error: { code: "FIXTURE_RESPONSE_LOST" } }, { status: 503 });
@@ -12,7 +12,7 @@ export default {
   async fetch(request: Request, env: CombinedEnv, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (env.SOYUZ_ENVIRONMENT !== "development"
-      || !["localhost", "127.0.0.1"].includes(url.hostname)) {
+      || !["localhost", "127.0.0.1", env.RF_FIXTURE_HOSTNAME].includes(url.hostname)) {
       return new Response(null, { status: 403 });
     }
     if (url.pathname.startsWith("/__rf/combined/")) {
@@ -58,7 +58,10 @@ export default {
       : null;
     // Forward to the real signed handler first. Faults only follow a successful
     // authenticated commit, and never turn an invalid request into a success.
-    const response = await fixture.fetch(request, env, context);
+    const fixtureRequest = url.pathname.startsWith("/__rf/") && url.hostname !== "localhost"
+      ? new Request(new URL(url.pathname + url.search, "https://localhost"), request)
+      : request;
+    const response = await fixture.fetch(fixtureRequest, env, context);
     if (!response.ok || !body) return response;
     if (claim && typeof body.requestId === "string") {
       const result = await response.clone().json().catch(() => null) as
