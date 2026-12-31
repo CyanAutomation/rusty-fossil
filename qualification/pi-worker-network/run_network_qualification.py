@@ -636,7 +636,7 @@ def _start_worker_probe(
         "dns_servers": host_config.get("Dns") or [],
         "network_mode": list(inspect.get("NetworkSettings", {}).get("Networks", {}).keys()),
     }
-    waited = docker(["wait", container_id], env=env, timeout=8)
+    waited = docker(["wait", container_id], env=env, timeout=PROBE_TIMEOUT_SECONDS)
     if waited.stdout.strip() != "0":
         raise RuntimeError(f"worker probe container exited with status {waited.stdout.strip()!r}")
     docker(["rm", container_id], env=env, timeout=8)

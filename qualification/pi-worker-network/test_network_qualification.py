@@ -856,6 +856,49 @@ class NetworkEvidenceTests(unittest.TestCase):
         self.assertIn("--ipv4-only", probe)
         self.assertNotIn("--host-ipv6", probe)
 
+    def test_ipv4_only_probe_wait_timeout_covers_the_observation_hold(self):
+        env = {"RF_PROFILE": "native-isolated", "RF_IPV4_ONLY": "1", "RF_WORKER_NETWORK": "rf_worker_net"}
+        calls = []
+
+        def fake_docker(args, *, env, timeout=runner.COMMAND_TIMEOUT_SECONDS, check=True):
+            calls.append((args, timeout))
+            if args[:2] == ["network", "inspect"]:
+                output = json.dumps([{
+                    "Id": "worker-network-id", "Name": "rf_worker_net", "Driver": "bridge",
+                    "Internal": True, "EnableIPv6": False,
+                    "Options": {
+                        "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+                        "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
+                    },
+                    "IPAM": {"Config": [{"Subnet": "172.30.0.0/24"}]},
+                    "Containers": {},
+                }])
+            elif args[0] == "inspect":
+                output = json.dumps([{
+                    "HostConfig": {}, "Config": {}, "Mounts": [],
+                    "NetworkSettings": {"Networks": {"rf_worker_net": {}}},
+                }])
+            elif args[0] == "wait":
+                output = "0\n"
+            else:
+                output = ""
+            return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+
+        with patch.object(runner, "run", return_value=subprocess.CompletedProcess([], 0, stdout="probe-id\n")), \
+             patch.object(runner, "docker", side_effect=fake_docker), \
+             patch.object(runner, "_json_from_docker_logs", return_value={"probes": {}}), \
+             patch.object(runner, "_normalize_network_members", return_value=["probe"]), \
+             patch.object(runner, "_container_running", side_effect=[True, True]), \
+             patch.object(runner, "_host_interfaces", return_value={"interfaces": []}):
+            runner._start_worker_probe("rf-netqual-123456789abc", env, {
+                "ipv4_only": True, "provider": "172.30.0.2", "host_ipv4": "172.17.0.1",
+                "host_ipv4_port": "31000", "host_ipv6_port": "41000", "lan": "172.31.0.2",
+                "other": "172.32.0.2", "egress": "172.33.0.2", "dns": "198.18.0.53",
+            })
+
+        wait_timeouts = [timeout for args, timeout in calls if args[0] == "wait"]
+        self.assertEqual(wait_timeouts, [runner.PROBE_TIMEOUT_SECONDS])
+
     def test_worker_bridge_comparator_must_reach_each_target_in_every_window(self):
         comparator = {
             "address": "fe80::a",
