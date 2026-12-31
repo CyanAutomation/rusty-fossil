@@ -82,8 +82,15 @@ def compose(project: str, env: dict[str, str], args: list[str], *, timeout: int 
     return run([*compose_prefix(project, env), *args], env=env, timeout=timeout, check=check)
 
 
-def command_json(command: list[str], *, env: dict[str, str], timeout: int = COMMAND_TIMEOUT_SECONDS,
-                 check: bool = True) -> tuple[dict[str, Any], int, str]:
+def command_json(
+    command: list[str],
+    *,
+    env: dict[str, str],
+    timeout: int = COMMAND_TIMEOUT_SECONDS,
+    check: bool = True,
+    allow_json_lines: bool = True,
+    description: str = "JSON command",
+) -> tuple[dict[str, Any], int, str]:
     result = run(command, env=env, timeout=timeout, check=False)
     if check and result.returncode != 0:
         diagnostic = result.stderr
@@ -94,17 +101,55 @@ def command_json(command: list[str], *, env: dict[str, str], timeout: int = COMM
         for value in sorted(sensitive, key=len, reverse=True):
             diagnostic = diagnostic.replace(value, "[redacted]")
         raise RuntimeError(
-            f"JSON command failed ({result.returncode}): {' '.join(command[:4])}; "
+            f"{description} failed ({result.returncode}): {' '.join(command[:4])}; "
             f"stderr={diagnostic[-1200:]}"
         )
-    for line in reversed(result.stdout.splitlines()):
+
+    try:
+        document = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        document = None
+        complete_document = False
+    else:
+        complete_document = True
+
+    if complete_document:
+        if not isinstance(document, dict):
+            raise RuntimeError(f"{description} emitted non-object JSON")
+        return document, result.returncode, result.stdout
+
+    if not allow_json_lines:
+        raise RuntimeError(f"{description} did not emit a complete JSON document")
+
+    records: list[tuple[int, Any]] = []
+    malformed_json_lines = False
+    lines = result.stdout.splitlines()
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
+            # Plain progress and diagnostic lines may precede a command's
+            # single JSON record. A JSON-shaped line that does not parse is a
+            # partial or malformed record, so it must invalidate the output.
+            if line.lstrip().startswith(("{", "[")):
+                malformed_json_lines = True
             continue
-        if isinstance(value, dict):
-            return value, result.returncode, result.stdout
-    raise RuntimeError(f"command did not emit a JSON object: {' '.join(command[:4])}")
+        records.append((index, value))
+
+    if malformed_json_lines:
+        raise RuntimeError(f"{description} emitted malformed or partial JSON")
+    if len(records) > 1:
+        raise RuntimeError(f"{description} emitted ambiguous JSON records")
+    if records and not isinstance(records[0][1], dict):
+        raise RuntimeError(f"{description} emitted non-object JSON")
+    if records:
+        record_index, record = records[0]
+        if any(line.strip() for line in lines[record_index + 1:]):
+            raise RuntimeError(f"{description} emitted trailing output after its JSON record")
+        return record, result.returncode, result.stdout
+    raise RuntimeError(f"{description} did not emit a JSON object: {' '.join(command[:4])}")
 
 
 def physical_socket_errors(docker_host: str = "unix:///var/run/docker.sock") -> list[str]:
@@ -908,7 +953,11 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         compose_config: dict[str, Any] = {}
         if ipv4_only:
             rendered, _status, _output = command_json(
-                [*compose_prefix(project, env), "config", "--format", "json"], env=env, timeout=10
+                [*compose_prefix(project, env), "config", "--format", "json"],
+                env=env,
+                timeout=10,
+                allow_json_lines=False,
+                description="rendered IPv4-only Compose config",
             )
             networks = rendered.get("networks") if isinstance(rendered, dict) else None
             compose_config = networks.get("worker_net") if isinstance(networks, dict) else {}

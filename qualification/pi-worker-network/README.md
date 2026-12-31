@@ -241,25 +241,36 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
   --output /tmp/pi-worker-physical-evidence.json
 ```
 
-### Agentlab ARM64 Pi procedure for a later approved IPv4-only run
+### Agentlab ARM64 Pi procedure (separate operator approval required)
 
-This is a reviewed procedure for a future, separately authorized physical run;
-it is not evidence that Agentlab was qualified. Reserve the physical Debian 13
-ARM64 Pi exclusively for the entire run and ensure no other operator or service
-can use its Docker daemon. Do not use a VM, QEMU, DIND, a remote Docker host, or
-the normal shared daemon. Do not change the installed Docker service, host
-firewall, or global IPv6 settings.
+The parser correction is pinned to source commit
+`955ae64088d4fce9ba8d5e967a68431fbe6a1255`, based on reviewed main commit
+`846894745ae682b707cff2035d66e07a96ebfcaa`. Stage that exact source commit on
+Agentlab and verify `git rev-parse HEAD` before using this procedure. The prior
+Agentlab attempt exited 2 before worker probes: 0/7 probes, 0/8 controls, IPv6
+unverified. Cleanup removed only its project resources and image, removed its
+temporary Compose config, preserved all six retained volumes, and performed no
+activation. That result remains an infrastructure `NO-GO`.
+
+This procedure is not authorization to use the physical host. Before invoking
+the harness, the Agentlab owner/operator must separately approve exclusive
+reservation of the Pi and the live Docker qualification run. If that approval
+is absent, stop after source and package verification. Do not use a VM, QEMU,
+DIND, a remote Docker host, or the normal shared daemon. Do not change the
+installed Docker service, host firewall, or global IPv6 settings.
 
 Before the run, record `uname -m`, `/etc/os-release`, Docker's server version,
 Compose's version, and exact package provenance. The required pair is Engine
 29.9.2 and Compose 2.40.3. Use the separately staged, checksum-verified Compose
 plugin through a temporary isolated `DOCKER_CONFIG` directory; do not install
-or replace it in the normal Docker configuration. Set `DOCKER_CONTEXT` unset
-and use the local system Unix socket. The harness preflight must report an idle
-daemon with only built-in `bridge`, `host`, and `none` networks; it refuses all
-existing containers, including stopped ones. If any are present, stop and
-resolve the ownership/reservation issue before running. Do not remove unrelated
-resources to make preflight pass.
+or replace it in the normal Docker configuration. Verify the staged ARM64
+Compose 2.40.3 plugin against SHA-256
+`d26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137`. Set
+`DOCKER_CONTEXT` unset and use the local system Unix socket. The harness
+preflight must report an idle daemon with only built-in `bridge`, `host`, and
+`none` networks; it refuses all existing containers, including stopped ones.
+If any are present, stop and resolve the ownership/reservation issue before
+running. Do not remove unrelated resources to make preflight pass.
 
 Replace the two package provenance strings below with exact locally observed
 package IDs, or `not-applicable` only when the corresponding component is an
@@ -276,7 +287,7 @@ export RF_NETQUAL_CONFIG="$(mktemp -d /tmp/rf-netqual-compose-config.XXXXXX)"
 trap 'rm -rf "$RF_NETQUAL_CONFIG"' EXIT
 mkdir -p "$RF_NETQUAL_CONFIG/cli-plugins"
 COMPOSE_PLUGIN_SOURCE='/path/to/checksum-verified/docker-compose'
-COMPOSE_PLUGIN_SHA256='replace-with-the-recorded-64-character-sha256'
+COMPOSE_PLUGIN_SHA256='d26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137'
 printf '%s  %s\n' "$COMPOSE_PLUGIN_SHA256" "$COMPOSE_PLUGIN_SOURCE" | sha256sum --check -
 install -m 0755 "$COMPOSE_PLUGIN_SOURCE" "$RF_NETQUAL_CONFIG/cli-plugins/docker-compose"
 printf '%s  %s\n' "$COMPOSE_PLUGIN_SHA256" "$RF_NETQUAL_CONFIG/cli-plugins/docker-compose" | sha256sum --check -
@@ -291,9 +302,9 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
   --docker-host "$DOCKER_HOST" \
   --expected-engine-version 29.9.2 \
   --expected-compose-version 2.40.3 \
-  --engine-origin 'Agentlab Debian 13 ARM64 physical Pi; record exact Engine provenance' \
-  --engine-package-id 'replace with exact observed package ID or not-applicable' \
-  --compose-package-id 'replace with exact observed package ID or not-applicable' \
+  --engine-origin 'Agentlab Debian 13 ARM64 docker-ce package' \
+  --engine-package-id 'docker-ce=5:29.9.2-1~debian.13~trixie' \
+  --compose-package-id 'not-applicable' \
   --arch arm64 \
   --dedicated-physical-host \
   --startup-timeout-seconds 30 \
