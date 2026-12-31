@@ -111,6 +111,8 @@ class GateTests(unittest.TestCase):
         root = HERE.parents[1]
         workflow = (root / ".github/workflows/managed-fleet-combined.yml").read_text()
         harness = (HERE / "run_combined.py").read_text()
+        signed_helper_path = HERE.parents[1] / "crates/fossil-soyuz/examples/combined_claim_controls.rs"
+        signed_helper = signed_helper_path.read_text()
         self.assertIn("--source-digest 834e582517fdc7909e32077471791d3f6ce22dcf", workflow)
         self.assertIn("resource preflight", workflow.lower())
         self.assertIn('"signed_pending_admission_denied"', harness)
@@ -118,6 +120,8 @@ class GateTests(unittest.TestCase):
         self.assertIn('"signed_invalid_claim_denied"', harness)
         self.assertIn('"signed_tampered_claim_denied"', harness)
         self.assertIn('"signed_busy_slot_denied"', harness)
+        self.assertIn("pending != StatusCode::UNAUTHORIZED", signed_helper)
+        self.assertIn("stale != StatusCode::UNAUTHORIZED", signed_helper)
         self.assertNotIn('"--network", "host"', harness)
 
     def test_replays_preserve_both_identities(self):

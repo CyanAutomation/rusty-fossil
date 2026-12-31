@@ -55,9 +55,10 @@ differs.
 The pinned Soyuz source runs in local Wrangler with local D1 and Queue storage.
 One synthetic node is enrolled, approved for one slot, and enabled. Before
 approval, actual signed claim requests must prove that pending admission is
-denied and generation 2 is rejected as stale. After approval, an actual signed
-claim with an invalid schema must be rejected. The lifecycle then submits one
-fixed README task with `PublishMode::None`. The signed claim commits while the
+rejected with 401 and generation 2 is rejected as stale with 401. After
+approval, an actual signed claim with an invalid schema must be rejected. The
+lifecycle then submits one fixed README task with `PublishMode::None`. The
+signed claim commits while the
 fixture withholds its response. The controller is stopped and restarted on the
 same SQLite state; claim and completion retries must each preserve one logical
 request ID and occur exactly twice. The first successful completion response

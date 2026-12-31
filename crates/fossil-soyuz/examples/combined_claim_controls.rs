@@ -78,7 +78,7 @@ async fn main() -> Result<()> {
         "pending" => {
             let pending = signed_status(&client, &origin, &identity_path, 1, 1, false).await?;
             let stale = signed_status(&client, &origin, &identity_path, 2, 1, false).await?;
-            if pending != StatusCode::FORBIDDEN || stale != StatusCode::UNAUTHORIZED {
+            if pending != StatusCode::UNAUTHORIZED || stale != StatusCode::UNAUTHORIZED {
                 return Err(format!(
                     "signed admission controls returned unexpected statuses: pending={pending}, stale={stale}"
                 )
