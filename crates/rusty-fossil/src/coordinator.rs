@@ -2251,8 +2251,8 @@ mod tests {
     };
     use fossil_soyuz::{SoyuzClient, SoyuzClientConfig};
     use secrecy::SecretString;
-    use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex, OnceLock};
     use tempfile::tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;

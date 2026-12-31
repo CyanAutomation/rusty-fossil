@@ -11,9 +11,7 @@ use bollard::{API_DEFAULT_VERSION, Docker};
 use fossil_core::contract::SoyuzRunStatus;
 use fossil_core::ids::{ClaimCallbackId, EventId, QueueLeaseId, QueueMessageId, RunId, WorkerId};
 use fossil_core::lifecycle::LocalLifecycleState;
-use fossil_core::queue::{
-    CloudflareQueueMessage, PublishMode, SoyuzRunRequest,
-};
+use fossil_core::queue::{CloudflareQueueMessage, PublishMode, SoyuzRunRequest};
 use fossil_gateway::GatewayTokenSigner;
 use fossil_queue::QueueDisposition;
 use fossil_soyuz::{

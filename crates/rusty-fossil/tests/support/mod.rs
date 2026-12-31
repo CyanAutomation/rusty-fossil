@@ -34,9 +34,8 @@ pub fn fresh_queue_message() -> CloudflareQueueMessage {
     });
     envelope.created_at = created_at.clone();
     message.timestamp_ms = Some(*timestamp_ms);
-    message.body = base64::engine::general_purpose::STANDARD.encode(
-        serde_json::to_vec(&envelope).expect("queue envelope serializes"),
-    );
+    message.body = base64::engine::general_purpose::STANDARD
+        .encode(serde_json::to_vec(&envelope).expect("queue envelope serializes"));
     message
 }
 
