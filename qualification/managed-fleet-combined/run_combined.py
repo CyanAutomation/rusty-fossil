@@ -134,54 +134,39 @@ def trusted_service_network_matches(item, network, gateway):
             and isinstance(networks, dict) and set(networks) == {network})
 
 
-def published_loopback_port(item, container_port):
-    host = item.get("HostConfig")
-    settings = item.get("NetworkSettings")
-    bindings = host.get("PortBindings") if isinstance(host, dict) else None
-    published = settings.get("Ports") if isinstance(settings, dict) else None
-    expected = str(container_port) + "/tcp"
-    if not isinstance(bindings, dict) or expected not in bindings:
-        raise GateError("controller configured port map is missing the readiness binding (" +
-                        port_map_shape(bindings, expected) + ")")
-    if not isinstance(published, dict) or expected not in published:
-        raise GateError("controller effective port map is missing the readiness binding (" +
-                        port_map_shape(published, expected) + ")")
-    if not all(key == expected or value is None or value == []
-               for key, value in bindings.items()):
-        raise GateError("controller configured port map contains an extra binding (" +
-                        port_map_shape(bindings, expected) + ")")
-    if not all(key == expected or value is None or value == []
-               for key, value in published.items()):
-        raise GateError("controller effective port map contains an extra binding (" +
-                        port_map_shape(published, expected) + ")")
-    configured = bindings.get(expected)
-    require(isinstance(configured, list) and len(configured) == 1
-            and isinstance(configured[0], dict)
-            and configured[0].get("HostIp") == "127.0.0.1"
-            and configured[0].get("HostPort") == "",
-            "controller readiness port is not loopback-only")
-    entries = published.get(expected)
-    require(isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict)
-            and entries[0].get("HostIp") == "127.0.0.1",
-            "controller readiness port is not loopback-only")
-    port = entries[0].get("HostPort", "")
-    require(isinstance(port, str) and port.isdecimal() and 1 <= int(port) <= 65535,
-            "controller readiness port is invalid")
-    return int(port)
+def has_no_published_ports(item):
+    host = item.get("HostConfig") if isinstance(item, dict) else None
+    settings = item.get("NetworkSettings") if isinstance(item, dict) else None
+    if not isinstance(host, dict) or not isinstance(settings, dict):
+        return False
+    configured = host.get("PortBindings")
+    published = settings.get("Ports")
+    return (host.get("PublishAllPorts") is not True
+            and all(port_map is None or (isinstance(port_map, dict)
+                                         and all(value is None or value == []
+                                                 for value in port_map.values()))
+                    for port_map in (configured, published)))
 
 
-def port_map_shape(value, expected):
-    """Return a bounded summary of Docker port-map keys and binding states."""
-    if not isinstance(value, dict):
-        return "type=" + type(value).__name__
-    keys = sorted(str(key) for key in value)[:8]
-    states = []
-    for key, entries in value.items():
-        if key == expected:
-            continue
-        state = "unbound" if entries is None or entries == [] else "bound_or_unknown"
-        states.append(state)
-    return "keys=" + ",".join(keys) + "; extra_entries=" + ",".join(states[:8])
+def private_service_address(item, network, subnet, gateway):
+    settings = item.get("NetworkSettings") if isinstance(item, dict) else None
+    networks = settings.get("Networks") if isinstance(settings, dict) else None
+    require(isinstance(networks, dict) and set(networks) == {network},
+            "controller readiness target is not attached only to the scoped network")
+    attachment = networks.get(network)
+    require(isinstance(attachment, dict), "controller readiness target attachment is invalid")
+    try:
+        address = ipaddress.ip_address(attachment.get("IPAddress", ""))
+        gateway_address = ipaddress.ip_address(gateway)
+    except ValueError as error:
+        raise GateError("controller readiness target address is invalid") from error
+    require(isinstance(subnet, ipaddress.IPv4Network) and address.version == 4
+            and gateway_address.version == 4 and gateway_address in subnet
+            and address in subnet and address != gateway_address
+            and address != subnet.network_address and address != subnet.broadcast_address
+            and address.is_private,
+            "controller readiness target is outside the scoped private network")
+    return str(address)
 
 
 def check_replay(events, run_id):
@@ -488,8 +473,10 @@ class Fixture:
         self.project = "rf-combined-" + self.id
         self.soyuz_network = self.project + "_soyuz_internal"
         self.soyuz_network_owned = False
+        self.soyuz_subnet = None
         self.gateway = None
         self.proxy = None
+        self.controller_proxy = None
         self.names = []
         self.compose_owned = False
         self.services_owned = False
@@ -572,10 +559,16 @@ class Fixture:
         configs = network.get("IPAM", {}).get("Config", [])
         gateways = [item.get("Gateway") for item in configs
                     if isinstance(item, dict) and item.get("Gateway")]
-        require(len(gateways) == 1, "scoped Soyuz fixture gateway is ambiguous")
+        subnets = [ipaddress.ip_network(item.get("Subnet", ""), strict=True)
+                   for item in configs if isinstance(item, dict) and item.get("Subnet")]
+        require(len(gateways) == 1 and len(subnets) == 1,
+                "scoped Soyuz fixture gateway or subnet is ambiguous")
         gateway = ipaddress.ip_address(gateways[0])
-        require(gateway.version == 4 and gateway.is_private and not gateway.is_loopback
-                and not gateway.is_link_local, "scoped Soyuz fixture gateway is invalid")
+        self.soyuz_subnet = subnets[0]
+        require(gateway.version == 4 and isinstance(self.soyuz_subnet, ipaddress.IPv4Network)
+                and gateway in self.soyuz_subnet and gateway.is_private
+                and not gateway.is_loopback and not gateway.is_link_local,
+                "scoped Soyuz fixture gateway is invalid")
         self.gateway = str(gateway)
         ca, key, leaf = certs(self.tmp, self.gateway)
         self.ca = ca
@@ -766,7 +759,7 @@ class Fixture:
                 *self.mount(sock), *self.mount(self.workspace), *self.mount(self.repo, True),
                 *self.mount(self.keys / "gateway/ca.pem", True), *self.mount(self.keys / "signing-key", True),
                 *self.mount(self.keys / "auth-token", True)], ["--entrypoint", "/usr/local/bin/fossil-supervisord"]),
-            ("controller", controller, ["--publish", "127.0.0.1::" + str(CONTROLLER_PORT) + "/tcp"], []),
+            ("controller", controller, [], []),
         ):
             name = self.project + "-" + role
             docker(*self.base(role), *shared, *extra, *self.env_args(env), *entry, RUNTIME)
@@ -778,14 +771,19 @@ class Fixture:
             require(trusted_service_network_matches(item, self.soyuz_network, self.gateway),
                     "trusted service network attachment or fixture route differs")
             if role == "controller":
-                port = published_loopback_port(item, CONTROLLER_PORT)
+                require(has_no_published_ports(item),
+                        "controller unexpectedly published a host port")
+                target = private_service_address(item, self.soyuz_network,
+                                                 self.soyuz_subnet, self.gateway)
+                self.controller_proxy = LoopbackProxy(target, CONTROLLER_PORT)
             else:
-                bindings = item.get("HostConfig", {}).get("PortBindings") or {}
-                require(bindings == {}, "supervisor published an unexpected port")
+                require(has_no_published_ports(item),
+                        "supervisor published an unexpected host port")
             if role == "supervisor":
                 wait_for("supervisor IPC socket", lambda: (self.ipc / "supervisor.sock").is_socket(), 60)
         self.controller = self.project + "-controller"
-        self.ready_url = "http://127.0.0.1:" + str(port) + "/ready"
+        require(self.controller_proxy is not None, "controller readiness proxy was not created")
+        self.ready_url = "http://127.0.0.1:" + str(self.controller_proxy.port) + "/ready"
         wait_for("controller readiness", self.ready, 120)
 
     def ready(self):
@@ -1027,8 +1025,9 @@ class Fixture:
             except subprocess.TimeoutExpired:
                 os.killpg(self.worker.pid, signal.SIGKILL)
                 self.worker.wait()
-        if self.proxy is not None:
-            self.proxy.close()
+        for proxy in (self.proxy, self.controller_proxy):
+            if proxy is not None:
+                proxy.close()
         if self.log:
             self.log.close()
         if self.compose_owned:

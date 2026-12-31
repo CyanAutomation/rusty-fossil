@@ -38,17 +38,19 @@ bridge. They resolve `soyuz-fixture.test` to that bridge's gateway and trust
 only the fresh local fixture CA. Wrangler listens on the gateway address, not
 on a host-wide interface. Host-side controls use a loopback-only TCP forwarder
 whose destination is fixed to that gateway and fixture port. The controller's
-readiness endpoint is published only on `127.0.0.1`; the supervisor publishes
-no ports. The worker remains attached only to the existing `pi_worker_internal`
+readiness endpoint uses a separate loopback-only forwarder to its verified
+address inside the same private subnet; neither trusted service publishes a
+host port. The worker remains attached only to the existing `pi_worker_internal`
 network, with the exact five audited mounts and existing capability, identity,
 resource, and read-only constraints. No route, host firewall, daemon setting,
 or host networking mode is changed.
 
-The gate audits each trusted container's exact network, fixture host mapping,
-and port bindings. It verifies the private network label and `Internal` flag,
-then removes that network only after its owned services have exited. The
-network and container cleanup checks fail closed if ownership or attachment
-differs.
+The gate audits each trusted container's exact network and fixture host
+mapping, rejects every host port binding, and verifies the controller proxy
+target lies inside the inspected private subnet. It verifies the private
+network label and `Internal` flag, then removes that network only after its
+owned services have exited. The network and container cleanup checks fail
+closed if ownership or attachment differs.
 
 ## Lifecycle and controls
 

@@ -1,5 +1,6 @@
 """Offline tests for the hosted-only qualification gate."""
 import importlib.util
+import ipaddress
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -98,55 +99,46 @@ class GateTests(unittest.TestCase):
             "Labels": {combined.LABEL: "a" * 32}, "Containers": {},
         }, "a" * 32))
 
-    def test_controller_readiness_port_must_be_loopback_only(self):
+    def test_controller_has_no_host_published_ports(self):
         item = {
-            "HostConfig": {"PortBindings": {
-                "8080/tcp": None,
-                "39183/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}],
-            }},
-            "NetworkSettings": {"Ports": {
-                "8080/tcp": None,
-                "39183/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49152"}],
-            }},
+            "HostConfig": {"PortBindings": {"8080/tcp": None}},
+            "NetworkSettings": {"Ports": {"8080/tcp": None}},
         }
-        self.assertEqual(combined.published_loopback_port(item, 39183), 49152)
+        self.assertTrue(combined.has_no_published_ports(item))
 
-        item["HostConfig"]["PortBindings"]["39183/tcp"][0]["HostIp"] = "0.0.0.0"
-        with self.assertRaises(combined.GateError):
-            combined.published_loopback_port(item, 39183)
-        item["HostConfig"]["PortBindings"]["39183/tcp"][0]["HostIp"] = "127.0.0.1"
-
-        item["NetworkSettings"]["Ports"]["39183/tcp"][0]["HostIp"] = "0.0.0.0"
-        with self.assertRaises(combined.GateError):
-            combined.published_loopback_port(item, 39183)
-        item["NetworkSettings"]["Ports"]["39183/tcp"][0]["HostIp"] = "127.0.0.1"
-
-        item["NetworkSettings"]["Ports"]["39183/tcp"][0]["HostPort"] = "0"
-        with self.assertRaises(combined.GateError):
-            combined.published_loopback_port(item, 39183)
-        item["NetworkSettings"]["Ports"]["39183/tcp"][0]["HostPort"] = "49152"
-
-        item["NetworkSettings"]["Ports"]["8080/tcp"] = [
-            {"HostIp": "0.0.0.0", "HostPort": "49153"},
+        item["HostConfig"]["PortBindings"]["39183/tcp"] = [
+            {"HostIp": "127.0.0.1", "HostPort": ""},
         ]
-        with self.assertRaisesRegex(combined.GateError, "effective port map contains an extra binding"):
-            combined.published_loopback_port(item, 39183)
-        self.assertEqual(
-            combined.port_map_shape(item["NetworkSettings"]["Ports"], "39183/tcp"),
-            "keys=39183/tcp,8080/tcp; extra_entries=bound_or_unknown",
-        )
-        item["NetworkSettings"]["Ports"]["8080/tcp"] = None
+        self.assertFalse(combined.has_no_published_ports(item))
+        del item["HostConfig"]["PortBindings"]["39183/tcp"]
 
-        item["HostConfig"]["PortBindings"]["8080/tcp"] = [
-            {"HostIp": "0.0.0.0", "HostPort": "49153"},
+        item["NetworkSettings"]["Ports"]["39183/tcp"] = [
+            {"HostIp": "127.0.0.1", "HostPort": "49152"},
         ]
-        with self.assertRaises(combined.GateError):
-            combined.published_loopback_port(item, 39183)
-        item["HostConfig"]["PortBindings"]["8080/tcp"] = None
+        self.assertFalse(combined.has_no_published_ports(item))
+        del item["NetworkSettings"]["Ports"]["39183/tcp"]
+        item["HostConfig"]["PublishAllPorts"] = True
+        self.assertFalse(combined.has_no_published_ports(item))
 
-        item["HostConfig"]["PortBindings"]["39183/tcp"][0]["HostPort"] = "49152"
+    def test_controller_readiness_proxy_targets_scoped_service_address(self):
+        item = {"NetworkSettings": {"Networks": {
+            "soyuz_internal": {"IPAddress": "172.28.0.2"},
+        }}}
+        subnet = ipaddress.ip_network("172.28.0.0/24")
+        self.assertEqual(combined.private_service_address(
+            item, "soyuz_internal", subnet, "172.28.0.1"), "172.28.0.2")
+
         with self.assertRaises(combined.GateError):
-            combined.published_loopback_port(item, 39183)
+            combined.private_service_address(item, "soyuz_internal", subnet, "172.28.0.2")
+        with self.assertRaises(combined.GateError):
+            combined.private_service_address(item, "soyuz_internal", subnet, "172.29.0.1")
+        item["NetworkSettings"]["Networks"]["soyuz_internal"]["IPAddress"] = "172.29.0.2"
+        with self.assertRaises(combined.GateError):
+            combined.private_service_address(item, "soyuz_internal", subnet, "172.28.0.1")
+        item["NetworkSettings"]["Networks"]["soyuz_internal"]["IPAddress"] = "172.28.0.2"
+        item["NetworkSettings"]["Networks"]["other"] = {"IPAddress": "172.28.0.3"}
+        with self.assertRaises(combined.GateError):
+            combined.private_service_address(item, "soyuz_internal", subnet, "172.28.0.1")
 
     def test_workflow_pins_exact_attested_source_and_calls_signed_controls(self):
         root = HERE.parents[1]
