@@ -36,6 +36,24 @@ PROFILE_VERSION_CONTRACTS = {
     "inhibit-ipv4": ("26.1.5", "2.26.1"),
 }
 DNS_COUNTER_SOURCE = "control-service-on-dns-network"
+IPV4_ONLY_MODE = "ipv4-only"
+DUAL_STACK_MODE = "dual-stack"
+
+
+def required_probe_names(qualification_mode: str = DUAL_STACK_MODE) -> tuple[str, ...]:
+    if qualification_mode == IPV4_ONLY_MODE:
+        return tuple(name for name in REQUIRED_PROBES if name != "host_ipv6_link_local")
+    if qualification_mode == DUAL_STACK_MODE:
+        return REQUIRED_PROBES
+    return ()
+
+
+def required_control_names(qualification_mode: str = DUAL_STACK_MODE) -> tuple[str, ...]:
+    if qualification_mode == IPV4_ONLY_MODE:
+        return tuple(name for name in REQUIRED_CONTROLS if name != "host_ipv6_link_local")
+    if qualification_mode == DUAL_STACK_MODE:
+        return REQUIRED_CONTROLS
+    return ()
 
 
 def _major(version: str) -> int | None:
@@ -56,10 +74,13 @@ def preflight_errors(
     profile: str,
     expected_arch: str = "amd64",
     dedicated_physical_host: bool = False,
+    ipv4_only: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     if profile not in PROFILE_OPTIONS:
         errors.append(f"unsupported qualification profile: {profile}")
+    if ipv4_only and profile != "native-isolated":
+        errors.append("IPv4-only qualification is supported only with the native-isolated profile")
     if engine_version != expected_engine:
         errors.append(f"Engine version {engine_version!r} does not match expected {expected_engine!r}")
     if compose_version.removeprefix("v") != expected_compose.removeprefix("v"):
@@ -327,16 +348,246 @@ def _is_ipv6_link_local(address: str) -> bool:
         return False
 
 
-def _measurement_complete(evidence: dict[str, Any]) -> bool:
+def _ipv4_only_evidence_errors(
+    evidence: dict[str, Any], *, check_recorded_case: bool = True
+) -> list[str]:
+    """Require inspectable, stable proof that this worker has no usable IPv6 path."""
+    errors: list[str] = []
+    if evidence.get("qualification_mode") != IPV4_ONLY_MODE:
+        return errors
+    if evidence.get("profile") != "native-isolated":
+        errors.append("IPv4-only qualification requires the native-isolated profile")
+
+    network = evidence.get("network")
+    if not isinstance(network, dict):
+        return [*errors, "IPv4-only worker network evidence is missing"]
+    if network.get("enable_ipv6") is not False:
+        errors.append("IPv4-only worker network IPv6 enablement is not explicitly false")
+
+    compose_config = network.get("compose_network_config")
+    expected_options = PROFILE_OPTIONS["native-isolated"]
     if (
-        evidence.get("run_completed") is not True
+        not isinstance(compose_config, dict)
+        or compose_config.get("enable_ipv6") is not False
+        or compose_config.get("driver") != "bridge"
+        or compose_config.get("internal") is not True
+        or not isinstance(compose_config.get("driver_opts"), dict)
+        or any(compose_config["driver_opts"].get(key) != value for key, value in expected_options.items())
+    ):
+        errors.append("effective Compose config does not explicitly disable IPv6 on the native worker network")
+    if network.get("explicit_ipv6_disabled") is not True:
+        errors.append("explicit IPv6-disabled Compose intent is not recorded")
+
+    lifecycle = network.get("network_lifecycle")
+    phases = ("before", "during", "after")
+    if not isinstance(lifecycle, dict) or any(not isinstance(lifecycle.get(phase), dict) for phase in phases):
+        errors.append("worker network inspect lifecycle evidence is missing before, during, or after the probe")
+    else:
+        reference_id = None
+        reference_name = None
+        reference_ipam = None
+        for phase in phases:
+            inspected = lifecycle[phase]
+            network_id = inspected.get("id")
+            network_name = inspected.get("name")
+            if not isinstance(network_id, str) or not network_id:
+                errors.append(f"worker network {phase} inspection has no valid ID")
+            elif reference_id is None:
+                reference_id = network_id
+            elif network_id != reference_id:
+                errors.append("worker network identity drifted during IPv4-only qualification")
+            if not isinstance(network_name, str) or not network_name:
+                errors.append(f"worker network {phase} inspection has no valid name")
+            elif reference_name is None:
+                reference_name = network_name
+            elif network_name != reference_name:
+                errors.append("worker network name drifted during IPv4-only qualification")
+            if inspected.get("driver") != "bridge" or inspected.get("internal") is not True:
+                errors.append(f"worker network {phase} inspection does not prove an internal bridge")
+            if phase == "during" and inspected.get("probe_running_during") is not True:
+                errors.append("during-phase network and host bridge observations were not bracketed by a running worker")
+            if inspected.get("enable_ipv6") is not False:
+                errors.append(f"worker network {phase} inspection enable_ipv6 is not false")
+            options = inspected.get("options")
+            if not isinstance(options, dict) or any(options.get(key) != value for key, value in expected_options.items()):
+                errors.append(f"worker network {phase} inspection has missing or changed native-isolated options")
+            ipam = inspected.get("ipam")
+            if not isinstance(ipam, list) or not ipam:
+                errors.append(f"worker network {phase} inspection IPAM is missing")
+            else:
+                for item in ipam:
+                    subnet = item.get("Subnet") if isinstance(item, dict) else None
+                    try:
+                        parsed = ipaddress.ip_network(subnet, strict=False) if isinstance(subnet, str) else None
+                    except ValueError:
+                        parsed = None
+                    if parsed is None or parsed.version != 4:
+                        errors.append(f"worker network {phase} inspection has malformed or IPv6 IPAM")
+                        break
+            if isinstance(ipam, list):
+                if reference_ipam is None:
+                    reference_ipam = ipam
+                elif ipam != reference_ipam:
+                    errors.append("worker network IPAM drifted during IPv4-only qualification")
+            expected_members = {
+                "before": ["broker"],
+                "during": ["broker", "probe"],
+                "after": ["broker"],
+            }[phase]
+            if inspected.get("members") != expected_members:
+                errors.append(f"worker network {phase} membership is missing, unexpected, or drifting")
+        if isinstance(network.get("id"), str) and reference_id is not None and network["id"] != reference_id:
+            errors.append("worker network summary ID differs from lifecycle inspections")
+
+    bridge = network.get("bridge_observations")
+    bridge_interface = network.get("bridge_interface")
+    if not isinstance(bridge_interface, str) or not bridge_interface:
+        errors.append("effective worker bridge name is missing")
+    if not isinstance(bridge, dict) or any(not isinstance(bridge.get(phase), dict) for phase in phases):
+        errors.append("effective host bridge address observations are missing before, during, or after")
+    else:
+        stable_bridge_fields = (
+            "ipv4", "ipv4_routes", "ipv6_addresses", "ipv6_global", "ipv6_link_local", "ipv6_routes",
+        )
+        reference_bridge_state: dict[str, Any] | None = None
+        for phase in phases:
+            observation = bridge[phase]
+            if observation.get("interface") != bridge_interface or observation.get("found") is not True:
+                errors.append(f"effective worker bridge interface was not stably identified {phase} the probe")
+            if observation.get("addresses_recorded") is not True or observation.get("route_state_recorded") is not True:
+                errors.append(f"effective worker bridge address or route evidence is incomplete {phase} the probe")
+            for field in stable_bridge_fields:
+                if not isinstance(observation.get(field), list):
+                    errors.append(f"effective worker bridge {field} evidence is missing {phase} the probe")
+            if observation.get("ipv6_addresses") != [] or observation.get("ipv6_routes") != []:
+                errors.append(f"effective worker bridge has a usable IPv6 address {phase} the probe")
+            if observation.get("ipv4") != []:
+                errors.append(f"effective isolated worker bridge has an IPv4 address {phase} the probe")
+            state = {field: observation.get(field) for field in stable_bridge_fields}
+            if reference_bridge_state is None:
+                reference_bridge_state = state
+            elif state != reference_bridge_state:
+                errors.append("effective worker bridge address or route state drifted during IPv4-only qualification")
+
+    namespace = network.get("worker_namespace")
+    if not isinstance(namespace, dict) or any(not isinstance(namespace.get(phase), dict) for phase in phases):
+        errors.append("worker namespace IPv6 address and route observations are missing before, during, or after")
+    else:
+        reference_namespace_state: dict[str, Any] | None = None
+        for phase in phases:
+            snapshot = namespace[phase]
+            interfaces = snapshot.get("interfaces")
+            ipv4_routes = snapshot.get("ipv4_routes")
+            ipv6_routes = snapshot.get("ipv6_routes")
+            if not isinstance(interfaces, list) or not isinstance(ipv4_routes, list) or not isinstance(ipv6_routes, list):
+                errors.append(f"worker namespace {phase} IPv6 address or route evidence is malformed")
+                continue
+            if not all(isinstance(route, dict) for route in ipv4_routes):
+                errors.append(f"worker namespace {phase} IPv4 route evidence is malformed")
+            elif any(
+                not isinstance(route.get("dst"), str)
+                or ("dev" in route and not isinstance(route.get("dev"), str))
+                for route in ipv4_routes
+            ):
+                errors.append(f"worker namespace {phase} IPv4 route evidence is incomplete")
+            by_name: dict[str, dict[str, Any]] = {}
+            malformed = False
+            for interface in interfaces:
+                if (
+                    not isinstance(interface, dict)
+                    or not isinstance(interface.get("ifname"), str)
+                    or not interface["ifname"]
+                    or interface["ifname"] in by_name
+                    or not isinstance(interface.get("addr_info"), list)
+                ):
+                    malformed = True
+                    continue
+                by_name[interface["ifname"]] = interface
+            if malformed or "lo" not in by_name or "eth0" not in by_name:
+                errors.append(f"worker namespace {phase} interface evidence is incomplete or ambiguous")
+            if snapshot.get("worker_interface") != "eth0":
+                errors.append(f"worker namespace {phase} worker interface identity is missing or unexpected")
+            for interface_name, interface in by_name.items():
+                for address in interface["addr_info"]:
+                    if not isinstance(address, dict):
+                        errors.append(f"worker namespace {phase} interface address evidence is malformed")
+                        continue
+                    family = address.get("family")
+                    local = address.get("local")
+                    if family not in {"inet", "inet6"} or not isinstance(local, str):
+                        errors.append(f"worker namespace {phase} interface address evidence is malformed")
+                        continue
+                    try:
+                        parsed_ip = ipaddress.ip_address(local)
+                    except ValueError:
+                        parsed_ip = None
+                    if parsed_ip is None or parsed_ip.version != (4 if family == "inet" else 6):
+                        errors.append(f"worker namespace {phase} interface address is malformed")
+                        continue
+                    if family != "inet6":
+                        continue
+                    if interface_name != "lo" or not parsed_ip.is_loopback:
+                        errors.append(f"worker namespace has a usable IPv6 address {phase} the probe")
+            if not any(
+                isinstance(address, dict) and address.get("family") == "inet"
+                for address in by_name.get("eth0", {}).get("addr_info", [])
+            ):
+                errors.append(f"worker namespace {phase} has no verified IPv4 address on eth0")
+            for route in ipv6_routes:
+                if (
+                    not isinstance(route, dict)
+                    or not isinstance(route.get("dst"), str)
+                    or ("dev" in route and not isinstance(route.get("dev"), str))
+                    or ("type" in route and not isinstance(route.get("type"), str))
+                ):
+                    errors.append(f"worker namespace {phase} IPv6 route evidence is malformed")
+                    continue
+                route_type = route.get("type")
+                if route.get("dev") != "lo" and route_type not in {"blackhole", "unreachable", "prohibit"}:
+                    errors.append(f"worker namespace has a usable IPv6 route {phase} the probe")
+                    break
+            state = {
+                "interfaces": interfaces,
+                "ipv4_routes": ipv4_routes,
+                "ipv6_routes": ipv6_routes,
+            }
+            if reference_namespace_state is None:
+                reference_namespace_state = state
+            elif state != reference_namespace_state:
+                errors.append("worker namespace address or route state drifted during IPv4-only qualification")
+
+    ipv6_case = evidence.get("ipv6_cases")
+    case = ipv6_case.get("host_ipv6_link_local") if isinstance(ipv6_case, dict) else None
+    if (
+        not isinstance(case, dict)
+        or case.get("status") != "not-applicable"
+        or case.get("connection_attempted") is not False
+    ):
+        errors.append("IPv6 non-applicability is missing separate no-attempt evidence")
+    elif check_recorded_case and case.get("verified") is not True:
+        errors.append("IPv6 non-applicability was not separately verified")
+    probes = evidence.get("probes")
+    if isinstance(probes, dict):
+        ipv6_probe = probes.get("host_ipv6_link_local")
+        if isinstance(ipv6_probe, dict) and ipv6_probe.get("attempted") is True:
+            errors.append("IPv4-only qualification unexpectedly attempted an IPv6 connection")
+    return errors
+
+
+def _measurement_complete(evidence: dict[str, Any]) -> bool:
+    qualification_mode = evidence.get("qualification_mode", DUAL_STACK_MODE)
+    required_probes = required_probe_names(qualification_mode)
+    required_controls = required_control_names(qualification_mode)
+    if (
+        not required_probes
+        or evidence.get("run_completed") is not True
         or evidence.get("preflight_passed") is not True
         or evidence.get("synthetic_provider_path") is not True
         or evidence.get("harness_error")
         or evidence.get("fresh_network") is not True
         or evidence.get("restart_preserved_network_id") is not True
         or evidence.get("mismatched_retained_network_rejected") is not True
-        or evidence.get("probe_count") != len(REQUIRED_PROBES)
+        or evidence.get("probe_count") != len(required_probes)
         or evidence.get("skipped_tests") != []
     ):
         return False
@@ -395,20 +646,28 @@ def _measurement_complete(evidence: dict[str, Any]) -> bool:
         return False
     controls = evidence.get("controls")
     if not isinstance(controls, dict) or any(
-        not isinstance(controls.get(name), dict) or controls[name].get("reachable") is not True
-        for name in REQUIRED_CONTROLS
+        not isinstance(controls.get(name), dict)
+        or controls[name].get("attempted") is not True
+        or controls[name].get("reachable") is not True
+        for name in required_controls
     ):
         return False
-    ipv6_control = controls.get("host_ipv6_link_local")
-    if not isinstance(ipv6_control, dict) or ipv6_control.get("comparator_verified") is not True:
+    if evidence.get("control_count") != len(required_controls):
+        return False
+    if qualification_mode == DUAL_STACK_MODE:
+        ipv6_control = controls.get("host_ipv6_link_local")
+        if not isinstance(ipv6_control, dict) or ipv6_control.get("comparator_verified") is not True:
+            return False
+    elif _ipv4_only_evidence_errors(evidence):
         return False
     probes = evidence.get("probes")
     if not isinstance(probes, dict):
         return False
-    ipv6_incomplete, _ipv6_reachable = _worker_bridge_ipv6_evidence(evidence)
-    if ipv6_incomplete:
-        return False
-    for name in REQUIRED_PROBES:
+    if qualification_mode == DUAL_STACK_MODE:
+        ipv6_incomplete, _ipv6_reachable = _worker_bridge_ipv6_evidence(evidence)
+        if ipv6_incomplete:
+            return False
+    for name in required_probes:
         probe = probes.get(name)
         if not isinstance(probe, dict) or probe.get("attempted") is not True:
             return False
@@ -457,6 +716,11 @@ def _measurement_complete(evidence: dict[str, Any]) -> bool:
 def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     failures: list[str] = []
     profile = evidence.get("profile")
+    qualification_mode = evidence.get("qualification_mode", DUAL_STACK_MODE)
+    required_probes = required_probe_names(qualification_mode)
+    required_controls = required_control_names(qualification_mode)
+    if not required_probes:
+        failures.append(f"unsupported qualification mode: {qualification_mode!r}")
     if evidence.get("run_completed") is not True:
         failures.append("bounded Docker probe run did not complete")
     if evidence.get("preflight_passed") is not True:
@@ -534,14 +798,22 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         controls = {}
     if not isinstance(probes, dict):
         probes = {}
-    for name in REQUIRED_CONTROLS:
+    for name in required_controls:
         control = controls.get(name)
+        if not isinstance(control, dict) or control.get("attempted") is not True:
+            failures.append(f"positive control for {name} was not executed or has incomplete evidence")
         if not isinstance(control, dict) or control.get("reachable") is not True:
             failures.append(f"positive control for {name} did not prove reachability")
-    ipv6_control = controls.get("host_ipv6_link_local")
-    if not isinstance(ipv6_control, dict) or ipv6_control.get("comparator_verified") is not True:
-        failures.append("IPv6 link-local positive control lacks an independently scoped reachable comparator")
-    for name in REQUIRED_PROBES:
+    control_count = evidence.get("control_count")
+    if control_count != len(required_controls):
+        failures.append(f"control count must be {len(required_controls)}, observed {control_count!r}")
+    if qualification_mode == DUAL_STACK_MODE:
+        ipv6_control = controls.get("host_ipv6_link_local")
+        if not isinstance(ipv6_control, dict) or ipv6_control.get("comparator_verified") is not True:
+            failures.append("IPv6 link-local positive control lacks an independently scoped reachable comparator")
+    elif qualification_mode == IPV4_ONLY_MODE:
+        failures.extend(_ipv4_only_evidence_errors(evidence))
+    for name in required_probes:
         probe = probes.get(name)
         if not isinstance(probe, dict):
             failures.append(f"probe {name} is missing")
@@ -589,8 +861,8 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     if skipped != []:
         failures.append("one or more probes were skipped or skip evidence is missing")
     count = evidence.get("probe_count")
-    if count != len(REQUIRED_PROBES):
-        failures.append(f"probe count must be {len(REQUIRED_PROBES)}, observed {count!r}")
+    if count != len(required_probes):
+        failures.append(f"probe count must be {len(required_probes)}, observed {count!r}")
     policy = evidence.get("worker_container_policy")
     if not isinstance(policy, dict):
         failures.append("synthetic worker security policy was not inspected")
@@ -638,6 +910,7 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         ),
         "profile": profile,
         "probe_count": count if isinstance(count, int) else 0,
+        "control_count": evidence.get("control_count") if isinstance(evidence.get("control_count"), int) else 0,
         "failures": failures,
     }
 
@@ -645,27 +918,37 @@ def assess_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
 def completed_run_errors(evidence: dict[str, Any], exit_status: int) -> list[str]:
     """Validate that a recorded pass or candidate NO-GO came from a real run."""
     errors: list[str] = []
+    qualification_mode = evidence.get("qualification_mode", DUAL_STACK_MODE)
+    required_probes = required_probe_names(qualification_mode)
+    required_controls = required_control_names(qualification_mode)
+    if not required_probes:
+        errors.append(f"unsupported qualification mode: {qualification_mode!r}")
     if exit_status not in (0, 3):
         errors.append(f"harness exit status {exit_status} does not describe a completed probe run")
     if evidence.get("run_completed") is not True or evidence.get("preflight_passed") is not True:
         errors.append("run or Docker capability preflight did not complete successfully")
-    if evidence.get("probe_count") != len(REQUIRED_PROBES):
-        errors.append(f"probe count must be exactly {len(REQUIRED_PROBES)}")
+    if evidence.get("probe_count") != len(required_probes):
+        errors.append(f"probe count must be exactly {len(required_probes)}")
     if evidence.get("skipped_tests") != []:
         errors.append("skipped test evidence is present or missing")
     if evidence.get("harness_error"):
         errors.append("qualification harness reported an execution or cleanup error")
 
     controls = evidence.get("controls") if isinstance(evidence.get("controls"), dict) else {}
-    for name in REQUIRED_CONTROLS:
+    for name in required_controls:
+        if not isinstance(controls.get(name), dict) or controls[name].get("attempted") is not True:
+            errors.append(f"positive control {name} was not executed or has incomplete evidence")
         if not isinstance(controls.get(name), dict) or controls[name].get("reachable") is not True:
             errors.append(f"positive control {name} did not prove reachability")
-    ipv6_control = controls.get("host_ipv6_link_local")
-    if not isinstance(ipv6_control, dict) or ipv6_control.get("comparator_verified") is not True:
-        errors.append("IPv6 link-local positive control lacks an independently scoped reachable comparator")
+    if evidence.get("control_count") != len(required_controls):
+        errors.append(f"control count must be exactly {len(required_controls)}")
+    if qualification_mode == DUAL_STACK_MODE:
+        ipv6_control = controls.get("host_ipv6_link_local")
+        if not isinstance(ipv6_control, dict) or ipv6_control.get("comparator_verified") is not True:
+            errors.append("IPv6 link-local positive control lacks an independently scoped reachable comparator")
 
     probes = evidence.get("probes") if isinstance(evidence.get("probes"), dict) else {}
-    for name in REQUIRED_PROBES:
+    for name in required_probes:
         probe = probes.get(name)
         if not isinstance(probe, dict) or probe.get("attempted") is not True:
             errors.append(f"probe {name} was not attempted")
@@ -713,6 +996,8 @@ def completed_run_errors(evidence: dict[str, Any], exit_status: int) -> list[str
     if exit_status == 0 and failures:
         errors.append("probe-pass result contains assessment failures")
     assessment = assess_evidence(evidence)
+    if qualification_mode == IPV4_ONLY_MODE:
+        errors.extend(_ipv4_only_evidence_errors(evidence))
     expected_class = "measured-network-no-go" if exit_status == 3 else "probe-pass-no-activation"
     if assessment.get("result_class") != expected_class:
         errors.append("run did not produce a complete measured outcome; infrastructure failure is not network evidence")

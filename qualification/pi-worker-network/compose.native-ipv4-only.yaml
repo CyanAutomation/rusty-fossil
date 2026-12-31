@@ -1,0 +1,3 @@
+networks:
+  worker_net:
+    enable_ipv6: false

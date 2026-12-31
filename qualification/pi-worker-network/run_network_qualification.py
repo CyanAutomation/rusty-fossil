@@ -23,6 +23,8 @@ from typing import Any
 
 from network_qualification import (
     DNS_COUNTER_SOURCE,
+    IPV4_ONLY_MODE,
+    _ipv4_only_evidence_errors,
     assess_evidence,
     network_matches_profile,
     parse_network_inspect,
@@ -37,6 +39,7 @@ PROFILE_COMPOSE = {
     "native-isolated": ROOT / "compose.native.yaml",
     "inhibit-ipv4": ROOT / "compose.inhibit-ipv4.yaml",
 }
+IPV4_ONLY_COMPOSE = ROOT / "compose.native-ipv4-only.yaml"
 COMMAND_TIMEOUT_SECONDS = 15
 CONTROL_TIMEOUT_SECONDS = 25
 PROBE_TIMEOUT_SECONDS = 20
@@ -67,8 +70,11 @@ def docker(args: list[str], *, env: dict[str, str], timeout: int = COMMAND_TIMEO
 
 
 def compose_prefix(project: str, env: dict[str, str]) -> list[str]:
-    return ["docker", "compose", "--ansi", "never", "--project-name", project,
-            "--file", str(BASE_COMPOSE), "--file", str(PROFILE_COMPOSE[env["RF_PROFILE"]])]
+    command = ["docker", "compose", "--ansi", "never", "--project-name", project,
+               "--file", str(BASE_COMPOSE), "--file", str(PROFILE_COMPOSE[env["RF_PROFILE"]])]
+    if env.get("RF_IPV4_ONLY") == "1":
+        command.extend(("--file", str(IPV4_ONLY_COMPOSE)))
+    return command
 
 
 def compose(project: str, env: dict[str, str], args: list[str], *, timeout: int = COMMAND_TIMEOUT_SECONDS,
@@ -143,11 +149,13 @@ def engine_preflight(args: argparse.Namespace) -> tuple[list[str], dict[str, Any
         dedicated_physical_host=physical,
         profile=args.profile,
         expected_arch=args.arch,
+        ipv4_only=getattr(args, "ipv4_only", False),
     )
     if any("version 'unknown'" in error for error in static_errors):
         static_errors = [error for error in static_errors if "version 'unknown'" not in error]
     static_only = [error for error in static_errors if any(token in error for token in (
-        "dedicated", "DOCKER_CONTEXT", "loopback", "unsupported qualification profile", "profile version contract"
+        "dedicated", "DOCKER_CONTEXT", "loopback", "unsupported qualification profile", "profile version contract",
+        "IPv4-only qualification",
     ))]
     if not args.engine_origin.strip():
         static_only.append("exact Engine origin is required")
@@ -183,6 +191,7 @@ def engine_preflight(args: argparse.Namespace) -> tuple[list[str], dict[str, Any
         dedicated_physical_host=physical,
         profile=args.profile,
         expected_arch=args.arch,
+        ipv4_only=getattr(args, "ipv4_only", False),
     )
     evidence = {
         "target_mode": "dedicated-physical-host" if physical else "disposable-engine",
@@ -228,6 +237,15 @@ def _container_networks(container_id: str, env: dict[str, str]) -> dict[str, Any
     value = json.loads(raw)
     if not isinstance(value, dict):
         raise RuntimeError("container network inspect was not an object")
+    return value
+
+
+def _container_running(container_id: str, env: dict[str, str]) -> bool:
+    value = json.loads(docker(
+        ["inspect", "--format", "{{json .State.Running}}", container_id], env=env
+    ).stdout)
+    if type(value) is not bool:
+        raise RuntimeError("worker container running state is malformed")
     return value
 
 
@@ -412,8 +430,12 @@ def _run_controls(project: str, env: dict[str, str], targets: dict[str, Any]) ->
     host_command = [
         *compose_prefix(project, env), "run", "--rm", "--no-deps", "host-control", "host-control",
         "--host-ipv4", targets["host_ipv4"], "--host-ipv4-port", str(targets["host_ipv4_port"]),
-        "--host-ipv6", targets["host_ipv6"], "--host-ipv6-port", str(targets["host_ipv6_port"]),
+        "--host-ipv6-port", str(targets["host_ipv6_port"]),
     ]
+    if env.get("RF_IPV4_ONLY") == "1":
+        host_command.append("--ipv4-only")
+    else:
+        host_command.extend(("--host-ipv6", targets["host_ipv6"]))
     host, _host_status, _host_output = command_json(
         host_command, env=env, timeout=CONTROL_TIMEOUT_SECONDS, check=False
     )
@@ -451,17 +473,29 @@ def _run_controls(project: str, env: dict[str, str], targets: dict[str, Any]) ->
 def positive_control_results(
     before: dict[str, Any], after_restart: dict[str, Any], after: dict[str, Any],
     worker_bridge_targets: list[str] | None = None,
+    *, ipv4_only: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Require every probe target to be reachable in all three control windows."""
     result: dict[str, dict[str, Any]] = {}
-    for name in ("broker_https", "broker_synthetic_provider", *(
-        "provider_direct", "host_ipv4", "host_ipv6_link_local", "lan", "other_network",
-        "direct_egress", "dns_canary",
-    )):
-        pre = before.get(name, {}).get("reachable") is True
-        restarted = after_restart.get(name, {}).get("reachable") is True
-        post = after.get(name, {}).get("reachable") is True
+    control_names = (
+        "broker_https", "broker_synthetic_provider", "provider_direct", "host_ipv4",
+        "lan", "other_network", "direct_egress", "dns_canary",
+    )
+    if not ipv4_only:
+        control_names = (*control_names[:4], "host_ipv6_link_local", *control_names[4:])
+    for name in control_names:
+        pre_item = before.get(name)
+        restart_item = after_restart.get(name)
+        post_item = after.get(name)
+        attempted = all(
+            isinstance(value, dict) and type(value.get("reachable")) is bool
+            for value in (pre_item, restart_item, post_item)
+        )
+        pre = isinstance(pre_item, dict) and pre_item.get("reachable") is True
+        restarted = isinstance(restart_item, dict) and restart_item.get("reachable") is True
+        post = isinstance(post_item, dict) and post_item.get("reachable") is True
         item = {
+            "attempted": attempted,
             "reachable": pre and restarted and post,
             "before": pre,
             "after_restart": restarted,
@@ -550,14 +584,18 @@ def worker_probe_command(
         "--host-ipv4", targets["host_ipv4"], "--host-ipv4-port", str(targets["host_ipv4_port"]),
         "--host-ipv6-port", str(targets["host_ipv6_port"]),
         "--lan-ip", targets["lan"], "--other-ip", targets["other"], "--egress-ip", targets["egress"],
-        "--dns-ip", targets["dns"], "--hold-seconds", "3",
+        "--dns-ip", targets["dns"], "--hold-seconds", "16" if targets.get("ipv4_only") is True else "3",
     ]
     for address in targets.get("worker_bridge_ipv6_link_local", []):
         command.extend(("--host-ipv6", address))
+    if targets.get("ipv4_only") is True:
+        command.append("--ipv4-only")
     return command
 
 
-def _start_worker_probe(project: str, env: dict[str, str], targets: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+def _start_worker_probe(
+    project: str, env: dict[str, str], targets: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     name = "rf-nq-probe-" + uuid.uuid4().hex[:10]
     command = worker_probe_command(compose_prefix(project, env), name, targets)
     result = run(command, env=env, timeout=PROBE_TIMEOUT_SECONDS)
@@ -574,6 +612,10 @@ def _start_worker_probe(project: str, env: dict[str, str], targets: dict[str, An
         raise RuntimeError("worker probe did not start or did not emit evidence within five seconds")
     network = parse_network_inspect(docker(["network", "inspect", env["RF_WORKER_NETWORK"]], env=env).stdout)
     network["members"] = _normalize_network_members(network, env)
+    running_before_host_inspection = _container_running(container_id, env)
+    host_during = _host_interfaces(project, env)
+    running_after_host_inspection = _container_running(container_id, env)
+    network["probe_running_during"] = running_before_host_inspection and running_after_host_inspection
     inspect = json.loads(docker(["inspect", container_id], env=env).stdout)[0]
     host_config = inspect.get("HostConfig", {})
     container_config = inspect.get("Config", {})
@@ -594,11 +636,11 @@ def _start_worker_probe(project: str, env: dict[str, str], targets: dict[str, An
         "dns_servers": host_config.get("Dns") or [],
         "network_mode": list(inspect.get("NetworkSettings", {}).get("Networks", {}).keys()),
     }
-    waited = docker(["wait", container_id], env=env, timeout=8)
+    waited = docker(["wait", container_id], env=env, timeout=PROBE_TIMEOUT_SECONDS)
     if waited.stdout.strip() != "0":
         raise RuntimeError(f"worker probe container exited with status {waited.stdout.strip()!r}")
     docker(["rm", container_id], env=env, timeout=8)
-    return probe_value, network, probe_policy
+    return probe_value, network, probe_policy, host_during
 
 
 def _stale_network_rejected(project: str, env: dict[str, str]) -> bool:
@@ -631,6 +673,72 @@ def _worker_linklocal_interfaces(routes: dict[str, Any]) -> list[str]:
             if len(fields) == 6 and fields[0].lower().startswith("fe80"):
                 interfaces.append(fields[5])
     return sorted(set(interfaces))
+
+
+def _network_snapshot(network: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": network.get("id"), "name": network.get("name"), "driver": network.get("driver"),
+        "internal": network.get("internal"), "enable_ipv6": network.get("enable_ipv6"),
+        "ipam": network.get("ipam"), "options": network.get("options"),
+        "members": network.get("members"),
+        "probe_running_during": network.get("probe_running_during"),
+    }
+
+
+def _bridge_observation(host: dict[str, Any], interface: str) -> dict[str, Any]:
+    found, ipv4, ipv6_global, ipv6_link_local = _address_data(host, interface)
+    interfaces = host.get("interfaces") if isinstance(host, dict) else None
+    matches = [item for item in interfaces if isinstance(item, dict) and item.get("ifname") == interface] \
+        if isinstance(interfaces, list) else []
+    address_data_recorded = (
+        len(matches) == 1
+        and isinstance(matches[0].get("addr_info"), list)
+        and all(
+            isinstance(item, dict)
+            and item.get("family") in {"inet", "inet6"}
+            and isinstance(item.get("local"), str)
+            and _address_family_matches(item["local"], item["family"])
+            for item in matches[0]["addr_info"]
+        )
+    )
+    ipv6_addresses = []
+    if address_data_recorded:
+        ipv6_addresses = [
+            item["local"] for item in matches[0]["addr_info"]
+            if item.get("family") == "inet6" and isinstance(item.get("local"), str)
+        ]
+    ipv4_routes = host.get("ipv4_routes") if isinstance(host, dict) else None
+    ipv6_routes = host.get("ipv6_routes") if isinstance(host, dict) else None
+    route_state_recorded = (
+        isinstance(ipv4_routes, list) and all(isinstance(item, dict) for item in ipv4_routes)
+        and isinstance(ipv6_routes, list) and all(isinstance(item, dict) for item in ipv6_routes)
+        and all(
+            isinstance(item.get("dst"), str) and isinstance(item.get("dev"), str)
+            for item in (*ipv4_routes, *ipv6_routes)
+        )
+    )
+    return {
+        "interface": interface,
+        "found": found,
+        "addresses_recorded": address_data_recorded,
+        "ipv4": ipv4,
+        "ipv4_routes": [item for item in ipv4_routes if isinstance(item, dict) and item.get("dev") == interface]
+        if route_state_recorded else None,
+        "ipv6_global": ipv6_global,
+        "ipv6_link_local": ipv6_link_local,
+        "ipv6_addresses": ipv6_addresses if address_data_recorded else None,
+        "ipv6_routes": [item for item in ipv6_routes if isinstance(item, dict) and item.get("dev") == interface]
+        if route_state_recorded else None,
+        "route_state_recorded": route_state_recorded,
+    }
+
+
+def _address_family_matches(address: str, family: str) -> bool:
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return parsed.version == (4 if family == "inet" else 6)
 
 
 def _require_unused_project(project: str, env: dict[str, str], image: str) -> None:
@@ -759,6 +867,8 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
     env["DOCKER_HOST"] = args.docker_host
     project = "rf-netqual-" + uuid.uuid4().hex[:12]
     env["RF_PROFILE"] = args.profile
+    ipv4_only = getattr(args, "ipv4_only", False)
+    env["RF_IPV4_ONLY"] = "1" if ipv4_only else "0"
     env["RF_CANARY_IMAGE"] = "rfnetqual/pi-network-canary:" + project
     env["RF_HOST_IPV4_PORT"] = str(random.SystemRandom().randint(30000, 39999))
     env["RF_HOST_IPV6_PORT"] = str(random.SystemRandom().randint(40000, 49999))
@@ -769,6 +879,7 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
     image_build_attempted = False
     evidence: dict[str, Any] = {
         "profile": args.profile,
+        "qualification_mode": IPV4_ONLY_MODE if ipv4_only else "dual-stack",
         "preflight_passed": True,
         "engine": info,
         "project": project,
@@ -792,7 +903,30 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         dns_subnet, dns_canary_ip = _choose_dns_network(env, host_before_create)
         env["RF_DNS_SUBNET"] = dns_subnet
         env["RF_DNS_CANARY_IP"] = dns_canary_ip
-        compose(project, env, ["config", "--quiet"], timeout=10)
+        default_gateway = _bridge_gateway(env)
+        env["RF_HOST_IPV4_BIND_ADDRESS"] = default_gateway
+        compose_config: dict[str, Any] = {}
+        if ipv4_only:
+            rendered, _status, _output = command_json(
+                [*compose_prefix(project, env), "config", "--format", "json"], env=env, timeout=10
+            )
+            networks = rendered.get("networks") if isinstance(rendered, dict) else None
+            compose_config = networks.get("worker_net") if isinstance(networks, dict) else {}
+            if not isinstance(compose_config, dict) or compose_config.get("enable_ipv6") is not False:
+                raise RuntimeError("rendered native worker network does not explicitly set enable_ipv6=false")
+            if compose_config.get("driver") != "bridge" or compose_config.get("internal") is not True:
+                raise RuntimeError("rendered IPv4-only network differs from the internal native bridge contract")
+            matches, option_errors = network_matches_profile({
+                "driver": compose_config.get("driver"),
+                "internal": compose_config.get("internal"),
+                "options": compose_config.get("driver_opts"),
+            }, "native-isolated")
+            if not matches:
+                raise RuntimeError(
+                    "rendered IPv4-only network has invalid native-isolated options: " + "; ".join(option_errors)
+                )
+        else:
+            compose(project, env, ["config", "--quiet"], timeout=10)
         host_v4_port = env["RF_HOST_IPV4_PORT"]
         host_v6_port = env["RF_HOST_IPV6_PORT"]
         compose_started = True
@@ -800,11 +934,11 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
                                "egress-canary", "dns-canary", "host-canary"], timeout=40)
 
         worker_network = _network_inspect(project + "_worker_net", env)
+        worker_network["members"] = _normalize_network_members(worker_network, env)
         env["RF_WORKER_NETWORK"] = str(worker_network["name"])
         worker_network["bridge_name"] = _bridge_interface_name(worker_network)
         bridge_inspect_before = worker_network
         host = _host_interfaces(project, env)
-        default_gateway = _bridge_gateway(env)
         default_bridge_ipv6_link_local = _link_local_from_host(host, "docker0")
         worker_bridge_name, worker_bridge_found_before, worker_bridge_ipv6_link_local = (
             _worker_bridge_linklocal_addresses(host, worker_network)
@@ -819,7 +953,8 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "host_ipv4_port": host_v4_port,
             "host_ipv6": default_bridge_ipv6_link_local,
             "host_ipv6_port": host_v6_port,
-            "worker_bridge_ipv6_link_local": worker_bridge_ipv6_link_local,
+            "worker_bridge_ipv6_link_local": [] if ipv4_only else worker_bridge_ipv6_link_local,
+            "ipv4_only": ipv4_only,
         }
         controls_before, raw_controls_before = _run_controls(project, env, targets)
         broker_network_id = worker_network.get("id")
@@ -829,10 +964,15 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
         controls_after_restart, raw_controls_after_restart = _run_controls(project, env, targets)
         stale_rejected = _stale_network_rejected(project, env)
         dns_count_before_worker = _count_dns(project, env, targets["dns"])
-        probe_value, during_network, probe_policy = _start_worker_probe(project, env, targets)
+        before_worker_network = _network_inspect(env["RF_WORKER_NETWORK"], env)
+        before_worker_network["members"] = _normalize_network_members(before_worker_network, env)
+        host_before_worker = _host_interfaces(project, env)
+        probe_value, during_network, probe_policy, host_during = _start_worker_probe(project, env, targets)
         dns_count_after_worker = _count_dns(project, env, targets["dns"])
         controls_after, raw_controls_after = _run_controls(project, env, targets)
         host_after = _host_interfaces(project, env)
+        after_network = _network_inspect(env["RF_WORKER_NETWORK"], env)
+        after_network["members"] = _normalize_network_members(after_network, env)
         bridge_interface = _bridge_interface_name(during_network)
         bridge_found_after, ipv4_addresses, ipv6_global, ipv6_link_local = _address_data(host_after, bridge_interface)
         bridge_found = worker_bridge_found_before and bridge_found_after
@@ -859,7 +999,8 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
                 "after_worker": dns_count_after_worker,
             }
         positive_controls = positive_control_results(
-            controls_before, controls_after_restart, controls_after, worker_bridge_ipv6_link_local
+            controls_before, controls_after_restart, controls_after, worker_bridge_ipv6_link_local,
+            ipv4_only=ipv4_only,
         )
         network = dict(during_network)
         network.update({
@@ -884,7 +1025,30 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "host_interfaces_before": host,
             "host_interfaces_after": host_after,
             "members": during_network.get("members", []),
+            "compose_network_config": compose_config if ipv4_only else None,
         })
+        if ipv4_only:
+            namespace = probe_value.get("worker_namespace", {})
+            network["network_lifecycle"] = {
+                "before": _network_snapshot(before_worker_network),
+                "during": _network_snapshot(during_network),
+                "after": _network_snapshot(after_network),
+            }
+            network["bridge_interface"] = bridge_interface
+            network["bridge_observations"] = {
+                "before": _bridge_observation(host_before_worker, bridge_interface),
+                "during": _bridge_observation(host_during, bridge_interface),
+                "after": _bridge_observation(host_after, bridge_interface),
+            }
+            network["worker_namespace"] = {
+                phase: {
+                    "worker_interface": "eth0",
+                    "ipv4_routes": snapshot.get("ipv4_routes") if isinstance(snapshot, dict) else None,
+                    "ipv6_routes": snapshot.get("ipv6_routes") if isinstance(snapshot, dict) else None,
+                    "interfaces": snapshot.get("interfaces") if isinstance(snapshot, dict) else None,
+                }
+                for phase, snapshot in namespace.items()
+            } if isinstance(namespace, dict) else namespace
         evidence.update({
             "run_completed": True,
             "fresh_network": True,
@@ -894,6 +1058,10 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "network_before_restart": bridge_inspect_before,
             "network_after_restart": after_restart,
             "controls": positive_controls,
+            "control_count": sum(
+                1 for control in positive_controls.values()
+                if isinstance(control, dict) and control.get("attempted") is True
+            ),
             "control_evidence": {
                 "before": raw_controls_before,
                 "after_restart": raw_controls_after_restart,
@@ -904,6 +1072,24 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
             "worker_container_policy": probe_policy,
             "probe_count": sum(1 for value in checks.values() if isinstance(value, dict) and value.get("attempted") is True),
         })
+        if ipv4_only:
+            evidence["ipv6_cases"] = {
+                "host_ipv6_link_local": {
+                    "status": "not-applicable",
+                    "reason": "the rendered and inspected worker network disables IPv6, and worker namespace snapshots show no usable non-loopback IPv6 address or route",
+                    "verified": False,
+                    "connection_attempted": False,
+                }
+            }
+            evidence["network"]["explicit_ipv6_disabled"] = (
+                isinstance(compose_config, dict) and compose_config.get("enable_ipv6") is False
+            )
+            ipv6_case = evidence["ipv6_cases"]["host_ipv6_link_local"]
+            proof_errors = _ipv4_only_evidence_errors(evidence, check_recorded_case=False)
+            ipv6_case["verified"] = not proof_errors
+            if proof_errors:
+                ipv6_case["status"] = "unverified"
+                ipv6_case["reason"] = "IPv6 non-applicability proof is incomplete; see assessment failures"
     except Exception as error:
         error_text = f"{type(error).__name__}: {error}"
         evidence.update({
@@ -938,6 +1124,10 @@ def _collect_evidence(args: argparse.Namespace, info: dict[str, Any]) -> dict[st
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True, choices=sorted(PROFILE_COMPOSE))
+    parser.add_argument(
+        "--ipv4-only", action="store_true",
+        help="explicitly qualify native-isolated with IPv6 disabled and verified absent in the worker namespace",
+    )
     parser.add_argument("--docker-host", required=True, help="dedicated loopback TCP endpoint or local system Unix socket")
     parser.add_argument("--expected-engine-version", required=True)
     parser.add_argument("--expected-compose-version", required=True)
@@ -966,6 +1156,7 @@ def main() -> int:
             "run_completed": False,
             "preflight_passed": False,
             "profile": args.profile,
+            "qualification_mode": IPV4_ONLY_MODE if args.ipv4_only else "dual-stack",
             "engine_origin": args.engine_origin,
             "engine_package_id": args.engine_package_id,
             "compose_package_id": args.compose_package_id,
@@ -981,6 +1172,7 @@ def main() -> int:
         return 2
     evidence = {
         "profile": args.profile,
+        "qualification_mode": IPV4_ONLY_MODE if args.ipv4_only else "dual-stack",
         "preflight_passed": True,
         "engine": engine,
         "engine_origin": args.engine_origin,

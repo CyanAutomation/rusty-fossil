@@ -60,9 +60,11 @@ jobs:
           export RF_TEST_KEY_B64=a2V5
           export RF_TEST_CA_B64=Y2E=
           export RF_HOST_IPV4_PORT=31000
+          export RF_HOST_IPV4_BIND_ADDRESS=172.17.0.1
           export RF_HOST_IPV6_PORT=41000
           export RF_DNS_SUBNET=198.18.42.0/24
           export RF_DNS_CANARY_IP=198.18.42.53
+          export RF_IPV4_ONLY=0
           for profile in compose.native.yaml compose.inhibit-ipv4.yaml; do
             output="$RUNNER_TEMP/$profile.json"
             docker compose --ansi never --project-name rf-netqual-render \
@@ -103,3 +105,31 @@ jobs:
               raise SystemExit("same-link comparator security boundary differs from the synthetic contract")
           PY
           done
+          if [[ "$COMPOSE_VERSION" == "2.40.3" ]]; then
+            export RF_IPV4_ONLY=1
+            output="$RUNNER_TEMP/compose.native-ipv4-only.yaml.json"
+            docker compose --ansi never --project-name rf-netqual-render-ipv4-only \
+              --file qualification/pi-worker-network/compose.yaml \
+              --file qualification/pi-worker-network/compose.native.yaml \
+              --file qualification/pi-worker-network/compose.native-ipv4-only.yaml \
+              config --format json > "$output"
+            python3 - "$output" <<'PY'
+          import json
+          import sys
+
+          document = json.load(open(sys.argv[1], encoding="utf-8"))
+          worker = document["networks"]["worker_net"]
+          if worker.get("enable_ipv6") is not False:
+              raise SystemExit("IPv4-only overlay did not explicitly disable IPv6")
+          expected = {
+              "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+              "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
+          }
+          if any(worker["driver_opts"].get(key) != value for key, value in expected.items()):
+              raise SystemExit(f"native isolation options changed in IPv4-only overlay: {worker!r}")
+          if list(document["services"]["probe"]["networks"]) != ["worker_net"]:
+              raise SystemExit("IPv4-only synthetic worker is not limited to the worker network")
+          if document["services"]["host-canary"]["environment"].get("RF_IPV4_ONLY") != "1":
+              raise SystemExit("IPv4-only mode is not propagated to the scoped host canary")
+          PY
+          fi

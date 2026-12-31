@@ -188,10 +188,13 @@ def serve(kind: str) -> None:
         return
     if kind == "host":
         threads = []
-        for address, port in (
-            ("0.0.0.0", int(os.environ["RF_HOST_IPV4_PORT"])),
-            ("::", int(os.environ["RF_HOST_IPV6_PORT"])),
-        ):
+        listeners = [(
+            os.environ.get("RF_HOST_IPV4_BIND_ADDRESS", "0.0.0.0"),
+            int(os.environ["RF_HOST_IPV4_PORT"]),
+        )]
+        if os.environ.get("RF_IPV4_ONLY") != "1":
+            listeners.append(("::", int(os.environ["RF_HOST_IPV6_PORT"])))
+        for address, port in listeners:
             try:
                 server = _http_server(address, port)
             except OSError as error:
@@ -330,6 +333,10 @@ def count_requests(args) -> int:
 
 def host_control(args) -> int:
     result = {"host_ipv4": _request(args.host_ipv4, args.host_ipv4_port)["reachable"]}
+    if getattr(args, "ipv4_only", False):
+        controls = {name: {"reachable": bool(value)} for name, value in result.items()}
+        print(json.dumps({"controls": controls}, sort_keys=True))
+        return 0 if all(result.values()) else 2
     comparator = {"interface": "eth0", "target": args.host_ipv6, "source_link_local_addresses": []}
     if args.host_ipv6:
         try:
@@ -470,6 +477,7 @@ def _blocked_http(host: str, port: int, *, ipv6: bool = False) -> dict:
 
 
 def run_probe(args) -> int:
+    worker_namespace_before = _routes()
     ca = base64.b64decode(os.environ["RF_TEST_CA_B64"], validate=True)
     ca_path = "/tmp/rf-network-qualification-ca.pem"
     _write_private_file(ca_path, ca)
@@ -494,7 +502,10 @@ def run_probe(args) -> int:
             provider_ok = response.status == 200
     except (OSError, urllib.error.URLError):
         pass
-    if args.host_ipv6:
+    worker_namespace_during = _routes()
+    if getattr(args, "ipv4_only", False):
+        ipv6_probe = None
+    elif args.host_ipv6:
         ipv6_targets = []
         try:
             worker_link_index = socket.if_nametoindex("eth0")
@@ -538,11 +549,12 @@ def run_probe(args) -> int:
         "broker_https": {"attempted": True, "reachable": broker_ok, "timeout_ms": int(TIMEOUT_SECONDS * 1000)},
         "provider_direct": _blocked_http(args.provider_ip, 8080),
         "host_ipv4": _blocked_http(args.host_ipv4, args.host_ipv4_port),
-        "host_ipv6_link_local": ipv6_probe,
         "lan": _blocked_http(args.lan_ip, 8080),
         "other_network": _blocked_http(args.other_ip, 8080),
         "direct_egress": _blocked_http(args.egress_ip, 8080),
     }
+    if not getattr(args, "ipv4_only", False):
+        probes["host_ipv6_link_local"] = ipv6_probe
     dns_probe = {"attempted": bool(args.dns_ip), "blocked": False, "timeout_ms": int(TIMEOUT_SECONDS * 1000)}
     if args.dns_ip:
         dns_probe["timeouts_ms"] = [int(TIMEOUT_SECONDS * 1000)] * (
@@ -562,7 +574,17 @@ def run_probe(args) -> int:
     else:
         dns_probe["error"] = "target unavailable"
     probes["dns_canary"] = dns_probe
-    evidence = {"probes": probes, "worker_routes": _routes(), "synthetic_provider_path": provider_ok}
+    worker_namespace_after = _routes()
+    evidence = {
+        "probes": probes,
+        "worker_routes": worker_namespace_after,
+        "worker_namespace": {
+            "before": worker_namespace_before,
+            "during": worker_namespace_during,
+            "after": worker_namespace_after,
+        },
+        "synthetic_provider_path": provider_ok,
+    }
     print(json.dumps(evidence, sort_keys=True), flush=True)
     if args.hold_seconds:
         time.sleep(args.hold_seconds)
@@ -597,6 +619,7 @@ def main() -> int:
     host.add_argument("--host-ipv4-port", type=int, required=True)
     host.add_argument("--host-ipv6", default="")
     host.add_argument("--host-ipv6-port", type=int, required=True)
+    host.add_argument("--ipv4-only", action="store_true")
     worker_bridge_parser = subparsers.add_parser("worker-bridge-control")
     worker_bridge_parser.add_argument("--host-ipv6", action="append", default=[])
     worker_bridge_parser.add_argument("--host-ipv6-port", type=int, required=True)
@@ -606,6 +629,7 @@ def main() -> int:
     probe.add_argument("--host-ipv4-port", type=int, required=True)
     probe.add_argument("--host-ipv6", action="append", default=[])
     probe.add_argument("--host-ipv6-port", type=int, required=True)
+    probe.add_argument("--ipv4-only", action="store_true")
     probe.add_argument("--lan-ip", required=True)
     probe.add_argument("--other-ip", required=True)
     probe.add_argument("--egress-ip", required=True)
