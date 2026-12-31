@@ -70,7 +70,7 @@ impl Harness {
 }
 
 fn queue_message() -> fossil_core::queue::CloudflareQueueMessage {
-    support::fresh_queue_message()
+    support::queue_fixture::fresh_queue_message()
 }
 
 fn client(simulator: &SoyuzSimulator) -> SoyuzClient {

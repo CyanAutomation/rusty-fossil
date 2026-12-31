@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 
-#[allow(dead_code)]
-mod support;
+#[path = "support/queue_fixture.rs"]
+mod queue_fixture;
 
 use bollard::Docker;
 use bollard::models::ContainerStateStatusEnum;
@@ -1078,7 +1078,7 @@ async fn supervisor_sigterm_stops_active_synthetic_work_and_persists_uncertainty
 }
 
 fn queue_message() -> fossil_core::queue::CloudflareQueueMessage {
-    support::fresh_queue_message()
+    queue_fixture::fresh_queue_message()
 }
 
 fn private_tempdir() -> TempDir {

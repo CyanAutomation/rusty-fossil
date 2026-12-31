@@ -3054,7 +3054,7 @@ fn queue_message_with_scenario(
     publish_mode: PublishMode,
     scenario: PilotScenario,
 ) -> CloudflareQueueMessage {
-    let mut message = support::fresh_queue_message();
+    let mut message = support::queue_fixture::fresh_queue_message();
     let mut envelope = message.decode_envelope().unwrap();
     envelope.run_id = run_id;
     envelope.request.repo_url = Url::parse(scenario.repository_url()).unwrap();

@@ -120,7 +120,7 @@ async fn export_verified_testacoda_producer_bundle() {
     let start_id = EventId::parse(&Uuid::now_v7().to_string()).unwrap();
     let artifact_id = Uuid::now_v7();
     let event_id = EventId::parse(&Uuid::now_v7().to_string()).unwrap();
-    let mut envelope = support::fresh_queue_message().decode_envelope().unwrap();
+    let mut envelope = support::queue_fixture::fresh_queue_message().decode_envelope().unwrap();
     envelope.run_id = run_id;
     envelope.request.repo_url = Url::parse(TARGET).unwrap();
     envelope.request.git_ref = "main".to_owned();
