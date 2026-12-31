@@ -4,7 +4,18 @@ on:
   pull_request:
     paths:
       - qualification/managed-fleet-combined/**
+      - qualification/fleet-conformance/**
+      - crates/fossil-core/**
+      - crates/fossil-gateway/**
+      - crates/fossil-soyuz/**
+      - worker/pi/test/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - docker-compose.pi-pilot-test.yml
+      - Dockerfile.pi-pilot-gateway
       - .github/workflows/managed-fleet-combined.yml
+      - .github/workflows/publish-v1014-candidate.yml
   workflow_dispatch:
 
 permissions:
@@ -60,5 +71,5 @@ jobs:
         with:
           name: managed-fleet-combined-redacted
           path: ${{ runner.temp }}/combined-evidence/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14

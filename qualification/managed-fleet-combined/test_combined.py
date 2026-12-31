@@ -157,6 +157,22 @@ class GateTests(unittest.TestCase):
         self.assertIn("stale != StatusCode::UNAUTHORIZED", signed_helper)
         self.assertNotIn('"--network", "host"', harness)
 
+    def test_workflow_triggers_on_inputs_and_requires_evidence_artifact(self):
+        workflow = (HERE.parents[1] / ".github/workflows/managed-fleet-combined.yml").read_text()
+        for path in (
+            "Cargo.lock",
+            "Cargo.toml",
+            "crates/fossil-core/**",
+            "crates/fossil-gateway/**",
+            "crates/fossil-soyuz/**",
+            "docker-compose.pi-pilot-test.yml",
+            "Dockerfile.pi-pilot-gateway",
+            "qualification/fleet-conformance/**",
+            "worker/pi/test/**",
+        ):
+            self.assertIn("      - " + path, workflow)
+        self.assertIn("if-no-files-found: error", workflow)
+
     def test_replays_preserve_both_identities(self):
         events = [{"kind": kind, "request_id": identity, "run_id": "run"}
                   for kind, identity in (("claim", "a"), ("claim", "a"),
