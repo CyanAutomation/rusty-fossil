@@ -331,6 +331,19 @@ impl ProcessHarness {
         .expect("supervisor did not reach expected durable state")
     }
 
+    async fn wait_for_execution_slot_release(&self) {
+        timeout(Duration::from_secs(45), async {
+            loop {
+                if self.store.execution_slot_owner().unwrap().is_none() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("terminal execution did not release the intake slot");
+    }
+
     async fn report_unexpected_disposition(
         &self,
         context: &str,
@@ -867,13 +880,33 @@ async fn supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries() {
                 .expect("crashed supervisor process did not exit")
                 .unwrap();
             let mut restarted = harness.start_supervisor_configured(None, "success").await;
-            let (disposition, reason) = harness
+            let (mut disposition, mut reason) = harness
                 .coordinator
                 .process_with_test_diagnostics(queue_message())
                 .await;
             harness
                 .report_unexpected_disposition(&context, disposition, reason)
                 .await;
+            if matches!(disposition, QueueDisposition::Retry { .. }) {
+                assert_eq!(
+                    reason, "intake_slot_reservation_failed",
+                    "{context}: only the terminal-persistence race may defer replay"
+                );
+                // Terminal persistence can race with redelivery. A temporary
+                // retry is safe; verify that it becomes acknowledgeable once
+                // supervisor recovery and slot release finish.
+                harness
+                    .wait_for_launch_state(ContainerLaunchState::CleanupCompleted)
+                    .await;
+                harness.wait_for_execution_slot_release().await;
+                (disposition, reason) = harness
+                    .coordinator
+                    .process_with_test_diagnostics(queue_message())
+                    .await;
+                harness
+                    .report_unexpected_disposition(&context, disposition, reason)
+                    .await;
+            }
             assert_eq!(
                 disposition,
                 QueueDisposition::Acknowledge,
@@ -882,6 +915,7 @@ async fn supervisor_restart_finalizes_exit_and_cleanup_crash_boundaries() {
             let completed = harness
                 .wait_for_launch_state(ContainerLaunchState::CleanupCompleted)
                 .await;
+            harness.wait_for_execution_slot_release().await;
             assert_eq!(
                 completed.container_id.as_deref(),
                 Some(container_id.as_str()),
