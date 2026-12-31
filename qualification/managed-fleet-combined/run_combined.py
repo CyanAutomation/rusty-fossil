@@ -135,11 +135,21 @@ def trusted_service_network_matches(item, network, gateway):
 
 
 def published_loopback_port(item, container_port):
-    bindings = item.get("HostConfig", {}).get("PortBindings")
+    host = item.get("HostConfig")
+    settings = item.get("NetworkSettings")
+    bindings = host.get("PortBindings") if isinstance(host, dict) else None
+    published = settings.get("Ports") if isinstance(settings, dict) else None
     expected = str(container_port) + "/tcp"
-    require(isinstance(bindings, dict) and set(bindings) == {expected},
+    require(isinstance(bindings, dict) and set(bindings) == {expected}
+            and isinstance(published, dict) and set(published) == {expected},
             "controller readiness port mapping is unexpected")
-    entries = bindings.get(expected)
+    configured = bindings.get(expected)
+    require(isinstance(configured, list) and len(configured) == 1
+            and isinstance(configured[0], dict)
+            and configured[0].get("HostIp") == "127.0.0.1"
+            and configured[0].get("HostPort") == "",
+            "controller readiness port is not loopback-only")
+    entries = published.get(expected)
     require(isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict)
             and entries[0].get("HostIp") == "127.0.0.1",
             "controller readiness port is not loopback-only")

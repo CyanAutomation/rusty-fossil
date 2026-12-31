@@ -99,11 +99,37 @@ class GateTests(unittest.TestCase):
         }, "a" * 32))
 
     def test_controller_readiness_port_must_be_loopback_only(self):
-        item = {"HostConfig": {"PortBindings": {
-            "39183/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49152"}],
-        }}}
+        item = {
+            "HostConfig": {"PortBindings": {
+                "39183/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}],
+            }},
+            "NetworkSettings": {"Ports": {
+                "39183/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49152"}],
+            }},
+        }
         self.assertEqual(combined.published_loopback_port(item, 39183), 49152)
+
         item["HostConfig"]["PortBindings"]["39183/tcp"][0]["HostIp"] = "0.0.0.0"
+        with self.assertRaises(combined.GateError):
+            combined.published_loopback_port(item, 39183)
+        item["HostConfig"]["PortBindings"]["39183/tcp"][0]["HostIp"] = "127.0.0.1"
+
+        item["NetworkSettings"]["Ports"]["39183/tcp"][0]["HostIp"] = "0.0.0.0"
+        with self.assertRaises(combined.GateError):
+            combined.published_loopback_port(item, 39183)
+        item["NetworkSettings"]["Ports"]["39183/tcp"][0]["HostIp"] = "127.0.0.1"
+
+        item["NetworkSettings"]["Ports"]["39183/tcp"][0]["HostPort"] = "0"
+        with self.assertRaises(combined.GateError):
+            combined.published_loopback_port(item, 39183)
+        item["NetworkSettings"]["Ports"]["39183/tcp"][0]["HostPort"] = "49152"
+
+        item["NetworkSettings"]["Ports"]["39184/tcp"] = []
+        with self.assertRaises(combined.GateError):
+            combined.published_loopback_port(item, 39183)
+        del item["NetworkSettings"]["Ports"]["39184/tcp"]
+
+        item["HostConfig"]["PortBindings"]["39183/tcp"][0]["HostPort"] = "49152"
         with self.assertRaises(combined.GateError):
             combined.published_loopback_port(item, 39183)
 
