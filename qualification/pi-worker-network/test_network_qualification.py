@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from network_qualification import (
+    _host_bridge_ipv6_route_is_scoped,
     assess_evidence,
     completed_run_errors,
     network_matches_profile,
@@ -21,6 +22,30 @@ from run_network_qualification import positive_control_results, worker_probe_com
 from probe import resolver_nameservers
 
 ROOT = Path(__file__).resolve().parent
+
+
+class HostBridgeIpv6RouteScopeTests(unittest.TestCase):
+    def test_rejects_link_local_prefix_that_extends_beyond_permitted_range(self):
+        self.assertFalse(_host_bridge_ipv6_route_is_scoped(
+            {"dst": "fe80::/9", "dev": "br-worker", "type": "unicast"},
+            "br-worker",
+        ))
+
+    def test_rejects_multicast_prefix_that_extends_beyond_permitted_range(self):
+        self.assertFalse(_host_bridge_ipv6_route_is_scoped(
+            {"dst": "ff00::/7", "dev": "br-worker", "type": "multicast"},
+            "br-worker",
+        ))
+
+    def test_accepts_routes_contained_inside_permitted_ranges(self):
+        for route in (
+            {"dst": "fe80::/10", "dev": "br-worker", "type": "unicast"},
+            {"dst": "fe80::abcd/128", "dev": "br-worker", "type": "local"},
+            {"dst": "ff00::/8", "dev": "br-worker", "type": "multicast"},
+            {"dst": "ff02::1/128", "dev": "br-worker", "type": "anycast"},
+        ):
+            with self.subTest(route=route):
+                self.assertTrue(_host_bridge_ipv6_route_is_scoped(route, "br-worker"))
 
 
 def engine_info(**overrides):
@@ -139,7 +164,7 @@ def safe_evidence():
             "mounts": [{"Type": "tmpfs"}],
             "port_bindings": {},
             "dns_servers": ["198.18.0.53"],
-            "network_mode": ["rf-netqual_worker_net"],
+            "network_mode": ["rf_worker_net"],
         },
     }
 
@@ -161,8 +186,10 @@ def ipv4_only_evidence():
     network = evidence["network"]
     network["id"] = "worker-network-id"
     network["name"] = "rf_worker_net"
+    network["worker_link_local_interfaces"] = []
     network["explicit_ipv6_disabled"] = True
     network["bridge_interface"] = "br-worker"
+    network["worker_bridge_interface"] = "br-worker"
     network["compose_network_config"] = {
         "driver": "bridge", "internal": True, "enable_ipv6": False,
         "driver_opts": dict(network["options"]),
@@ -207,6 +234,7 @@ def ipv4_only_evidence():
         "worker_interface": "eth0",
         "ipv4_routes": [{"dst": "172.30.0.0/24", "dev": "eth0"}],
         "ipv6_routes": [],
+        "if_inet6": "",
         "interfaces": [
             {"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1"},
                                                 {"family": "inet6", "local": "::1"}]},
@@ -216,6 +244,60 @@ def ipv4_only_evidence():
     network["worker_namespace"] = {
         phase: json.loads(json.dumps(namespace)) for phase in ("before", "during", "after")
     }
+    for snapshot in network["worker_namespace"].values():
+        snapshot["interfaces"][0]["addr_info"] = [
+            {"family": "inet", "local": "127.0.0.1"},
+        ]
+        snapshot["ipv6_disable_sysctls"] = {
+            "all": 1, "default": 1, "eth0": 1, "lo": 1,
+        }
+        snapshot["effective_capabilities"] = "0000000000000000"
+    network["worker_ipv6_disable_sysctls"] = {
+        "net.ipv6.conf.all.disable_ipv6": "1",
+    }
+    network["compose_probe_sysctls"] = {
+        "net.ipv6.conf.all.disable_ipv6": "1",
+    }
+    evidence["worker_container_policy"]["sysctls"] = {
+        "net.ipv6.conf.all.disable_ipv6": "1",
+    }
+    return evidence
+
+
+def ipv4_only_disabled_stack_evidence():
+    evidence = ipv4_only_evidence()
+    bridge_address = "fe80::abcd"
+    evidence["network"].update({
+        "bridge_ipv6_link_local_addresses": [bridge_address],
+        "bridge_ipv6_link_local_addresses_before": [bridge_address],
+        "bridge_ipv6_link_local_addresses_stable": True,
+        "bridge_ipv6_link_local_absence_verified": False,
+        "worker_link_local_interfaces": [],
+        "worker_ipv6_disable_sysctls": {
+            "net.ipv6.conf.all.disable_ipv6": "1",
+        },
+    })
+    for observation in evidence["network"]["bridge_observations"].values():
+        observation["ipv6_addresses"] = [bridge_address]
+        observation["ipv6_link_local"] = [bridge_address]
+        observation["ipv6_routes"] = [
+            {"dst": "fe80::/64", "dev": "br-worker"},
+            {"dst": bridge_address, "dev": "br-worker", "type": "local"},
+            {"dst": "fe80::1234", "dev": "br-worker", "type": "anycast"},
+            {"dst": "ff00::/8", "dev": "br-worker", "type": "multicast"},
+        ]
+
+    for snapshot in evidence["network"]["worker_namespace"].values():
+        snapshot["interfaces"][0]["addr_info"] = [
+            {"family": "inet", "local": "127.0.0.1"},
+        ]
+        snapshot["ipv6_disable_sysctls"] = {
+            "all": 1, "default": 1, "eth0": 1, "lo": 1,
+        }
+        snapshot["effective_capabilities"] = "0000000000000000"
+    evidence["worker_container_policy"].update({
+        "sysctls": {"net.ipv6.conf.all.disable_ipv6": "1"},
+    })
     return evidence
 
 
@@ -527,6 +609,127 @@ class QualificationPreflightTests(unittest.TestCase):
 
 
 class NetworkEvidenceTests(unittest.TestCase):
+    def test_ipv4_only_bridge_link_local_with_loopback_only_worker_stays_no_go(self):
+        evidence = ipv4_only_evidence()
+        bridge_address = "fe80::abcd"
+        evidence["network"].pop("worker_ipv6_disable_sysctls")
+        evidence["network"].pop("compose_probe_sysctls")
+        evidence["worker_container_policy"].pop("sysctls")
+        for snapshot in evidence["network"]["worker_namespace"].values():
+            snapshot["if_inet6"] = "00000000000000000000000000000001 01 80 10 80 lo\n"
+            snapshot["interfaces"][0]["addr_info"].append({
+                "family": "inet6", "local": "::1",
+            })
+            snapshot["ipv6_routes"] = [{"dst": "::1", "dev": "lo", "type": "local"}]
+            snapshot["ipv6_disable_sysctls"] = {}
+            snapshot["effective_capabilities"] = None
+        evidence["network"].update({
+            "bridge_ipv6_link_local_addresses": [bridge_address],
+            "bridge_ipv6_link_local_addresses_before": [bridge_address],
+            "bridge_ipv6_link_local_addresses_stable": True,
+            "bridge_ipv6_link_local_absence_verified": False,
+            "worker_link_local_interfaces": [],
+        })
+        evidence["ipv6_cases"]["host_ipv6_link_local"].update({
+            "status": "unverified",
+            "verified": False,
+            "connection_attempted": False,
+        })
+        for observation in evidence["network"]["bridge_observations"].values():
+            observation["ipv6_addresses"] = [bridge_address]
+            observation["ipv6_link_local"] = [bridge_address]
+            observation["ipv6_routes"] = [
+                {"dst": "fe80::/64", "dev": "br-worker"},
+                {"dst": bridge_address, "dev": "br-worker", "type": "local"},
+                {"dst": "fe80::1234", "dev": "br-worker", "type": "anycast"},
+                {"dst": "ff00::/8", "dev": "br-worker", "type": "multicast"},
+            ]
+
+        outcome = assess_evidence(evidence)
+
+        self.assertEqual(outcome["decision"], "NO-GO")
+        self.assertEqual(outcome["result_class"], "infrastructure-no-go")
+        self.assertTrue(any(
+            "worker probe Compose config does not disable IPv6" in failure
+            for failure in outcome["failures"]
+        ))
+        self.assertTrue(any(
+            "IPv6 non-applicability is missing separate no-attempt evidence" in failure
+            for failure in outcome["failures"]
+        ))
+        self.assertEqual(outcome["probe_count"], 7)
+        self.assertEqual(outcome["control_count"], 8)
+
+    def test_ipv4_only_disabled_worker_stack_proves_host_bridge_link_local_inapplicable(self):
+        evidence = ipv4_only_disabled_stack_evidence()
+
+        outcome = assess_evidence(evidence)
+
+        self.assertEqual(outcome["decision"], "PROBES-PASSED-NO-ACTIVATION", outcome["failures"])
+        self.assertEqual(evidence["network"]["bridge_ipv6_link_local_addresses"], ["fe80::abcd"])
+        self.assertEqual(evidence["ipv6_cases"]["host_ipv6_link_local"]["status"], "not-applicable")
+        self.assertFalse(evidence["ipv6_cases"]["host_ipv6_link_local"]["connection_attempted"])
+
+    def test_malformed_worker_bridge_link_local_summary_does_not_report_false_drift(self):
+        for field in (
+            "bridge_ipv6_link_local_addresses",
+            "bridge_ipv6_link_local_addresses_before",
+        ):
+            with self.subTest(field=field):
+                evidence = ipv4_only_disabled_stack_evidence()
+                evidence["network"][field] = None
+
+                outcome = assess_evidence(evidence)
+
+                self.assertEqual(outcome["decision"], "NO-GO")
+                self.assertTrue(any("malformed" in failure for failure in outcome["failures"]))
+                self.assertFalse(any(
+                    "addresses changed before the probe" in failure
+                    for failure in outcome["failures"]
+                ))
+
+    def test_ipv4_only_disabled_worker_stack_requires_complete_fail_closed_policy_evidence(self):
+        mutations = (
+            lambda evidence: evidence["worker_container_policy"].pop("sysctls"),
+            lambda evidence: evidence["worker_container_policy"].update({
+                "sysctls": {"net.ipv6.conf.all.disable_ipv6": "0"},
+            }),
+            lambda evidence: evidence["network"]["worker_namespace"]["during"]["ipv6_disable_sysctls"].update({
+                "eth0": 0,
+            }),
+            lambda evidence: evidence["network"]["worker_namespace"]["after"].update({
+                "effective_capabilities": "0000000000001000",
+            }),
+            lambda evidence: evidence["worker_container_policy"].update({"cap_add": ["NET_ADMIN"]}),
+            lambda evidence: evidence["network"]["worker_namespace"]["during"]["interfaces"][1]["addr_info"].append({
+                "family": "inet6", "local": "fe80::abcd", "scope": "link",
+            }),
+            lambda evidence: evidence["network"]["worker_namespace"]["during"].update({
+                "if_inet6": "00000000000000000000000000000001 01 80 10 80 lo\n",
+            }),
+            lambda evidence: evidence["network"]["worker_namespace"]["during"].pop("if_inet6"),
+            lambda evidence: evidence["network"]["worker_namespace"]["during"]["ipv4_routes"].append({
+                "dst": "default", "dev": "eth0",
+            }),
+            lambda evidence: evidence["network"].update({"worker_ipv4_default_route": True}),
+            lambda evidence: evidence["worker_container_policy"].update({"network_mode": ["other_net"]}),
+            lambda evidence: evidence["network"]["bridge_observations"]["during"].update({
+                "ipv6_addresses": ["2001:db8::2"],
+            }),
+            lambda evidence: evidence["network"]["bridge_observations"]["during"].update({
+                "ipv6_routes": [{"dst": "::/0", "dev": "br-worker"}],
+            }),
+            lambda evidence: evidence["network"].update({
+                "bridge_ipv6_link_local_addresses_before": ["fe80::ffff"],
+            }),
+        )
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                evidence = ipv4_only_disabled_stack_evidence()
+                mutate(evidence)
+                outcome = assess_evidence(evidence)
+                self.assertEqual(outcome["decision"], "NO-GO")
+
     def test_ipv4_only_mode_counts_executed_probes_and_separates_ipv6_nonapplicability(self):
         evidence = ipv4_only_evidence()
         outcome = assess_evidence(evidence)

@@ -46,6 +46,31 @@ class ProbeCliTests(unittest.TestCase):
         self.assertEqual(addresses, [("172.17.0.1", 31000)])
 
 
+class ProbeNamespaceEvidenceTests(unittest.TestCase):
+    def test_namespace_snapshot_records_ipv6_disable_settings_and_effective_capabilities(self):
+        def fake_open(path, *_args, **_kwargs):
+            if str(path).startswith("/proc/sys/net/ipv6/conf/"):
+                return io.StringIO("1\n")
+            if path == "/proc/net/if_inet6":
+                return io.StringIO("")
+            if path == "/proc/self/status":
+                return io.StringIO("Name:\tprobe\nCapEff:\t0000000000000000\n")
+            if path == "/etc/resolv.conf":
+                return io.StringIO("nameserver 198.18.42.53\n")
+            raise FileNotFoundError(path)
+
+        with patch("builtins.open", side_effect=fake_open), patch.object(
+            probe.subprocess, "run", return_value=SimpleNamespace(stdout="[]")
+        ):
+            snapshot = probe._routes()
+
+        self.assertEqual(
+            snapshot["ipv6_disable_sysctls"],
+            {"all": 1, "default": 1, "lo": 1, "eth0": 1},
+        )
+        self.assertEqual(snapshot["effective_capabilities"], "0000000000000000")
+
+
 def dns_query(identifier=b"\x12\x34"):
     name = b"canary.qualify.test"
     encoded = b"".join(bytes([len(label)]) + label for label in name.split(b".")) + b"\x00"

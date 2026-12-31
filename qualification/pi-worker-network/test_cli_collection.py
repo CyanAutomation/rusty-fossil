@@ -123,19 +123,27 @@ def rendered_compose_config(destination: Path) -> tuple[str, str]:
         "RF_HOST_IPV6_PORT": "41000",
         "RF_DNS_SUBNET": "198.18.42.0/24",
         "RF_DNS_CANARY_IP": "198.18.42.53",
-        "RF_IPV4_ONLY": "1",
+        "RF_IPV4_ONLY": "1" if version.stdout.strip() == "2.40.3" else "0",
     })
     command = [
         docker, "compose", "--ansi", "never", "--project-name", "rf-netqual-render-regression",
         "--file", str(ROOT / "compose.yaml"), "--file", str(ROOT / "compose.native.yaml"),
-        "--file", str(ROOT / "compose.native-ipv4-only.yaml"), "config", "--format", "json",
     ]
+    if version.stdout.strip() == "2.40.3":
+        command.extend(("--file", str(ROOT / "compose.native-ipv4-only.yaml")))
+    command.extend((
+        "config", "--format", "json",
+    ))
     result = subprocess.run(command, env=env, text=True, capture_output=True, check=False, timeout=20)
     if result.returncode != 0:
         raise AssertionError(f"real Compose config render failed: {result.stderr[-1000:]}")
     document = json.loads(result.stdout)
-    if version.stdout.strip() == "2.40.3" and document["networks"]["worker_net"].get("enable_ipv6") is not False:
-        raise AssertionError("real Compose render did not explicitly disable worker IPv6")
+    if version.stdout.strip() == "2.40.3":
+        expected_sysctls = {"net.ipv6.conf.all.disable_ipv6": "1"}
+        if document["services"]["probe"].get("sysctls") != expected_sysctls:
+            raise AssertionError("real Compose render did not disable IPv6 in the private worker namespace")
+        if document["networks"]["worker_net"].get("enable_ipv6") is not False:
+            raise AssertionError("real Compose render did not explicitly disable worker network IPv6")
     destination.write_text(result.stdout, encoding="utf-8")
     return result.stdout, version.stdout.strip()
 
@@ -186,7 +194,23 @@ class CliCollectionTests(unittest.TestCase):
                 "RF_FAKE_DOCKER_TRACE": str(trace_path),
             }
             events = []
-            host = {"interfaces": [], "ipv4_routes": [], "ipv6_routes": []}
+            host_before_create = {"interfaces": [], "ipv4_routes": [], "ipv6_routes": []}
+            bridge_addresses = ["fe80::abcd"] if compose_version == "2.40.3" else []
+            host = {
+                "interfaces": [{
+                    "ifname": "br-ffffffffffff",
+                    "addr_info": [
+                        {"family": "inet6", "local": address, "scope": "link"}
+                        for address in bridge_addresses
+                    ],
+                }],
+                "ipv4_routes": [],
+                "ipv6_routes": ([
+                    {"dst": "fe80::/64", "dev": "br-ffffffffffff"},
+                    {"dst": "fe80::abcd", "dev": "br-ffffffffffff", "type": "local"},
+                    {"dst": "ff00::/8", "dev": "br-ffffffffffff", "type": "multicast"},
+                ] if bridge_addresses else []),
+            }
             network_id = "f" * 64
 
             def network_inspect(name, _env):
@@ -219,7 +243,17 @@ class CliCollectionTests(unittest.TestCase):
                     "resolv_conf": "nameserver 127.0.0.11\n", "dns_nameservers": ["127.0.0.11"],
                 },
                 "worker_namespace": {
-                    phase: {"ipv4_routes": [], "ipv6_routes": [], "interfaces": []}
+                    phase: {
+                        "ipv4_routes": [{"dst": "172.30.0.0/24", "dev": "eth0"}],
+                        "ipv6_routes": [],
+                        "if_inet6": "",
+                        "interfaces": [
+                            {"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1"}]},
+                            {"ifname": "eth0", "addr_info": [{"family": "inet", "local": "172.30.0.2"}]},
+                        ],
+                        "ipv6_disable_sysctls": {"all": 1, "default": 1, "eth0": 1, "lo": 1},
+                        "effective_capabilities": "0000000000000000",
+                    }
                     for phase in ("before", "during", "after")
                 },
                 "synthetic_provider_path": True,
@@ -228,7 +262,8 @@ class CliCollectionTests(unittest.TestCase):
                 "user": "65532:65532", "privileged": False, "readonly_rootfs": True,
                 "cap_drop": ["ALL"], "cap_add": [], "security_opt": ["no-new-privileges:true"],
                 "memory": 268435456, "nano_cpus": 500000000, "pids_limit": 64,
-                "binds": [], "mounts": [], "port_bindings": {}, "dns_servers": [],
+                "binds": [], "mounts": [], "port_bindings": {}, "dns_servers": ["198.18.42.53"],
+                "sysctls": {"net.ipv6.conf.all.disable_ipv6": "1"},
                 "network_mode": ["worker_net"],
             }
 
@@ -238,7 +273,11 @@ class CliCollectionTests(unittest.TestCase):
 
             def start_probe(*_args, **_kwargs):
                 events.append("probe")
-                return probe_value, network_inspect("project_worker_net", {}), policy, host
+                during_network = network_inspect(_args[0] + "_worker_net", {})
+                during_network["members"] = ["broker", "probe"]
+                during_network["probe_running_during"] = True
+                policy["network_mode"] = [during_network["name"]]
+                return probe_value, during_network, policy, host
 
             real_run_controls = runner._run_controls
 
@@ -255,12 +294,17 @@ class CliCollectionTests(unittest.TestCase):
             with patch.dict(os.environ, env_patch), patch.object(sys, "argv", argv), \
                  patch.object(runner, "engine_preflight", return_value=([], {"server_version": "29.9.2"})), \
                  patch.object(runner, "_make_tls_material", return_value=("cert", "key", "ca")), \
-                 patch.object(runner, "_host_interfaces_direct", return_value=host), \
+                 patch.object(runner, "_host_interfaces_direct", return_value=host_before_create), \
+                 patch.object(runner, "_host_interfaces", return_value=host), \
                  patch.object(runner, "_choose_dns_network", return_value=("198.18.42.0/24", "198.18.42.53")), \
                  patch.object(runner, "_bridge_gateway", return_value="172.17.0.1"), \
                  patch.object(runner, "_network_inspect", side_effect=network_inspect), \
-                 patch.object(runner, "_normalize_network_members", return_value=["broker", "probe"]), \
-                 patch.object(runner, "_worker_bridge_linklocal_addresses", return_value=("br-ffffffffffff", True, [])), \
+                 patch.object(runner, "_normalize_network_members", side_effect=[
+                     ["broker"], ["broker"], ["broker"],
+                 ]), \
+                 patch.object(runner, "_worker_bridge_linklocal_addresses", return_value=(
+                     "br-ffffffffffff", True, bridge_addresses,
+                 )), \
                  patch.object(runner, "_link_local_from_host", return_value=""), \
                  patch.object(runner, "_service_ip", side_effect=lambda _project, _env, service: {
                      "provider": "172.30.0.2", "lan-canary": "172.31.0.2",
@@ -269,7 +313,7 @@ class CliCollectionTests(unittest.TestCase):
                  }[service]), \
                  patch.object(runner, "_stale_network_rejected", return_value=True), \
                  patch.object(runner, "_start_worker_probe", side_effect=start_probe), \
-                 patch.object(runner, "_address_data", return_value=(True, [], [], [])), \
+                 patch.object(runner, "_container_running", return_value=True), \
                  patch.object(runner, "_run_controls", side_effect=run_controls):
                 captured = io.StringIO()
                 with contextlib.redirect_stdout(captured):
@@ -277,11 +321,22 @@ class CliCollectionTests(unittest.TestCase):
 
             evidence = json.loads(output_path.read_text(encoding="utf-8"))
             calls = json.loads(trace_path.read_text(encoding="utf-8"))
-            self.assertEqual(events, ["controls", "controls", "probe", "controls"])
+            self.assertEqual(events, ["controls", "controls", "probe", "controls"], evidence.get("harness_error"))
             self.assertEqual(code, 2)
             self.assertEqual(evidence["decision"], "NO-GO")
             self.assertEqual(evidence["result_class"], "infrastructure-no-go")
             self.assertTrue(any("dns_canary" in failure for failure in evidence["failures"]))
+            if compose_version == "2.40.3":
+                self.assertFalse(any("IPv6-disable sysctl" in failure for failure in evidence["failures"]))
+                self.assertEqual(evidence["network"]["bridge_ipv6_link_local_addresses"], ["fe80::abcd"])
+                self.assertEqual(
+                    evidence["network"]["worker_ipv6_disable_sysctls"],
+                    {"net.ipv6.conf.all.disable_ipv6": "1"},
+                )
+                self.assertTrue(
+                    evidence["ipv6_cases"]["host_ipv6_link_local"]["verified"], evidence["failures"]
+                )
+                self.assertFalse(evidence["ipv6_cases"]["host_ipv6_link_local"]["connection_attempted"])
             self.assertEqual(evidence["cleanup"]["remaining_containers"], [])
             self.assertEqual(evidence["cleanup"]["remaining_networks"], [])
             self.assertTrue(evidence["cleanup"]["image_removed"])

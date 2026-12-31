@@ -1,3 +1,7 @@
 networks:
   worker_net:
     enable_ipv6: false
+services:
+  probe:
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"

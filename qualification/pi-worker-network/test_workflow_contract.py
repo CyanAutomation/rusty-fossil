@@ -1,3 +1,4 @@
+import re
 import unittest
 from pathlib import Path
 
@@ -40,7 +41,18 @@ class WorkflowContractTests(unittest.TestCase):
     def test_ci_renders_ipv4_only_overlay_with_explicit_ipv6_disable(self):
         self.assertIn("compose.native-ipv4-only.yaml", self.workflow)
         self.assertIn('worker.get("enable_ipv6") is not False', self.workflow)
+        self.assertIn('document["services"]["probe"].get("sysctls")', self.workflow)
+        self.assertIn('net.ipv6.conf.all.disable_ipv6', self.workflow)
         self.assertIn('document["services"]["host-canary"]["environment"].get("RF_IPV4_ONLY")', self.workflow)
+
+    def test_agentlab_runbook_requires_operator_supplied_merged_main_sha(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("exact reviewed and approved commit already merged to `origin/main`", readme)
+        self.assertIn("REVIEWED_MAIN_SHA='<full SHA supplied by the approving operator>'", readme)
+        self.assertIn('git merge-base --is-ancestor "$REVIEWED_MAIN_SHA" FETCH_HEAD', readme)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$REVIEWED_MAIN_SHA"', readme)
+        agentlab = readme.split("### Agentlab ARM64 Pi procedure", 1)[1]
+        self.assertNotRegex(agentlab, r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])")
 
 if __name__ == "__main__":
     unittest.main()

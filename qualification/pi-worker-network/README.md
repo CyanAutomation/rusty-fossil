@@ -47,10 +47,11 @@ server's request counter immediately before and after worker execution; a
 changed counter is a network failure even if the worker did not receive a DNS
 reply. No in-container placeholder values participate in that comparison.
 Every connection and DNS probe has a 1.5 second timeout. An absent or
-unreachable positive control, unverified worker-bridge link-local address
-absence, missing per-address probe/comparator, unexpected membership, network
-address/default route, or reachable denied canary produces `NO-GO`; it is never
-treated as a skip or a pass.
+unreachable positive control, incomplete bridge or worker namespace evidence,
+unexpected membership, a worker address/default route, or reachable denied
+canary produces `NO-GO`; it is never treated as a skip or a pass. Dual-stack
+mode additionally requires its scoped IPv6 probes and comparators. IPv4-only
+mode uses a separate worker namespace disable policy described below.
 The CI outcome gate requires all nine positive controls, all eight attempted
 probes, valid per-query DNS timeouts, and verified cleanup before it accepts a
 completed candidate `NO-GO` as a test result.
@@ -102,16 +103,42 @@ runtime Compose profile, enable the Pi worker network, or authorize worker
 activation. The `inhibit-ipv4` profile cannot use this mode and is not enabled
 as a compatibility fallback.
 
+Docker Engine 26.0 changed IPv4-only containers to retain IPv6 on loopback by
+default. The overlay therefore also sets
+`net.ipv6.conf.all.disable_ipv6=1` on only the disposable `probe` service. This
+is a namespaced container sysctl; it does not change host or daemon settings.
+Docker documents this Engine 26 behavior and Compose setting in its [26.0
+release notes](https://docs.docker.com/engine/release-notes/26.0/). The Linux
+kernel documents that writing `conf/all/disable_ipv6` updates the default and
+per-interface values, that reading `all` alone is not proof, and that disabling
+an interface removes its addresses and routes in the [IP sysctl
+reference](https://docs.kernel.org/networking/ip-sysctl.html).
+The harness verifies the rendered Compose setting, Docker's inspected
+`HostConfig.Sysctls`, the `all`, `default`, `lo`, and `eth0` disable values
+inside the worker before, during, and after the probe, and an effective
+capability mask of zero in each snapshot. It also requires the worker to run
+non-root with all capabilities dropped, no capabilities added, no privileged
+mode, no host bind or non-tmpfs mount, and exactly one worker-network
+attachment. Because the namespace sysctl is set before the worker starts and
+the process has no effective `CAP_NET_ADMIN`, `CAP_NET_RAW`, or `CAP_SYS_ADMIN`,
+the worker cannot re-enable or reconfigure IPv6 through its network namespace.
+
 The harness records actual network inspect flags and IPv4-only IPAM before,
 during, and after the worker probe, with stable network identity, options, and
 expected membership at every phase. It records the effective host bridge's
 addresses and routes and the same worker container namespace's IPv4/IPv6
-addresses and routes before, during, and after the probe. The worker's default
-bridge `EnableIPv6=false` value alone is not proof. Missing or malformed data,
-identity/address/route drift, any IPv6 IPAM, a usable non-loopback IPv6 address
-or route, or any IPv6 connection attempt fails closed. The IPv6 link-local
-case is recorded separately as verified not applicable; no IPv6 client
-connection or host IPv6 canary listener is started in this mode.
+addresses, routes, disable sysctls, and capabilities before, during, and after
+the probe. Linux may retain a kernel-generated link-local address and
+link-local/local/anycast/multicast routes on the host bridge even when Docker
+IPAM IPv6 is disabled. Those host-side entries are recorded and must be stable
+and scoped to that bridge; they do not establish that the worker has an IPv6
+path. Global bridge addresses or out-of-scope routes fail closed. Any IPv6
+address or route remaining in the worker namespace, a missing or contradictory
+sysctl/capability observation, malformed or stale evidence, or identity/address
+drift fails closed. The IPv6 link-local case is recorded separately as
+verified not applicable only when this complete namespace-disable proof is
+present. No IPv6 client connection or host IPv6 canary listener is started in
+this mode.
 
 IPv4-only mode requires seven genuinely executed probes and eight positive
 control entries: broker HTTPS and broker-to-synthetic-provider, plus provider,
@@ -140,7 +167,11 @@ Pull request CI runs the parser/probe regressions and renders both Compose
 profiles with exact Compose 2.26.1 and 2.40.3 binaries after checking each
 release's published checksum. Rendering verifies the effective network driver
 options and that the synthetic worker has only its worker-network attachment.
-This CI does not start Docker or report network qualification.
+With Compose 2.40.3 it also renders the IPv4-only overlay and verifies the
+worker namespace sysctl. The CLI-path regression uses a real formatted Compose
+document and a controlled fake Docker executable to exercise collection and
+fail-closed reporting without starting a Docker daemon. This CI does not start
+Docker or report network qualification.
 
 An earlier four-cell hosted run used pinned DIND images on AMD64 and ARM64.
 These were upstream OCI images, not Debian `docker.io` package tests. The two
@@ -243,14 +274,51 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
 
 ### Agentlab ARM64 Pi procedure (separate operator approval required)
 
-The parser correction is pinned to source commit
-`955ae64088d4fce9ba8d5e967a68431fbe6a1255`, based on reviewed main commit
-`846894745ae682b707cff2035d66e07a96ebfcaa`. Stage that exact source commit on
-Agentlab and verify `git rev-parse HEAD` before using this procedure. The prior
-Agentlab attempt exited 2 before worker probes: 0/7 probes, 0/8 controls, IPv6
-unverified. Cleanup removed only its project resources and image, removed its
-temporary Compose config, preserved all six retained volumes, and performed no
-activation. That result remains an infrastructure `NO-GO`.
+Before staging source for Agentlab, the operator must supply the full SHA of the
+exact reviewed and approved commit already merged to `origin/main`. This
+runbook has no default source SHA. Do not substitute a PR candidate, copy a
+historical commit, or use the checkout's `HEAD` without comparing it to the
+operator-supplied SHA. In a trusted staging checkout, verify the supplied
+commit is present in fetched `origin/main`, then stage that exact commit:
+
+```sh
+set -eu
+REVIEWED_MAIN_SHA='<full SHA supplied by the approving operator>'
+case "$REVIEWED_MAIN_SHA" in
+  *[!0123456789abcdef]*|'')
+    printf 'REVIEWED_MAIN_SHA must be a full lowercase commit SHA\n' >&2
+    exit 1
+    ;;
+esac
+test "${#REVIEWED_MAIN_SHA}" -eq 40
+git fetch --no-tags origin refs/heads/main
+git cat-file -e "${REVIEWED_MAIN_SHA}^{commit}"
+git merge-base --is-ancestor "$REVIEWED_MAIN_SHA" FETCH_HEAD
+git checkout --detach "$REVIEWED_MAIN_SHA"
+test "$(git rev-parse HEAD)" = "$REVIEWED_MAIN_SHA"
+test -z "$(git status --porcelain)"
+```
+
+On Agentlab, verify the staged checkout against the same operator-supplied SHA
+before using this procedure:
+
+```sh
+set -eu
+REVIEWED_MAIN_SHA='<same full SHA supplied by the approving operator>'
+test "$(git rev-parse HEAD)" = "$REVIEWED_MAIN_SHA"
+test -z "$(git status --porcelain)"
+```
+
+If the exact approved SHA cannot be supplied and verified, stop before the
+physical run.
+
+The sanitized 31 December Agentlab evidence reached all seven IPv4-only probes
+and eight controls but exited 2 because the host bridge had a kernel-generated
+link-local IPv6 address and the worker's no-attempt evidence was unverified.
+It did not establish worker IPv6 reachability or absence. Cleanup removed only
+the project's resources and unique image, removed its temporary Compose config,
+preserved all six retained volumes, and performed no activation. That result
+remains an infrastructure `NO-GO`.
 
 This procedure is not authorization to use the physical host. Before invoking
 the harness, the Agentlab owner/operator must separately approve exclusive
@@ -276,10 +344,12 @@ Replace the two package provenance strings below with exact locally observed
 package IDs, or `not-applicable` only when the corresponding component is an
 upstream/manual installation rather than a Debian package. The command creates
 one uniquely named Compose project, its labeled networks and containers, and a
-uniquely tagged canary image. It binds the random IPv4 host listener only to
-the default Docker bridge address. It makes no IPv6 connection and starts no
-IPv6 canary listener. Cleanup removes only that project and its unique image;
-it never prunes Docker or deletes volumes, base images, or build cache.
+uniquely tagged canary image. In IPv4-only mode it binds the random IPv4 host
+listener only to the default Docker bridge address, applies the IPv6-disable
+sysctl only to the probe's private network namespace, makes no IPv6 connection,
+and starts no IPv6 canary listener. It does not alter the host or Docker daemon
+IPv6 settings. Cleanup removes only that project and its unique image; it
+never prunes Docker or deletes volumes, base images, or build cache.
 
 ```sh
 unset DOCKER_CONTEXT
@@ -313,9 +383,11 @@ python3 qualification/pi-worker-network/run_network_qualification.py \
 
 The harness result remains `PROBES-PASSED-NO-ACTIVATION`; it does not qualify
 the production Pi worker runtime or authorize dispatch. Review the exact host,
-package, network, control, and cleanup evidence. Offline parser, unit, or
-Compose-render checks cannot substitute for this physical run. Previous
-Agentlab startup and IPv4 comparator evidence is not worker isolation evidence.
+package, network, control, namespace sysctl, capability, and cleanup evidence.
+Offline parser, unit, or Compose-render checks cannot substitute for this
+physical run. The 31 December host-bridge link-local observation alone does
+not prove worker escape or worker IPv6 absence. No run of this namespace policy
+has been performed on Agentlab yet.
 
 The run creates Docker networks and containers and starts synthetic host-network
 listeners on random ports. In dual-stack mode it binds IPv4/IPv6 listeners to

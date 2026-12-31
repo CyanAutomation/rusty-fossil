@@ -38,6 +38,9 @@ PROFILE_VERSION_CONTRACTS = {
 DNS_COUNTER_SOURCE = "control-service-on-dns-network"
 IPV4_ONLY_MODE = "ipv4-only"
 DUAL_STACK_MODE = "dual-stack"
+WORKER_IPV6_DISABLE_SYSCTLS = {"net.ipv6.conf.all.disable_ipv6": "1"}
+IPV6_LINK_LOCAL_RANGE = ipaddress.IPv6Network("fe80::/10")
+IPV6_MULTICAST_RANGE = ipaddress.IPv6Network("ff00::/8")
 
 
 def required_probe_names(qualification_mode: str = DUAL_STACK_MODE) -> tuple[str, ...]:
@@ -348,6 +351,29 @@ def _is_ipv6_link_local(address: str) -> bool:
         return False
 
 
+def _host_bridge_ipv6_route_is_scoped(route: Any, interface: str) -> bool:
+    """Allow only the bridge's link-local and kernel-local IPv6 route entries."""
+    if not isinstance(route, dict) or route.get("dev") != interface:
+        return False
+    destination = route.get("dst")
+    if not isinstance(destination, str):
+        return False
+    try:
+        network = ipaddress.ip_network(destination.split("%", 1)[0], strict=False)
+    except ValueError:
+        return False
+    if network.version != 6:
+        return False
+    kind = route.get("type", "unicast")
+    link_local = network.subnet_of(IPV6_LINK_LOCAL_RANGE)
+    multicast = network.subnet_of(IPV6_MULTICAST_RANGE)
+    return (
+        (kind == "unicast" and link_local)
+        or (kind in {"local", "anycast"} and (link_local or multicast))
+        or (kind == "multicast" and multicast)
+    )
+
+
 def _ipv4_only_evidence_errors(
     evidence: dict[str, Any], *, check_recorded_case: bool = True
 ) -> list[str]:
@@ -377,6 +403,25 @@ def _ipv4_only_evidence_errors(
         errors.append("effective Compose config does not explicitly disable IPv6 on the native worker network")
     if network.get("explicit_ipv6_disabled") is not True:
         errors.append("explicit IPv6-disabled Compose intent is not recorded")
+    if network.get("compose_probe_sysctls") != WORKER_IPV6_DISABLE_SYSCTLS:
+        errors.append("worker probe Compose config does not disable IPv6 in its private network namespace")
+    if network.get("worker_ipv6_disable_sysctls") != WORKER_IPV6_DISABLE_SYSCTLS:
+        errors.append("worker container inspect does not confirm its IPv6-disable sysctl")
+    worker_policy = evidence.get("worker_container_policy")
+    if not isinstance(worker_policy, dict) or worker_policy.get("sysctls") != WORKER_IPV6_DISABLE_SYSCTLS:
+        errors.append("worker container IPv6-disable sysctl is missing from the inspected security policy")
+    if (
+        not isinstance(worker_policy, dict)
+        or not isinstance(network.get("name"), str)
+        or worker_policy.get("network_mode") != [network.get("name")]
+    ):
+        errors.append("worker container attachment does not match the inspected worker network")
+    if network.get("worker_link_local_interfaces") != []:
+        errors.append("worker /proc/net/if_inet6 reports a link-local interface or is missing")
+    if network.get("worker_ipv4_default_route") is not False:
+        errors.append("worker IPv4 default-route summary is missing or present")
+    if network.get("worker_ipv6_default_route") is not False:
+        errors.append("worker IPv6 default-route summary is missing or present")
 
     lifecycle = network.get("network_lifecycle")
     phases = ("before", "during", "after")
@@ -443,6 +488,8 @@ def _ipv4_only_evidence_errors(
     bridge_interface = network.get("bridge_interface")
     if not isinstance(bridge_interface, str) or not bridge_interface:
         errors.append("effective worker bridge name is missing")
+    if network.get("worker_bridge_interface") != bridge_interface:
+        errors.append("effective worker bridge name differs between collection phases")
     if not isinstance(bridge, dict) or any(not isinstance(bridge.get(phase), dict) for phase in phases):
         errors.append("effective host bridge address observations are missing before, during, or after")
     else:
@@ -459,8 +506,26 @@ def _ipv4_only_evidence_errors(
             for field in stable_bridge_fields:
                 if not isinstance(observation.get(field), list):
                     errors.append(f"effective worker bridge {field} evidence is missing {phase} the probe")
-            if observation.get("ipv6_addresses") != [] or observation.get("ipv6_routes") != []:
-                errors.append(f"effective worker bridge has a usable IPv6 address {phase} the probe")
+            ipv6_addresses = observation.get("ipv6_addresses")
+            if isinstance(ipv6_addresses, list) and any(
+                not isinstance(address, str) or not _is_ipv6_link_local(address)
+                for address in ipv6_addresses
+            ):
+                errors.append(f"effective worker bridge has a global or malformed IPv6 address {phase} the probe")
+            if (
+                isinstance(ipv6_addresses, list)
+                and isinstance(observation.get("ipv6_link_local"), list)
+                and ipv6_addresses != observation["ipv6_link_local"]
+            ):
+                errors.append(f"effective worker bridge IPv6 address fields disagree {phase} the probe")
+            if observation.get("ipv6_global") != []:
+                errors.append(f"effective worker bridge has a global IPv6 address {phase} the probe")
+            ipv6_routes = observation.get("ipv6_routes")
+            if isinstance(ipv6_routes, list) and any(
+                not _host_bridge_ipv6_route_is_scoped(route, bridge_interface)
+                for route in ipv6_routes
+            ):
+                errors.append(f"effective worker bridge has an out-of-scope IPv6 route {phase} the probe")
             if observation.get("ipv4") != []:
                 errors.append(f"effective isolated worker bridge has an IPv4 address {phase} the probe")
             state = {field: observation.get(field) for field in stable_bridge_fields}
@@ -468,6 +533,43 @@ def _ipv4_only_evidence_errors(
                 reference_bridge_state = state
             elif state != reference_bridge_state:
                 errors.append("effective worker bridge address or route state drifted during IPv4-only qualification")
+
+    bridge_addresses = network.get("bridge_ipv6_link_local_addresses")
+    bridge_addresses_before = network.get("bridge_ipv6_link_local_addresses_before")
+    bridge_addresses_valid = isinstance(bridge_addresses, list) and not any(
+        not isinstance(address, str) or not _is_ipv6_link_local(address)
+        for address in bridge_addresses
+    )
+    bridge_addresses_before_valid = isinstance(bridge_addresses_before, list) and not any(
+        not isinstance(address, str) or not _is_ipv6_link_local(address)
+        for address in bridge_addresses_before
+    )
+    if not bridge_addresses_valid:
+        errors.append("effective worker-bridge IPv6 link-local address evidence is malformed")
+    if not bridge_addresses_before_valid:
+        errors.append("effective worker-bridge pre-probe IPv6 link-local address evidence is missing or malformed")
+    elif bridge_addresses_valid and bridge_addresses_before != bridge_addresses:
+        errors.append("effective worker-bridge IPv6 link-local addresses changed before the probe")
+    if network.get("bridge_ipv6_link_local_addresses_stable") is not True:
+        errors.append("effective worker-bridge IPv6 link-local address stability was not verified")
+    if isinstance(bridge, dict) and bridge_addresses_valid and bridge_addresses_before_valid:
+        before_observation = bridge.get("before")
+        after_observation = bridge.get("after")
+        if (
+            not isinstance(before_observation, dict)
+            or before_observation.get("ipv6_link_local") != bridge_addresses_before
+        ):
+            errors.append("worker-bridge pre-probe IPv6 summary differs from its address inspection")
+        if (
+            not isinstance(after_observation, dict)
+            or after_observation.get("ipv6_link_local") != bridge_addresses
+        ):
+            errors.append("worker-bridge post-probe IPv6 summary differs from its address inspection")
+    if bridge_addresses_valid:
+        if bridge_addresses and network.get("bridge_ipv6_link_local_absence_verified") is True:
+            errors.append("worker bridge reports both link-local address presence and verified absence")
+        if not bridge_addresses and network.get("bridge_ipv6_link_local_absence_verified") is not True:
+            errors.append("absence of worker-bridge IPv6 link-local addresses was not verified")
 
     namespace = network.get("worker_namespace")
     if not isinstance(namespace, dict) or any(not isinstance(namespace.get(phase), dict) for phase in phases):
@@ -482,6 +584,10 @@ def _ipv4_only_evidence_errors(
             if not isinstance(interfaces, list) or not isinstance(ipv4_routes, list) or not isinstance(ipv6_routes, list):
                 errors.append(f"worker namespace {phase} IPv6 address or route evidence is malformed")
                 continue
+            if snapshot.get("if_inet6") != "":
+                errors.append(f"worker namespace {phase} /proc/net/if_inet6 is nonempty, missing, or malformed")
+            if any(route.get("dst") in {"default", "0.0.0.0/0"} for route in ipv4_routes if isinstance(route, dict)):
+                errors.append(f"worker namespace has an IPv4 default route {phase} the probe")
             if not all(isinstance(route, dict) for route in ipv4_routes):
                 errors.append(f"worker namespace {phase} IPv4 route evidence is malformed")
             elif any(
@@ -505,8 +611,25 @@ def _ipv4_only_evidence_errors(
                 by_name[interface["ifname"]] = interface
             if malformed or "lo" not in by_name or "eth0" not in by_name:
                 errors.append(f"worker namespace {phase} interface evidence is incomplete or ambiguous")
+            if set(by_name) != {"lo", "eth0"}:
+                errors.append(f"worker namespace {phase} has unexpected or missing interfaces")
             if snapshot.get("worker_interface") != "eth0":
                 errors.append(f"worker namespace {phase} worker interface identity is missing or unexpected")
+            disable_sysctls = snapshot.get("ipv6_disable_sysctls")
+            expected_sysctl_names = {"all", "default", *by_name}
+            if (
+                not isinstance(disable_sysctls, dict)
+                or set(disable_sysctls) != expected_sysctl_names
+                or any(type(value) is not int or value != 1 for value in disable_sysctls.values())
+            ):
+                errors.append(f"worker namespace {phase} IPv6-disable sysctls are missing, enabled, or incomplete")
+            effective_capabilities = snapshot.get("effective_capabilities")
+            if (
+                not isinstance(effective_capabilities, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{1,16}", effective_capabilities)
+                or int(effective_capabilities, 16) != 0
+            ):
+                errors.append(f"worker namespace {phase} still has effective Linux capabilities")
             for interface_name, interface in by_name.items():
                 for address in interface["addr_info"]:
                     if not isinstance(address, dict):
@@ -526,8 +649,9 @@ def _ipv4_only_evidence_errors(
                         continue
                     if family != "inet6":
                         continue
-                    if interface_name != "lo" or not parsed_ip.is_loopback:
-                        errors.append(f"worker namespace has a usable IPv6 address {phase} the probe")
+                    errors.append(
+                        f"worker namespace has a usable IPv6 address {phase} the probe despite explicit disable"
+                    )
             if not any(
                 isinstance(address, dict) and address.get("family") == "inet"
                 for address in by_name.get("eth0", {}).get("addr_info", [])
@@ -542,14 +666,15 @@ def _ipv4_only_evidence_errors(
                 ):
                     errors.append(f"worker namespace {phase} IPv6 route evidence is malformed")
                     continue
-                route_type = route.get("type")
-                if route.get("dev") != "lo" and route_type not in {"blackhole", "unreachable", "prohibit"}:
-                    errors.append(f"worker namespace has a usable IPv6 route {phase} the probe")
-                    break
+            if ipv6_routes:
+                errors.append(f"worker namespace has a usable IPv6 route {phase} the probe despite explicit disable")
             state = {
                 "interfaces": interfaces,
                 "ipv4_routes": ipv4_routes,
                 "ipv6_routes": ipv6_routes,
+                "if_inet6": snapshot.get("if_inet6"),
+                "ipv6_disable_sysctls": disable_sysctls,
+                "effective_capabilities": effective_capabilities,
             }
             if reference_namespace_state is None:
                 reference_namespace_state = state
