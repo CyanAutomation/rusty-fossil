@@ -61,6 +61,28 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(combined.GateError):
                 combined.verify_db(path, "run")
 
+    def test_diagnostics_exclude_unrecognized_log_content(self):
+        raw = "secret=private-token managed assignment claim failed\nprivate-key=secret"
+        self.assertEqual(combined.classify_logs(raw), {"claim_failed": 1})
+        self.assertEqual(combined.classify_logs('disposition_reason="supervisor_launch_failed"'),
+                         {"supervisor_launch_failed": 1})
+
+    def test_cleanup_restores_owned_directory_permissions_without_following_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "scratch"
+            root.mkdir()
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / "file").write_text("fixture")
+            locked.chmod(0o550)
+            outside = Path(directory) / "outside"
+            outside.mkdir(mode=0o500)
+            (root / "link").symlink_to(outside, target_is_directory=True)
+            combined.remove_scratch(root)
+            self.assertFalse(root.exists())
+            self.assertEqual(outside.stat().st_mode & 0o777, 0o500)
+            outside.chmod(0o700)
+
     def test_instance_identity_and_private_files_are_bounded(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -172,6 +172,61 @@ def control(origin, ca, token, path, body=None, *, authorized=True):
         return json.load(response)
 
 
+# Only these fixed labels may be derived from service logs. Never retain a
+# message, request body, credential, path, or arbitrary error string.
+LOG_MARKERS = {
+    "managed assignment claim failed": "claim_failed",
+    "managed assignment failed local contract validation": "assignment_invalid",
+    "managed assignment is durably held": "assignment_held",
+    "managed assignment response could not be durably persisted": "claim_persist_failed",
+    "Managed assignment reached a local lifecycle disposition": "assignment_disposition",
+    "Docker start request returned an error": "docker_start_failed",
+    "execution stopped after Soyuz became unavailable": "soyuz_unavailable",
+    "optional supervisor heartbeat could not be persisted": "heartbeat_persist_failed",
+}
+DISPOSITION_REASONS = {
+    "managed_fleet_fixture_scope_mismatch", "soyuz_run_lookup_failed",
+    "supervisor_launch_failed", "supervisor_launch_accepted", "execution_gate_verification_failed",
+    "managed_assignment_provenance_hash_failed", "execution_descriptor_persist_failed",
+    "intake_slot_reservation_failed", "managed_claim_intent_persist_failed",
+    "start_authorization_persist_failed", "execution_slot_reservation_failed",
+    "soyuz_start_and_reconciliation_failed", "canonical_run_terminal",
+}
+
+
+def classify_logs(raw):
+    counts = {label: raw.count(marker) for marker, label in LOG_MARKERS.items() if marker in raw}
+    for reason in DISPOSITION_REASONS:
+        count = len(re.findall(r"\bdisposition_reason[=:]\s*\"?" + re.escape(reason) + r"\b", raw))
+        if count:
+            counts[reason] = count
+    return counts
+
+
+def remove_scratch(root):
+    # Workspace preparation deliberately makes some directories read-only.
+    # Restore access only to directories owned by this process, without
+    # following links or changing any path outside the unique scratch tree.
+    root = Path(root)
+    require(root.is_dir() and not root.is_symlink(), "invalid scratch directory")
+    root.chmod(root.stat().st_mode | 0o700)
+    for parent, dirs, _ in os.walk(root, topdown=True, followlinks=False):
+        for name in dirs:
+            child = Path(parent) / name
+            info = child.lstat()
+            if not child.is_symlink() and child.is_dir() and info.st_uid == os.geteuid():
+                child.chmod(info.st_mode | 0o700)
+    shutil.rmtree(root)
+
+
+def safe_states(rows, allowed):
+    counts = {}
+    for value, count in rows:
+        label = value if value in allowed else "other"
+        counts[label] = counts.get(label, 0) + count
+    return counts
+
+
 def create_source(repo, env):
     shutil.copy(ROOT / "worker/pi/test/fixture/README.md", repo / "README.md")
     git_env = dict(env, GIT_AUTHOR_NAME="Rusty Fossil Test",
@@ -522,6 +577,57 @@ class Fixture:
                               "worker_audit": dict(self.audit), "publications": 0,
                               "controller_restarted": True})
 
+    def capture_diagnostics(self):
+        """Capture bounded, allowlisted state before scoped teardown."""
+        diagnostics = {}
+        for role in ("controller", "supervisor"):
+            name = self.project + "-" + role
+            try:
+                item = json.loads(docker("container", "inspect", name))[0]
+                if item["Config"]["Labels"].get(LABEL) != self.id:
+                    continue
+                # Docker places container stderr on stderr.
+                result = command(["docker", "--host", LOCAL_DOCKER, "logs", "--tail", "300", name],
+                                 check=False)
+                diagnostics[role] = {"running": bool(item["State"]["Running"]),
+                                     "exit_code": int(item["State"]["ExitCode"]),
+                                     "markers": classify_logs(result.stdout + result.stderr)}
+            except (GateError, ValueError, KeyError, IndexError):
+                diagnostics[role] = {"unavailable": True}
+        try:
+            with sqlite3.connect((self.state / "fossil.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
+                diagnostics["claim_outbox"] = safe_states(
+                    db.execute("SELECT state, COUNT(*) FROM managed_claim_outbox GROUP BY state"),
+                    {"pending", "empty", "assigned", "held"})
+                diagnostics["runs"] = safe_states(
+                    db.execute("SELECT lifecycle_state, COUNT(*) FROM run_records GROUP BY lifecycle_state"),
+                    {"queue_observed", "message_validated", "canonical_run_checked", "claim_intent_persisted",
+                     "claim_authorized", "start_intent_persisted", "start_authorization_persisted",
+                     "execution_active", "cancellation_requested", "execution_terminal"})
+                diagnostics["launches"] = safe_states(
+                    db.execute("SELECT state, COUNT(*) FROM container_launches GROUP BY state"),
+                    {"launch_intent_persisted", "create_requested", "container_created", "start_requested",
+                     "container_running", "stop_requested", "container_exited", "cleanup_pending",
+                     "cleanup_completed", "manual_review_required"})
+                diagnostics["callbacks"] = safe_states(
+                    db.execute("SELECT delivery_state, COUNT(*) FROM callback_outbox GROUP BY delivery_state"),
+                    {"pending", "delivered", "blocked"})
+                diagnostics["occupied_slots"] = db.execute("SELECT COUNT(*) FROM execution_slot").fetchone()[0]
+        except (sqlite3.Error, OSError, AttributeError):
+            diagnostics["database_unavailable"] = True
+        try:
+            status = self.api("/__rf/combined/status")
+            diagnostics["signed_requests"] = {
+                kind: sum(event.get("kind") == kind for event in status["events"])
+                for kind in ("claim", "completed")}
+            diagnostics["faults"] = {key: int(status["control"][key]) for key in
+                                     ("hold_claim", "completion_lost")}
+        except (OSError, ValueError, KeyError, TypeError):
+            diagnostics["fixture_unavailable"] = True
+        if hasattr(self, "audit"):
+            diagnostics["worker_audit"] = dict(self.audit)
+        self.evidence["diagnostics"] = diagnostics
+
     def local_complete(self, run_id):
         try:
             return verify_db(self.state / "fossil.sqlite3", run_id)
@@ -630,6 +736,11 @@ def main():
     except (GateError, OSError, ValueError, sqlite3.Error) as error:
         evidence["failure_stage"] = stage
         evidence["failure"] = str(error) if isinstance(error, GateError) else type(error).__name__
+        if fixture and fixture.services_owned:
+            try:
+                fixture.capture_diagnostics()
+            except (GateError, OSError, ValueError, KeyError, sqlite3.Error):
+                fixture.evidence["diagnostics_unavailable"] = True
     finally:
         if fixture:
             evidence.update(fixture.evidence)
@@ -641,10 +752,11 @@ def main():
                 evidence["passed"] = False
         if scratch and evidence.get("scoped_cleanup", True):
             try:
-                shutil.rmtree(scratch)
+                remove_scratch(scratch)
                 evidence["temporary_files_removed"] = True
-            except OSError:
+            except OSError as error:
                 evidence["temporary_files_removed"] = False
+                evidence["cleanup_errno"] = error.errno
                 evidence["passed"] = False
         evidence["elapsed_seconds"] = round(time.time() - started, 2)
         evidence["exit_code"] = 0 if evidence["passed"] else 1
