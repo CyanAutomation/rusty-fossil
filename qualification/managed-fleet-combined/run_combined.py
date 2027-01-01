@@ -747,6 +747,17 @@ class Fixture:
         }
 
     def api(self, path, body=None, authorized=True):
+        if path.startswith("/__rf/receipt/"):
+            route = "receipt"
+        elif path.startswith("/__rf/combined/result/"):
+            route = "result"
+        elif path.startswith("/__rf/registry/"):
+            route = "registry"
+        elif path.startswith("/__rf/operator/"):
+            route = "operator"
+        else:
+            route = path
+        self.evidence["last_control_route"] = route
         return control(self.origin, self.ca, self.control_token, path, body,
                        authorized=authorized, connect_host=self.control_connect_host)
 
@@ -1038,29 +1049,39 @@ class Fixture:
 
     def exercise(self):
         self.negative_controls()
+        self.evidence["lifecycle_checkpoint"] = "negative_controls_passed"
         action = "/__rf/operator/lab_arm_1"
         self.api(action, {"action": "approve", "expectedFingerprint": self.fingerprint,
                           "capacity": 1, "capabilities": ["task:patch"]})
+        self.evidence["lifecycle_checkpoint"] = "node_approved"
         self.api(action, {"action": "enable", "expectedFingerprint": self.fingerprint})
+        self.evidence["lifecycle_checkpoint"] = "node_enabled"
         readback_counts = [self.registry_readback(0)]
+        self.evidence["lifecycle_checkpoint"] = "initial_registry_readback"
         if not self.private_sidecar:
             self.signed_controls("invalid")
         self.start_audit()
         submitted = self.api("/__rf/submit", REQUEST)
         run_id = submitted.get("data", {}).get("id", "")
         require(re.fullmatch(r"[0-9a-f-]{36}", run_id), "missing run identity")
+        self.evidence["lifecycle_checkpoint"] = "synthetic_run_submitted"
         wait_for("local queue receipt", lambda: self.api("/__rf/receipt/" + run_id)["received"], 120)
+        self.evidence["lifecycle_checkpoint"] = "queue_receipt_confirmed"
         def held_claim():
             events = self.api("/__rf/combined/status")["events"]
             return any(e["kind"] == "claim" for e in events)
         wait_for("committed claim with lost response", held_claim, 240)
+        self.evidence["lifecycle_checkpoint"] = "claim_committed_response_lost"
         readback_counts.append(self.registry_readback(1))
         docker("stop", "--time", "20", self.controller, timeout=40)
+        self.evidence["lifecycle_checkpoint"] = "controller_stopped_during_held_claim"
         if not self.private_sidecar:
             self.signed_controls("busy")
         self.api("/__rf/combined/release", {})
+        self.evidence["lifecycle_checkpoint"] = "claim_response_released"
         docker("start", self.controller)
         wait_for("restarted controller readiness", self.ready, 120)
+        self.evidence["lifecycle_checkpoint"] = "controller_restarted"
         def completed():
             require(not launch_requires_review(self.state / "fossil.sqlite3"),
                     "supervisor marked the launch for manual review")
@@ -1070,6 +1091,7 @@ class Fixture:
                 e.get("attempts", 1) for e in events if e["kind"] == "completed")
             return status if completed_attempts >= 2 else None
         status = wait_for("trusted completion replay", completed, 420)
+        self.evidence["lifecycle_checkpoint"] = "completion_replay_observed"
         if self.private_sidecar:
             claims, completions = check_redacted_replay(status["events"])
             completion_lost = status["control"]["completionResponseLost"]
@@ -1086,6 +1108,7 @@ class Fixture:
             return result if run_status == "completed" and \
                 counts.get("run.completed") == 1 else None
         result = wait_for("single terminal event", terminal, 120)
+        self.evidence["lifecycle_checkpoint"] = "single_terminal_event_observed"
         readback_counts.append(self.registry_readback(0))
         counts = {e["type"]: e["count"] for e in result["events"]}
         require(counts.get("run.claimed") == 1 and counts.get("run.started") == 1,
@@ -1103,6 +1126,7 @@ class Fixture:
         require(self.audit == {"creates": 1, "starts": 1, "valid": True},
                 "worker count, network or security policy mismatch")
         self.evidence.update(db_evidence)
+        self.evidence["lifecycle_checkpoint"] = "cleanup_and_worker_audit_verified"
         self.evidence.update({"claim_attempts": claims, "completion_attempts": completions,
                               "registry_remote_assignment_counts": readback_counts,
                               "registry_fingerprint_match": True,
@@ -1314,6 +1338,14 @@ def main():
     except (GateError, OSError, ValueError, sqlite3.Error) as error:
         evidence["failure_stage"] = stage
         evidence["failure"] = str(error) if isinstance(error, GateError) else type(error).__name__
+        if fixture and fixture.evidence.get("lifecycle_checkpoint"):
+            evidence["failure_checkpoint"] = fixture.evidence["lifecycle_checkpoint"]
+        if fixture and fixture.evidence.get("last_control_route"):
+            evidence["failure_route"] = fixture.evidence["last_control_route"]
+        if isinstance(error, urllib.error.HTTPError):
+            evidence["failure_http_status"] = error.code
+        elif isinstance(error, urllib.error.URLError):
+            evidence["failure_transport_type"] = type(error.reason).__name__
         if fixture and fixture.services_owned:
             try:
                 fixture.capture_diagnostics()
