@@ -69,9 +69,12 @@ hosted native ARM64 job that runs the full signed lifecycle through the exact
 new sidecar entry point. Wrangler stays on `127.0.0.1:18443` in its own scratch
 state; the job exercises a temporary SSH reverse forward with `GatewayPorts
 no` and strict host-key verification, then a bounded relay bound only to the
-gateway of the run-owned internal Docker bridge. The relay narrows its peer
-allowlist to the controller's exact address and forwards only to the reverse
-listener on loopback. The same job checks TLS, signed handler denials, source
+gateway of the run-owned internal Docker bridge. The relay reserves and
+verifies distinct exact addresses for the controller and supervisor, then
+narrows its peer allowlist to those two addresses and forwards only to the
+reverse listener on loopback. Redacted role-derived counters require both
+trusted services to establish traffic over the route. The same job checks
+TLS, signed handler denials, source
 network comparators (including a same-bridge sibling and a synthetic
 LAN-equivalent bridge), and fail-closed tunnel and relay loss before running
 the synthetic lifecycle. The synthetic LAN comparator does not prove physical

@@ -71,11 +71,14 @@ readback, and cleanup. The private transport qualification starts a temporary
 OpenSSH server with `GatewayPorts no`, strict temporary host-key verification,
 and an exact loopback reverse forward to the sidecar. A bounded peer-restricted
 relay binds only the isolated Docker bridge gateway at port 18443 and forwards
-only to that loopback SSH listener. Its peer rule narrows to the controller's
-reserved exact `/32`; independent positive controls cover a same-bridge
+only to that loopback SSH listener. It reserves distinct exact IPAM addresses
+for the controller and supervisor, verifies each before and after start, and
+narrows the peer rule to those two `/32`s with redacted role-derived route
+counters. Independent positive controls cover a same-bridge
 sibling, the worker network, a second internal bridge, and a **synthetic
 LAN-equivalent** bridge. The latter does not establish physical LAN behavior.
-It also checks exact-host TLS and denial on tunnel and relay loss. No host
+Both trusted services must establish traffic through the narrowed route. It
+also checks exact-host TLS and denial on tunnel and relay loss. No host
 port is published, and the worker network remains internal and isolated. The test
 audits one worker launch, one logical claim/start/completion, assignment
 counts 0→1→0, zero publications, and released slots. This synthetic hosted

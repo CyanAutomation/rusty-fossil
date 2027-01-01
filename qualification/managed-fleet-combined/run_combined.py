@@ -155,55 +155,84 @@ def has_no_published_ports(item):
                     for port_map in (configured, published)))
 
 
-def private_service_address(item, network, subnet, gateway):
+def private_service_address(item, network, subnet, gateway, role="controller"):
     settings = item.get("NetworkSettings") if isinstance(item, dict) else None
     networks = settings.get("Networks") if isinstance(settings, dict) else None
     require(isinstance(networks, dict) and set(networks) == {network},
-            "controller readiness target is not attached only to the scoped network")
+            role + " readiness target is not attached only to the scoped network")
     attachment = networks.get(network)
-    require(isinstance(attachment, dict), "controller readiness target attachment is invalid")
+    require(isinstance(attachment, dict), role + " readiness target attachment is invalid")
     try:
         address = ipaddress.ip_address(attachment.get("IPAddress", ""))
         gateway_address = ipaddress.ip_address(gateway)
     except ValueError as error:
-        raise GateError("controller readiness target address is invalid") from error
+        raise GateError(role + " readiness target address is invalid") from error
     require(isinstance(subnet, ipaddress.IPv4Network) and address.version == 4
             and gateway_address.version == 4 and gateway_address in subnet
             and address in subnet and address != gateway_address
             and address != subnet.network_address and address != subnet.broadcast_address
             and address.is_private,
-            "controller readiness target is outside the scoped private network")
+            role + " readiness target is outside the scoped private network")
     return str(address)
 
 
-def private_service_reserved_address(item, network, subnet, gateway):
+def private_service_reserved_address(item, network, subnet, gateway, role="trusted service"):
     settings = item.get("NetworkSettings") if isinstance(item, dict) else None
     networks = settings.get("Networks") if isinstance(settings, dict) else None
     require(isinstance(networks, dict) and set(networks) == {network},
-            "controller reservation is not attached only to the scoped network")
+            role + " reservation is not attached only to the scoped network")
     attachment = networks.get(network)
-    require(isinstance(attachment, dict), "controller reservation attachment is invalid")
+    require(isinstance(attachment, dict), role + " reservation attachment is invalid")
     ipam = attachment.get("IPAMConfig")
-    require(isinstance(ipam, dict), "controller reserved IPAM configuration is missing")
+    require(isinstance(ipam, dict), role + " reserved IPAM configuration is missing")
     try:
         address = ipaddress.ip_address(ipam.get("IPv4Address", ""))
         gateway_address = ipaddress.ip_address(gateway)
     except ValueError as error:
-        raise GateError("controller reserved IPAM address is invalid") from error
+        raise GateError(role + " reserved IPAM address is invalid") from error
     if attachment.get("IPAddress"):
         try:
             assigned = ipaddress.ip_address(attachment["IPAddress"])
         except ValueError as error:
-            raise GateError("controller assigned network address is invalid") from error
+            raise GateError(role + " assigned network address is invalid") from error
         require(assigned == address,
-                "controller assigned address differs from its reserved IPAM address")
+                role + " assigned address differs from its reserved IPAM address")
     require(isinstance(subnet, ipaddress.IPv4Network) and address.version == 4
             and gateway_address.version == 4 and gateway_address in subnet
             and address in subnet and address != gateway_address
             and address != subnet.network_address and address != subnet.broadcast_address
             and address.is_private,
-            "controller reserved IPAM address is outside the scoped private network")
+            role + " reserved IPAM address is outside the scoped private network")
     return str(address)
+
+
+def private_service_addresses(subnet, gateway, roles):
+    require(isinstance(subnet, ipaddress.IPv4Network) and subnet.is_private
+            and not subnet.is_loopback and not subnet.is_link_local and not subnet.is_multicast,
+            "trusted service reservation subnet is invalid")
+    require(isinstance(roles, (tuple, list)) and roles and
+            all(isinstance(role, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", role)
+                for role in roles) and len(set(roles)) == len(roles),
+            "trusted service reservation roles are invalid")
+    try:
+        gateway_address = ipaddress.ip_address(gateway)
+    except ValueError as error:
+        raise GateError("trusted service reservation gateway is invalid") from error
+    require(gateway_address.version == 4 and gateway_address in subnet
+            and gateway_address.is_private and not gateway_address.is_loopback
+            and not gateway_address.is_link_local and not gateway_address.is_multicast,
+            "trusted service reservation gateway is outside the subnet")
+    candidates = []
+    for offset in range(1, min(258, subnet.num_addresses)):
+        address = ipaddress.IPv4Address(int(subnet.broadcast_address) - offset)
+        if address not in subnet or address == gateway_address:
+            continue
+        candidates.append(str(address))
+        if len(candidates) == len(roles):
+            break
+    require(len(candidates) == len(roles),
+            "not enough distinct private service addresses are available")
+    return dict(zip(roles, candidates))
 
 
 def check_replay(events, run_id):
@@ -682,6 +711,8 @@ class Fixture:
         self.private_sshd_port = None
         self.private_tunnel_port = None
         self.controller_address = None
+        self.supervisor_address = None
+        self.trusted_service_addresses = {}
         self.transport_networks = []
         self.transport_sentinels = []
         self.transport_probe_binary = None
@@ -938,7 +969,7 @@ class Fixture:
                 "reverse_forward_listener": "127.0.0.1",
                 "relay_listener": "exact_internal_controller_bridge_gateway",
                 "relay_target": "127.0.0.1_reverse_forward",
-                "peer_allowlist": "run_owned_internal_subnet_until_enrollment_then_controller_ip",
+                "peer_allowlist": "run_owned_internal_subnet_until_both_service_reservations_then_exact_service_ips",
                 "max_runtime_seconds": 900,
                 "max_active_connections": 16,
                 "max_connections": 4096,
@@ -1324,7 +1355,8 @@ class Fixture:
             }
         self.transport_comparators["scope"] = "synthetic_hosted_networks_only"
         self.evidence["private_transport"]["network_comparators"] = dict(self.transport_comparators)
-        self.evidence["private_transport"]["peer_allowlist_after_enrollment"] = "exact_controller_ip"
+        self.evidence["private_transport"]["peer_allowlist_after_enrollment"] = \
+            "exact_controller_and_supervisor_ips"
 
     def private_transport_tls_controls(self):
         """Exercise exact-host TLS and fixture authorization through the relay."""
@@ -1531,13 +1563,10 @@ class Fixture:
             network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
             require(private_network_matches(network, self.id),
                     "controller address reservation requires the empty run-owned bridge")
-            hosts = (ipaddress.IPv4Address(int(self.soyuz_subnet.broadcast_address) - offset)
-                     for offset in range(1, min(258, self.soyuz_subnet.num_addresses - 1)))
-            self.controller_address = next((str(address) for address in hosts
-                                            if address in self.soyuz_subnet and address != self.gateway
-                                            and address != self.soyuz_subnet.network_address), None)
-            require(self.controller_address is not None,
-                    "could not reserve an exact controller address in the isolated bridge")
+            self.trusted_service_addresses = private_service_addresses(
+                self.soyuz_subnet, self.gateway, ("controller", "supervisor"))
+            self.controller_address = self.trusted_service_addresses["controller"]
+            self.supervisor_address = self.trusted_service_addresses["supervisor"]
         for role, env, extra, entry in (
             ("supervisor", supervisor, ["--group-add", str(sock.stat().st_gid),
                 *self.mount(sock), *self.mount(self.workspace), *self.mount(self.repo, True),
@@ -1546,8 +1575,8 @@ class Fixture:
             ("controller", controller, [], []),
         ):
             name = self.project + "-" + role
-            docker(*self.base(role, ipv4_address=(self.controller_address
-                                                  if self.private_transport and role == "controller" else None)),
+            docker(*self.base(role, ipv4_address=(self.trusted_service_addresses.get(role)
+                                                  if self.private_transport else None)),
                    *shared, *extra, *self.env_args(env), *entry, RUNTIME)
             self.names.append(name)
             item = json.loads(docker("container", "inspect", name))[0]
@@ -1555,18 +1584,22 @@ class Fixture:
                     "trusted service image identity differs from frozen runtime")
             require(trusted_service_network_matches(item, self.soyuz_network, self.gateway),
                     "trusted service network attachment or fixture route differs")
-            if self.private_transport and role == "controller":
+            if self.private_transport:
                 require(has_no_published_ports(item),
-                        "controller unexpectedly configured host ports before start")
+                        role + " unexpectedly configured host ports before start")
                 target = private_service_reserved_address(item, self.soyuz_network,
-                                                          self.soyuz_subnet, self.gateway)
-                require(target == self.controller_address,
-                        "controller did not receive its reserved exact peer address before start")
+                                                          self.soyuz_subnet, self.gateway, role)
+                require(target == self.trusted_service_addresses[role],
+                        role + " did not receive its reserved exact peer address before start")
 
         if self.private_transport and self.sidecar_relay is not None:
-            self.sidecar_relay.restrict_peers((self.controller_address + "/32",))
+            self.sidecar_relay.restrict_peers(
+                (self.controller_address + "/32", self.supervisor_address + "/32"),
+                peer_roles={"controller": self.controller_address,
+                            "supervisor": self.supervisor_address},
+            )
             self.evidence["private_transport"]["peer_allowlist_after_enrollment"] = \
-                "exact_controller_ip"
+                "exact_controller_and_supervisor_ips"
             self.verify_private_transport_comparators()
 
         if self.private_transport:
@@ -1589,6 +1622,10 @@ class Fixture:
                 else:
                     require(has_no_published_ports(item),
                             "supervisor unexpectedly published a host port")
+                    target = private_service_address(item, self.soyuz_network,
+                                                     self.soyuz_subnet, self.gateway, "supervisor")
+                    require(target == self.supervisor_address,
+                            "supervisor address changed from its reserved exact peer address")
                     wait_for("supervisor IPC socket", lambda: (self.ipc / "supervisor.sock").is_socket(), 60)
         else:
             # Preserve the original non-transport path: create and inspect both
@@ -1820,6 +1857,13 @@ class Fixture:
             relay_counts = self.sidecar_relay.snapshot()
             require(not relay_counts["expired"] and relay_counts["established"] > 0,
                     "private transport relay expired or had no established TLS streams")
+            role_counts = relay_counts["trusted_peer_roles"]
+            require(set(role_counts) == {"controller", "supervisor"}
+                    and all(role_counts[role]["accepted"] > 0
+                            and role_counts[role]["established"] > 0
+                            and role_counts[role]["upstream_failures"] == 0
+                            for role in ("controller", "supervisor")),
+                    "controller and supervisor did not both use the exact-peer private route")
             require(tcp_listener_addresses(self.private_tunnel_port) ==
                     [f"127.0.0.1:{self.private_tunnel_port}"],
                     "reverse tunnel listener changed address during lifecycle")
@@ -1830,6 +1874,7 @@ class Fixture:
             },
                     "private relay listener changed address during lifecycle")
             self.evidence["private_transport"]["relay_counts"] = relay_counts
+            self.evidence["private_transport"]["trusted_peer_roles"] = role_counts
             self.evidence["private_transport"]["actual_lifecycle"] = {
                 "controller_restart": "passed",
                 "signed_claim_and_completion": "passed",
@@ -1841,6 +1886,8 @@ class Fixture:
     def capture_diagnostics(self):
         """Capture bounded, allowlisted state before scoped teardown."""
         diagnostics = {}
+        if self.sidecar_relay is not None:
+            diagnostics["private_transport_relay"] = self.sidecar_relay.snapshot()
         for role in ("controller", "supervisor"):
             name = self.project + "-" + role
             try:

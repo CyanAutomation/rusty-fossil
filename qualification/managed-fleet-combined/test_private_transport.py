@@ -213,6 +213,62 @@ class PrivateTransportTests(unittest.TestCase):
         finally:
             relay.close()
 
+    def test_relay_requires_exact_role_mapped_controller_and_supervisor_peers(self):
+        with ThreadedTCPServer(("127.0.0.1", 0), EchoHandler) as origin:
+            thread = threading.Thread(target=origin.serve_forever, daemon=True)
+            thread.start()
+            relay = transport.PeerRestrictedRelay(
+                "127.0.0.1", 0, "127.0.0.1", origin.server_address[1],
+                allowed_peers=("127.0.0.0/24",), max_connections=8,
+            )
+            try:
+                relay.restrict_peers(
+                    ("127.0.0.1/32", "127.0.0.2/32"),
+                    peer_roles={"127.0.0.1": "controller", "127.0.0.2": "supervisor"},
+                )
+                for source_ip, role in (("127.0.0.1", "controller"),
+                                        ("127.0.0.2", "supervisor")):
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+                        client.settimeout(2)
+                        client.bind((source_ip, 0))
+                        client.connect((relay.bind_address, relay.port))
+                        client.sendall((role + "-positive").encode())
+                        self.assertEqual(client.recv(64), (role + "-positive").encode())
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sibling:
+                    sibling.settimeout(2)
+                    sibling.bind(("127.0.0.3", 0))
+                    sibling.connect((relay.bind_address, relay.port))
+                    self.assertEqual(sibling.recv(1), b"")
+                counts = relay.snapshot()
+                self.assertEqual(counts["denied"], 1)
+                self.assertEqual(counts["trusted_peer_roles"], {
+                    "controller": {"accepted": 1, "established": 1, "upstream_failures": 0},
+                    "supervisor": {"accepted": 1, "established": 1, "upstream_failures": 0},
+                })
+            finally:
+                relay.close()
+                origin.shutdown()
+                thread.join(timeout=2)
+
+    def test_relay_peer_roles_require_one_exact_address_per_allowed_peer(self):
+        relay = transport.PeerRestrictedRelay(
+            "127.0.0.1", 0, "127.0.0.1", 1,
+            allowed_peers=("127.0.0.0/24",), max_connections=8,
+        )
+        try:
+            with self.assertRaises(ValueError):
+                relay.restrict_peers(("127.0.0.0/24",),
+                                     peer_roles={"127.0.0.1": "controller"})
+            with self.assertRaises(ValueError):
+                relay.restrict_peers(("127.0.0.1/32", "127.0.0.2/32"),
+                                     peer_roles={"127.0.0.1": "controller"})
+            with self.assertRaises(ValueError):
+                relay.restrict_peers(("127.0.0.1/32", "127.0.0.2/32"),
+                                     peer_roles={"127.0.0.1": "controller",
+                                                 "127.0.0.2": "controller"})
+        finally:
+            relay.close()
+
     def test_relay_deadline_closes_active_streams_and_listener(self):
         with ThreadedTCPServer(("127.0.0.1", 0), EchoHandler) as origin:
             thread = threading.Thread(target=origin.serve_forever, daemon=True)

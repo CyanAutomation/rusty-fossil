@@ -170,6 +170,44 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(combined.GateError):
             combined.private_service_reserved_address(item, network, subnet, "172.28.0.1")
 
+    def test_private_transport_reserves_distinct_addresses_for_both_trusted_services(self):
+        subnet = ipaddress.ip_network("172.28.0.0/24")
+        addresses = combined.private_service_addresses(
+            subnet, "172.28.0.1", ("controller", "supervisor"))
+        self.assertEqual(set(addresses), {"controller", "supervisor"})
+        self.assertEqual(len(set(addresses.values())), 2)
+        self.assertTrue(all(ipaddress.ip_address(value) in subnet for value in addresses.values()))
+        self.assertNotIn("172.28.0.1", addresses.values())
+        with self.assertRaises(combined.GateError):
+            combined.private_service_addresses(subnet, "172.28.0.1", ("controller", "controller"))
+        with self.assertRaises(combined.GateError):
+            combined.private_service_addresses(ipaddress.ip_network("172.28.0.0/31"),
+                                               "172.28.0.0", ("controller", "supervisor"))
+
+    def test_each_trusted_service_prestart_and_started_address_matches_its_reservation(self):
+        network = "soyuz_internal"
+        subnet = ipaddress.ip_network("172.28.0.0/24")
+        addresses = combined.private_service_addresses(
+            subnet, "172.28.0.1", ("controller", "supervisor"))
+        for role, reserved in addresses.items():
+            with self.subTest(role=role):
+                item = {
+                    "NetworkSettings": {"Networks": {
+                        network: {"IPAMConfig": {"IPv4Address": reserved}, "IPAddress": ""},
+                    }},
+                }
+                self.assertEqual(combined.private_service_reserved_address(
+                    item, network, subnet, "172.28.0.1", role), reserved)
+                item["NetworkSettings"]["Networks"][network]["IPAddress"] = reserved
+                self.assertEqual(combined.private_service_reserved_address(
+                    item, network, subnet, "172.28.0.1", role), reserved)
+                self.assertEqual(combined.private_service_address(
+                    item, network, subnet, "172.28.0.1", role), reserved)
+                item["NetworkSettings"]["Networks"][network]["IPAddress"] = "172.28.0.2"
+                with self.assertRaises(combined.GateError):
+                    combined.private_service_reserved_address(
+                        item, network, subnet, "172.28.0.1", role)
+
     def test_sidecar_control_connects_to_loopback_with_exact_tls_hostname(self):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -269,7 +307,11 @@ class GateTests(unittest.TestCase):
         self.assertIn("restrict_peers", harness)
         self.assertIn('args.extend(["--ip", ipv4_address])', harness)
         self.assertIn('network_args.extend(["--subnet", str(transport_subnet)', harness)
-        self.assertIn('self.sidecar_relay.restrict_peers((self.controller_address + "/32",))', harness)
+        self.assertIn('self.controller_address + "/32", self.supervisor_address + "/32"', harness)
+        self.assertIn('"supervisor": self.supervisor_address', harness)
+        self.assertIn('"exact_controller_and_supervisor_ips"', harness)
+        self.assertIn('private_service_addresses(', harness)
+        self.assertIn('role_counts[role]["established"] > 0', harness)
         self.assertIn('"same_bridge_sibling"', harness)
         self.assertIn('"synthetic_lan_equivalent"', harness)
         self.assertIn("start_network_sentinel", harness)

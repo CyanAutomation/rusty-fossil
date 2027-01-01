@@ -8,6 +8,7 @@ changes host networking, or logs peer addresses or payloads.
 import argparse
 import ipaddress
 import json
+import re
 import select
 import signal
 import socket
@@ -50,6 +51,26 @@ def _peer_networks(values):
     return tuple(peers)
 
 
+def _peer_role_map(allowed, values):
+    if values is None:
+        return {}
+    if not isinstance(values, dict) or not values:
+        raise ValueError("peer roles must map every exact allowed peer to a role")
+    if any(network.prefixlen != 32 for network in allowed):
+        raise ValueError("role-labeled peers require exact /32 allowlist entries")
+    parsed = {}
+    for address, role in values.items():
+        ip = _ip(address, "peer role address")
+        if str(ip) != address or not isinstance(role, str) or not re.fullmatch(
+                r"[a-z][a-z0-9_-]{0,31}", role):
+            raise ValueError("peer role address or label is not canonical")
+        parsed[str(ip)] = role
+    expected = {str(network.network_address) for network in allowed}
+    if set(parsed) != expected or len(set(parsed.values())) != len(parsed):
+        raise ValueError("peer roles must identify each exact allowed peer once")
+    return parsed
+
+
 def _recv_nonblocking(source, size):
     try:
         return source.recv(size)
@@ -74,7 +95,7 @@ class PeerRestrictedRelay:
     def __init__(self, bind_address, bind_port, target_address, target_port, *,
                  allowed_peers, max_connections=4096, max_active=16,
                  max_runtime_seconds=900, idle_timeout_seconds=30,
-                 max_bytes_per_connection=16 * 1024 * 1024):
+                 max_bytes_per_connection=16 * 1024 * 1024, peer_roles=None):
         bind_ip = _ip(bind_address, "bind address")
         target_ip = _ip(target_address, "target address")
         if not bind_ip.is_loopback and not bind_ip.is_private:
@@ -86,6 +107,11 @@ class PeerRestrictedRelay:
         self.target_address = str(target_ip)
         self.target_port = _port(target_port, "target port")
         self._allowed = _peer_networks(tuple(allowed_peers))
+        self._peer_roles = _peer_role_map(self._allowed, peer_roles)
+        self._role_counts = {
+            role: {"accepted": 0, "established": 0, "upstream_failures": 0}
+            for role in self._peer_roles.values()
+        }
         if type(max_connections) is not int or not 1 <= max_connections <= 100000:
             raise ValueError("connection limit must be between 1 and 100000")
         if type(max_active) is not int or not 1 <= max_active <= 128:
@@ -127,13 +153,21 @@ class PeerRestrictedRelay:
         self._thread = threading.Thread(target=self._serve, name="private-reverse-relay", daemon=True)
         self._thread.start()
 
-    def restrict_peers(self, allowed_peers):
+    def restrict_peers(self, allowed_peers, *, peer_roles=None):
         """Narrow the peer allowlist; never widen a running relay's scope."""
         narrowed = _peer_networks(tuple(allowed_peers))
         with self._lock:
             if not all(any(item.subnet_of(current) for current in self._allowed) for item in narrowed):
                 raise ValueError("peer allowlist can only be narrowed")
+            roles = _peer_role_map(narrowed, peer_roles)
+            if peer_roles is None and self._peer_roles:
+                raise ValueError("narrowing a role-labeled allowlist requires exact peer roles")
             self._allowed = narrowed
+            self._peer_roles = roles
+            self._role_counts = {
+                role: {"accepted": 0, "established": 0, "upstream_failures": 0}
+                for role in roles.values()
+            }
 
     def _count(self, field, amount=1):
         with self._lock:
@@ -157,13 +191,18 @@ class PeerRestrictedRelay:
                 over_limit = (stopping or self._attempts > self.max_connections
                               or self._active >= self.max_active)
                 peer = ipaddress.ip_address(peer[0])
-                if over_limit or not any(peer in network for network in self._allowed):
+                peer_address = str(peer)
+                role = self._peer_roles.get(peer_address)
+                scoped = any(peer in network for network in self._allowed)
+                if over_limit or not scoped or (self._peer_roles and role is None):
                     self._denied += 1
                     allowed = False
                 else:
                     self._accepted += 1
                     self._active += 1
                     self._connections.add(client)
+                    if role is not None:
+                        self._role_counts[role]["accepted"] += 1
                     allowed = True
             if not allowed:
                 client.close()
@@ -173,7 +212,7 @@ class PeerRestrictedRelay:
                     self._halt(exhausted=True)
                     break
                 continue
-            worker = threading.Thread(target=self._handle, args=(client,), daemon=True)
+            worker = threading.Thread(target=self._handle, args=(client, role), daemon=True)
             with self._lock:
                 self._threads.add(worker)
                 # Keep close() from observing a registered but unstarted
@@ -206,7 +245,7 @@ class PeerRestrictedRelay:
             except OSError:
                 pass
 
-    def _handle(self, client):
+    def _handle(self, client, role=None):
         upstream = None
         try:
             if self._stop.is_set():
@@ -219,6 +258,8 @@ class PeerRestrictedRelay:
                     return
                 self._established += 1
                 self._connections.add(upstream)
+                if role is not None:
+                    self._role_counts[role]["established"] += 1
             sources = (client, upstream)
             peer = {client: upstream, upstream: client}
             read_open = {client: True, upstream: True}
@@ -288,6 +329,9 @@ class PeerRestrictedRelay:
         except OSError:
             if upstream is None:
                 self._count("_upstream_failures")
+                if role is not None:
+                    with self._lock:
+                        self._role_counts[role]["upstream_failures"] += 1
         finally:
             for connection in (client, upstream):
                 if connection is not None:
@@ -316,6 +360,9 @@ class PeerRestrictedRelay:
                 "active": self._active,
                 "expired": self._expired or time.monotonic() >= self._deadline,
                 "exhausted": self._exhausted,
+                "trusted_peer_roles": {
+                    role: dict(counts) for role, counts in self._role_counts.items()
+                },
             }
 
     def close(self):
@@ -339,17 +386,26 @@ def main():
                         help="SSH reverse-forward listener on Agentlab loopback")
     parser.add_argument("--allow-peer", action="append", required=True,
                         help="exact source IP or private bridge subnet; repeat as needed")
+    parser.add_argument("--peer-role", action="append", default=[],
+                        help="role for one exact allowed peer, as IPv4=role; repeat as needed")
     parser.add_argument("--max-seconds", type=int, default=900)
     parser.add_argument("--max-connections", type=int, default=4096)
     parser.add_argument("--max-active", type=int, default=16)
     parser.add_argument("--idle-seconds", type=int, default=30)
     args = parser.parse_args()
+    peer_roles = {}
+    for entry in args.peer_role:
+        address, separator, role = entry.partition("=")
+        if not separator or address in peer_roles:
+            parser.error("peer roles must use unique IPv4=role entries")
+        peer_roles[address] = role
     try:
         relay = PeerRestrictedRelay(
             args.bind_address, args.bind_port, "127.0.0.1", args.target_port,
             allowed_peers=args.allow_peer, max_connections=args.max_connections,
             max_active=args.max_active, max_runtime_seconds=args.max_seconds,
             idle_timeout_seconds=args.idle_seconds,
+            peer_roles=peer_roles or None,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))
