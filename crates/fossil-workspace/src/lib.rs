@@ -2587,6 +2587,10 @@ mod tests {
         trace_path: &std::path::Path,
         description: &str,
     ) {
+        assert!(
+            !trace_path.exists(),
+            "{description} requires a fresh Git Trace2 path"
+        );
         command
             .env("GIT_TRACE2_EVENT", trace_path)
             .args(["commit", "--quiet", "-m", description])
@@ -2748,6 +2752,9 @@ mod tests {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CEILING_DIRECTORIES", directory.path())
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .arg("-c")
             .arg("core.hooksPath=/dev/null");
