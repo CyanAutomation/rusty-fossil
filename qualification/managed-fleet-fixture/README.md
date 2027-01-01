@@ -152,6 +152,17 @@ runtime is reviewed and a separate host window is approved:
    checked. TLS verification stays enabled. If either host cannot resolve and
    reach the isolated fixture by the exact origin, stop before enrollment.
 
+An operator on the fixture host with the Mac-only control token can use the
+token-gated `GET /__rf/registry/{nodeId}` control to verify a specific node's
+fingerprint, generation, state, capacity, pending enrollment expiry, last
+heartbeat time, and remote active-assignment count. It does not return key
+material or run IDs and does not mutate D1. The one-slot overlay
+does not depend on `/__rf/combined/status`; that endpoint belongs to the
+separate hosted combined wrapper. A fixture update can therefore add the
+read-only registry preflight without changing the signed runtime or worker
+image pins. Keep the overlay paused and treat a changed fixture source or
+entry point as a separate provisioning review.
+
 For local-only tests, create all CA/private keys inside a `mktemp` directory
 with `umask 077`; the existing `qualification/fleet-conformance/run.sh` uses
 this pattern for loopback conformance. The physical route and any name mapping

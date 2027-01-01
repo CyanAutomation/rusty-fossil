@@ -44,6 +44,8 @@ PY
   git clone --quiet --no-hardlinks --no-checkout "$source_dir" "$state/soyuz"
   git -C "$state/soyuz" checkout --quiet --detach "$revision"
   cp "$root/qualification/fleet-conformance/worker.fixture.ts.in" "$state/soyuz/src/rf-loopback-fixture.ts"
+  cp "$root/qualification/fleet-conformance/private-registry-readback.mjs" "$state/soyuz/src/private-registry-readback.mjs"
+  cp "$root/qualification/fleet-conformance/private-registry-readback.d.mts" "$state/soyuz/src/private-registry-readback.d.mts"
   cp "$root/qualification/fleet-conformance/private-worker.fixture.ts.in" "$state/soyuz/src/rf-private-fixture.ts"
   cp "$root/qualification/fleet-conformance/private-route.mjs" "$state/soyuz/src/private-route.mjs"
   cp "$root/qualification/fleet-conformance/private-handler.mjs" "$state/soyuz/src/rf-private-handler.mjs"
@@ -90,6 +92,8 @@ fi
 [[ -z "$(git -C "$state/soyuz" status --porcelain --untracked-files=no)" ]] || { echo "Tracked fixture source changed." >&2; exit 2; }
 for pair in \
   "worker.fixture.ts.in:src/rf-loopback-fixture.ts" \
+  "private-registry-readback.mjs:src/private-registry-readback.mjs" \
+  "private-registry-readback.d.mts:src/private-registry-readback.d.mts" \
   "private-worker.fixture.ts.in:src/rf-private-fixture.ts" \
   "private-route.mjs:src/private-route.mjs" \
   "private-handler.mjs:src/rf-private-handler.mjs" \
