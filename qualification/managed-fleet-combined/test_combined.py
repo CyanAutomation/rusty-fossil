@@ -172,6 +172,8 @@ class GateTests(unittest.TestCase):
         ):
             self.assertIn("      - " + path, workflow)
         self.assertIn("if-no-files-found: error", workflow)
+        self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", workflow)
+        self.assertIn("github.event.pull_request.draft == false", workflow)
 
     def test_private_registry_readback_is_exercised_across_the_synthetic_lifecycle(self):
         harness = (HERE / "run_combined.py").read_text()

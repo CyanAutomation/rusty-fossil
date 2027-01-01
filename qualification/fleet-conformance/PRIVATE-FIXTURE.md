@@ -151,65 +151,18 @@ The current base fixture cannot qualify the combined execution gate. Its
 `/__rf/combined/status`, including when the control token is valid. The
 hosted-only `combined-worker.ts.in` is a test harness: its controls can release
 a held claim, inject a lost completion response, and write event-audit rows.
-Do not select it as the `main` on the existing private fixture, and do not
-interpret registry readback as evidence that lost-response/restart/replay
-faults ran. The Agentlab execution gate remains blocked until a separate,
-reviewed private-combined fixture phase exists.
+Do not select it as the main for the existing private fixture or interpret
+registry readback as evidence that lost-response/restart/replay faults ran.
+The side-by-side test-only fixture is documented in
+[PRIVATE-COMBINED-FIXTURE.md](PRIVATE-COMBINED-FIXTURE.md). It uses a new
+state directory, a distinct D1/Queue name, exact source digests, and a loopback
+HTTPS listener. The existing base fixture and its registry remain untouched.
 
-That follow-on phase must be a separate code change and operator approval. It
-must leave the existing base fixture and its D1 state in place and use a new,
-side-by-side local fixture directory and local D1/Queue state containing only
-synthetic test identities. The plan is:
-
-1. **Read-only inventory.** Record the existing fixture directory and port,
-   `git rev-parse HEAD` for its Soyuz checkout, the selected Wrangler `main`,
-   and SHA-256 digests for the checked-in wrapper, route allowlist, and config.
-   Confirm the exact private hostname, configured port, certificate SAN and
-   chain, and that `SOYUZ_ENVIRONMENT` is `development`. Never print
-   `.dev.vars`; verify only that the token file exists with owner-only mode.
-2. **Preserve and stage.** Stop the current foreground listener and verify its
-   process and port are gone. Make a mode-0700, timestamped, same-owner copy of
-   the complete existing fixture directory and record a SHA-256 manifest for
-   the copy. The copy includes secrets: keep it only on the host, do not upload
-   it or include it in evidence, and never print file contents. Do not open the
-   original D1 with a write-capable Wrangler command.
-   Prepare a new sibling state directory using the exact Soyuz pin above and a
-   separately reviewed wrapper/config from the follow-on PR. Keep its local
-   D1 and Queue persistence under that new directory; do not copy the original
-   D1 database or identity rows into it.
-3. **Verify exact entry point and auth.** The new config must select a new,
-   clearly named private-combined entry point, not change
-   `wrangler.rf-private.jsonc`. Compare every staged source/config file to the
-   reviewed follow-on PR by digest. Require development mode, one exact
-   hostname and port, a private-interface listener, and a random token in a
-   mode-0600 local file. Test the real local HTTPS endpoint: missing and wrong
-   tokens return 403 without any D1 or event changes; correct-token status is
-   read-only; only explicitly allowlisted fault controls accept POST; alternate
-   hosts, ports, paths, and methods are denied. Never use a public listener or
-   loopback/host-network fallback.
-4. **Synthetic lifecycle only.** Initialize the new local D1 from pinned
-   migrations and seed only the follow-on test's synthetic identity/control
-   state. Test one committed claim with its response withheld, restart the
-   controller on the same new local state, verify claim replay, then withhold
-   one completion response and verify completion replay. Require the audit
-   history and remote assignment count to show the expected bounded sequence,
-   one logical completion, one released slot, zero publications, and no real
-   inference or Queue path. The fault controls must be absent or return 404 in
-   the base fixture and in every non-development environment.
-5. **Rollback.** Stop only the side-by-side listener and verify its port and
-   processes are gone. Preserve its redacted evidence and new state until
-   separately authorized cleanup. Return to the unchanged base fixture by
-   starting its previously reviewed config and directory; compare its source,
-   config, and state manifest to the preserved copy. Do not roll back with SQL,
-   edit registry rows, overwrite the original directory, prune volumes, or
-   delete either fixture without separate scoped approval.
-
-This is a preparation contract for a future implementation, not an upgrade
-command in this PR. The existing `private-fixture.sh prepare` deliberately
-refuses an existing state path; no live fixture upgrade helper is implemented
-here. The side-by-side synthetic fixture would qualify fault controls on the
-physical host and private network, but it would not prove that a real registry
-identity is ready for execution. Keep the real-identity readback, certificate
-review, synthetic combined qualification, enrollment renewal, and any one-run
-execution as separate evidence and approval gates. Certificate renewal remains
-separate from this fixture change.
+The unit tests and local smoke verify the new entry point's authorization,
+redacted readbacks, and synthetic audit aggregation. The existing native ARM64
+combined gate separately verifies the frozen worker's lost-response, restart,
+replay, and one-launch lifecycle. A healthy main CI result is required before
+the combined gate can be relied on for this follow-on. Neither suite makes a
+physical combined execution ready. Keep physical identity readback, heartbeat
+correlation, TLS renewal, fixture startup, and any one-run execution as
+separate evidence and approval gates.

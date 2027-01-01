@@ -2,6 +2,7 @@ name: Managed fleet combined qualification
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - qualification/managed-fleet-combined/**
       - qualification/fleet-conformance/**
@@ -23,6 +24,7 @@ permissions:
 
 jobs:
   combined:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
     name: Hosted native ARM64 signed lifecycle
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90

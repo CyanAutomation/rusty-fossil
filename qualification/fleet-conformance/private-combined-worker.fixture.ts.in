@@ -1,0 +1,17 @@
+// Test-only local entry point. Keep this wrapper and the fault worker out of deployments.
+import combined from "./rf-combined";
+import { handlePrivateCombinedRequest } from "./private-combined-handler.mjs";
+import type { Env } from "./env";
+
+type FixtureEnv = Env & {
+  RF_FIXTURE_CONTROL: string;
+  RF_FIXTURE_HOSTNAME: string;
+  RF_PRIVATE_COMBINED_PORT: string;
+};
+
+export default {
+  fetch(request: Request, env: FixtureEnv, context: ExecutionContext): Promise<Response> {
+    return handlePrivateCombinedRequest(request, env, context, combined);
+  },
+  queue: combined.queue,
+};

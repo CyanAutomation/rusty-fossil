@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "soyuzRevision": "39d6a6b989f686f76efd04e839a1687ad1d4c84a",
+  "files": {
+    "src/rf-loopback-fixture.ts": "0ba9deb3d3c2c5ebbc859ed8b13635b3b607a3d895622fd72681c6b129484967",
+    "src/rf-combined.ts": "11e7f4b6f784e34244bfbf3e4eab1d8717071384c10655ff483da914a5c0787e",
+    "src/private-registry-readback.mjs": "3dbffc9521c3325fc78f647ae7c345507aa6eee4241ea00c925eff98c55a1098",
+    "src/private-registry-readback.d.mts": "5849102e105422e28370b108f7d9244ac91919b137c51d3a10f9a7bfae5447d1",
+    "src/private-combined-route.mjs": "22ebf98638ed587eac0bdb93f5ded33acce40f7d1911900718275e7802e478ca",
+    "src/private-combined-handler.mjs": "d39addbcbe464a191403dbf2a5ca20e059bc05e8cb47c0870f08063e46393865",
+    "src/private-combined-handler.d.mts": "b4cc7afdeec046949e4959beb0b1b50d373e262678855d48d7d7a6c4f9d23822",
+    "src/rf-private-combined-fixture.ts": "bd54b40c998df3a571c6abbe6cd040654bd5024766c4bd7cfc1c2737f13f86b3",
+    "wrangler.rf-private-combined.jsonc": "065743ebd5754ab6c27bb90615311c59c57a49fbadb188325f6365e3eccb9e53",
+    "fixture/fault-state.sql": "32d62757831b395472364a5ebb5b99726f67dccc185e35f9bff964912b3445b1",
+    "fixture/registry-seed.sql": "17040b5ec68adce38c63a724b1d00ee1d36f281099922bf24e1f897b05b620cd",
+    "fixture/event-seed.sql": "be69e6828e362d07d9a231e0835becb9868fbebae738ac9ef94f04147f8fc2f6"
+  }
+}

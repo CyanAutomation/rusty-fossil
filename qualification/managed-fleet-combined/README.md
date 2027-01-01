@@ -62,6 +62,13 @@ The hosted run's controlled lost-response, restart, replay, and event-audit
 evidence applies to its disposable synthetic D1 state only. It does not make
 Agentlab ready for a combined physical execution.
 
+The separate [private-combined fixture](../fleet-conformance/PRIVATE-COMBINED-FIXTURE.md)
+wraps that pinned fault worker behind an exact loopback origin, token-gated
+controls, and redacted status/result projections. The regular Rust CI fixture
+job smoke-tests that wrapper with synthetic state; this is distinct from the
+hosted native ARM64 lifecycle run. Do not treat either synthetic result as
+physical registry or heartbeat evidence.
+
 The gate audits each trusted container's exact network and fixture host
 mapping, rejects every host port binding, and verifies the controller proxy
 target lies inside the inspected private subnet. It verifies the private
