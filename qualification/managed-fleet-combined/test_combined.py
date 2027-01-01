@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("combined", HERE / "run_combined.py")
@@ -145,6 +146,68 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(combined.GateError):
             combined.private_service_address(item, "soyuz_internal", subnet, "172.28.0.1")
 
+    def test_stopped_controller_reservation_uses_ipam_config_then_checks_actual_address(self):
+        network = "soyuz_internal"
+        subnet = ipaddress.ip_network("172.28.0.0/24")
+        item = {
+            "HostConfig": {"NetworkMode": network, "PortBindings": None,
+                           "PublishAllPorts": False,
+                           "ExtraHosts": ["soyuz-fixture.test:172.28.0.1"]},
+            "NetworkSettings": {"Ports": None, "Networks": {
+                network: {"IPAMConfig": {"IPv4Address": "172.28.0.254"}, "IPAddress": ""},
+            }},
+        }
+        self.assertTrue(combined.trusted_service_network_matches(item, network, "172.28.0.1"))
+        self.assertTrue(combined.has_no_published_ports(item))
+        self.assertEqual(combined.private_service_reserved_address(
+            item, network, subnet, "172.28.0.1"), "172.28.0.254")
+        self.assertEqual(item["NetworkSettings"]["Networks"][network]["IPAddress"], "")
+
+        item["NetworkSettings"]["Networks"][network]["IPAddress"] = "172.28.0.254"
+        self.assertEqual(combined.private_service_address(
+            item, network, subnet, "172.28.0.1"), "172.28.0.254")
+        item["NetworkSettings"]["Networks"][network]["IPAMConfig"]["IPv4Address"] = "172.28.0.253"
+        with self.assertRaises(combined.GateError):
+            combined.private_service_reserved_address(item, network, subnet, "172.28.0.1")
+
+    def test_private_transport_reserves_distinct_addresses_for_both_trusted_services(self):
+        subnet = ipaddress.ip_network("172.28.0.0/24")
+        addresses = combined.private_service_addresses(
+            subnet, "172.28.0.1", ("controller", "supervisor"))
+        self.assertEqual(set(addresses), {"controller", "supervisor"})
+        self.assertEqual(len(set(addresses.values())), 2)
+        self.assertTrue(all(ipaddress.ip_address(value) in subnet for value in addresses.values()))
+        self.assertNotIn("172.28.0.1", addresses.values())
+        with self.assertRaises(combined.GateError):
+            combined.private_service_addresses(subnet, "172.28.0.1", ("controller", "controller"))
+        with self.assertRaises(combined.GateError):
+            combined.private_service_addresses(ipaddress.ip_network("172.28.0.0/31"),
+                                               "172.28.0.0", ("controller", "supervisor"))
+
+    def test_each_trusted_service_prestart_and_started_address_matches_its_reservation(self):
+        network = "soyuz_internal"
+        subnet = ipaddress.ip_network("172.28.0.0/24")
+        addresses = combined.private_service_addresses(
+            subnet, "172.28.0.1", ("controller", "supervisor"))
+        for role, reserved in addresses.items():
+            with self.subTest(role=role):
+                item = {
+                    "NetworkSettings": {"Networks": {
+                        network: {"IPAMConfig": {"IPv4Address": reserved}, "IPAddress": ""},
+                    }},
+                }
+                self.assertEqual(combined.private_service_reserved_address(
+                    item, network, subnet, "172.28.0.1", role), reserved)
+                item["NetworkSettings"]["Networks"][network]["IPAddress"] = reserved
+                self.assertEqual(combined.private_service_reserved_address(
+                    item, network, subnet, "172.28.0.1", role), reserved)
+                self.assertEqual(combined.private_service_address(
+                    item, network, subnet, "172.28.0.1", role), reserved)
+                item["NetworkSettings"]["Networks"][network]["IPAddress"] = "172.28.0.2"
+                with self.assertRaises(combined.GateError):
+                    combined.private_service_reserved_address(
+                        item, network, subnet, "172.28.0.1", role)
+
     def test_sidecar_control_connects_to_loopback_with_exact_tls_hostname(self):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -229,6 +292,76 @@ class GateTests(unittest.TestCase):
         self.assertIn('"private_network_internal": True', harness)
         self.assertIn('"registry_remote_assignment_counts": readback_counts', harness)
         self.assertIn('"controller_restarted": True', harness)
+
+    def test_private_sidecar_lifecycle_uses_the_bounded_reverse_ssh_transport(self):
+        workflow = (HERE.parents[1] / ".github/workflows/managed-fleet-combined.yml").read_text()
+        harness = (HERE / "run_combined.py").read_text()
+        relay = (HERE.parents[1] / "qualification/fleet-conformance/private_reverse_transport.py").read_text()
+        self.assertIn("--private-transport", workflow)
+        self.assertEqual(workflow.count("Stage a run-local OpenSSH server binary"), 1)
+        self.assertIn("-p 'test_combined.py'", workflow)
+        self.assertIn('"GatewayPorts no"', harness)
+        self.assertIn('sshd_binary = shutil.which("sshd")', harness)
+        self.assertIn('[sshd_binary, "-D", "-e", "-f", str(config)]', harness)
+        self.assertIn('"-oStrictHostKeyChecking=yes"', harness)
+        self.assertIn("restrict_peers", harness)
+        self.assertIn('args.extend(["--ip", ipv4_address])', harness)
+        self.assertIn('network_args.extend(["--subnet", str(transport_subnet)', harness)
+        self.assertIn('self.controller_address + "/32", self.supervisor_address + "/32"', harness)
+        self.assertIn('self.controller_address: "controller"', harness)
+        self.assertIn('self.supervisor_address: "supervisor"', harness)
+        self.assertIn('"exact_controller_and_supervisor_ips"', harness)
+        self.assertIn('private_service_addresses(', harness)
+        self.assertIn('role_counts[role]["established"] > 0', harness)
+        self.assertIn('role + " address changed after controller restart"', harness)
+        self.assertIn('"same_bridge_sibling"', harness)
+        self.assertIn('"synthetic_lan_equivalent"', harness)
+        self.assertIn("start_network_sentinel", harness)
+        self.assertIn("max_runtime_seconds=900", harness)
+        self.assertIn('"127.0.0.1"', relay)
+        self.assertIn("self._halt()", relay)
+        self.assertIn("at least one explicit peer", relay)
+        self.assertIn('"private_transport"', harness)
+        self.assertIn("PRIVATE-TRANSPORT-RUNBOOK.md", (HERE.parents[1] /
+                                                        "qualification/fleet-conformance/PRIVATE-COMBINED-FIXTURE.md").read_text())
+
+    def test_private_transport_subnet_is_explicit_and_nonoverlapping(self):
+        occupied = [ipaddress.ip_network("10.240.0.0/16"),
+                    ipaddress.ip_network("172.20.0.0/16")]
+        subnet = combined.unused_private_transport_subnet(occupied)
+        self.assertEqual(subnet.prefixlen, 24)
+        self.assertTrue(subnet.is_private)
+        self.assertFalse(any(subnet.overlaps(network) for network in occupied))
+        with self.assertRaises(combined.GateError):
+            combined.unused_private_transport_subnet([
+                ipaddress.ip_network("10.0.0.0/8"),
+                ipaddress.ip_network("172.16.0.0/12"),
+            ])
+
+    def test_docker_network_subnet_inventory_accepts_builtin_null_ipam(self):
+        self.assertEqual(combined.docker_network_subnets({"IPAM": {"Config": None}}), ())
+        self.assertEqual(
+            combined.docker_network_subnets({"IPAM": {"Config": [
+                {"Subnet": "172.19.0.0/16"},
+                {"Subnet": "10.5.0.0/24"},
+            ]}}),
+            (ipaddress.ip_network("172.19.0.0/16"), ipaddress.ip_network("10.5.0.0/24")),
+        )
+
+    def test_transport_probe_classifies_completed_process_output(self):
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.transport_probe_binary = Path("/tmp/private-transport-probe")
+        fixture.project = "rf-transport-test"
+        fixture.id = "test-instance"
+        fixture.env = {}
+        completed = subprocess.CompletedProcess([], 0, "http-ok\n", "")
+        with patch.object(combined, "command", return_value=completed) as invoke:
+            self.assertEqual(fixture.run_transport_probe("isolated-worker", "probe", 18765,
+                                                         "http-ok"), "http-ok")
+        argv = invoke.call_args.args[0]
+        self.assertEqual(argv[:4], ["docker", "--host", combined.LOCAL_DOCKER, "run"])
+        self.assertIn("--network", argv)
+        self.assertIn("isolated-worker", argv)
 
     def test_private_registry_readback_is_exercised_across_the_synthetic_lifecycle(self):
         harness = (HERE / "run_combined.py").read_text()

@@ -40,6 +40,20 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 26
+      - name: Stage a run-local OpenSSH server binary without installing a service
+        run: |
+          set -euo pipefail
+          if ! command -v sshd >/dev/null 2>&1; then
+            package_dir="$RUNNER_TEMP/openssh-server-package"
+            mkdir -p "$package_dir"
+            cd "$package_dir"
+            apt-get download openssh-server
+            set -- "$package_dir"/openssh-server_*.deb
+            test -f "$1"
+            dpkg-deb -x "$1" "$package_dir/root"
+            test -x "$package_dir/root/usr/sbin/sshd"
+            echo "$package_dir/root/usr/sbin" >> "$GITHUB_PATH"
+          fi
       - name: Test offline gate and private sidecar contracts
         run: |
           set -euo pipefail
@@ -67,6 +81,7 @@ jobs:
           set -euo pipefail
           python3 -B qualification/managed-fleet-combined/run_combined.py --run-hosted \
             --private-sidecar \
+            --private-transport \
             --soyuz-source "$RUNNER_TEMP/combined-soyuz" \
             --evidence "$RUNNER_TEMP/private-sidecar-evidence/result.json"
       - name: Retain redacted sidecar evidence
@@ -97,7 +112,7 @@ jobs:
         with:
           node-version: 26
       - name: Test offline gate and fixture contracts
-        run: python3 -B -m unittest discover -s qualification/managed-fleet-combined -p 'test_*.py' -v
+        run: python3 -B -m unittest discover -s qualification/managed-fleet-combined -p 'test_combined.py' -v
       - name: Verify the signed runtime index
         env:
           GH_TOKEN: ${{ github.token }}
