@@ -44,17 +44,21 @@ The included snapshots prove one unchanged pass, one pre-existing failure, one n
 
 ## Container boundary
 
-`Dockerfile` has a separate dependency-fetch stage and build stage. `scripts/build-image-offline.sh` checks the lock against the host Cargo cache, exposes that cache to BuildKit only as a temporary external build context, and removes it when the build ends. No third-party source or cache is committed. Example build and isolated entrypoint invocation:
+`Dockerfile` has a separate dependency-fetch stage and build stage. `scripts/build-image-offline.sh` checks the lock against the host Cargo cache, exposes that cache to BuildKit only as a temporary external build context, and removes it when the build ends. No third-party source or cache is committed. The helper refuses an implicit Docker target and never unsets Docker settings or selects `/var/run/docker.sock`. Select an already-configured disposable builder explicitly with `VALIDATION_DOCKER_CONTEXT` or `VALIDATION_DOCKER_HOST`; the helper passes that selection to Docker but cannot establish or verify that the target is isolated. For example:
 
 ```sh
-./scripts/build-image-offline.sh
+builder_context=validation-disposable
+VALIDATION_DOCKER_CONTEXT="$builder_context" ./scripts/build-image-offline.sh
+./scripts/test-build-image-target.sh
 stage=$(mktemp -d)
 cp examples/baseline/* "$stage/"
 chmod 755 "$stage"
 chmod 644 "$stage"/*
-docker run --rm --network=none --read-only --cpus=1 --memory=256m --memory-swap=256m --pids-limit=32 --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m --user 65532:65532 --mount "type=bind,src=$stage,dst=/snapshot,readonly" independent-validation-prototype:local run --snapshot /snapshot --repository fixture/demo
+docker --context "$builder_context" run --rm --network=none --read-only --cpus=1 --memory=256m --memory-swap=256m --pids-limit=32 --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m --user 65532:65532 --mount "type=bind,src=$stage,dst=/snapshot,readonly" independent-validation-prototype:local run --snapshot /snapshot --repository fixture/demo
 rm -rf "$stage"
 ```
+
+The target-selection check mocks Cargo and Docker, rejects missing or conflicting target selections, and does not contact a Docker daemon. A host socket can be selected explicitly with `VALIDATION_DOCKER_HOST=unix:///path/to/disposable.sock`.
 
 The snapshot is staged outside the repository and mounted read-only; the image has no publish credentials, network, writable root, elevated capabilities, or service loop. The timeout probe needs one child process, hence the small PID allowance. The 256 MiB / 1 CPU / 32 PID limits are prototype smoke defaults, not measurements for dependency builds. A real npm/Bun install, compile, lint, typecheck, and test workload has not been implemented here.
 

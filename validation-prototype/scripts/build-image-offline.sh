@@ -2,6 +2,20 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ -n "${VALIDATION_DOCKER_CONTEXT:-}" ] && [ -n "${VALIDATION_DOCKER_HOST:-}" ]; then
+    echo "Set only one of VALIDATION_DOCKER_CONTEXT or VALIDATION_DOCKER_HOST." >&2
+    exit 64
+elif [ -n "${VALIDATION_DOCKER_CONTEXT:-}" ]; then
+    docker_target_option=--context
+    docker_target=$VALIDATION_DOCKER_CONTEXT
+elif [ -n "${VALIDATION_DOCKER_HOST:-}" ]; then
+    docker_target_option=--host
+    docker_target=$VALIDATION_DOCKER_HOST
+else
+    echo "Refusing an implicit Docker target; set VALIDATION_DOCKER_CONTEXT or VALIDATION_DOCKER_HOST to an isolated builder." >&2
+    exit 64
+fi
+
 if [ -n "${CARGO_HOME:-}" ]; then
     cargo_home=$CARGO_HOME
 elif [ -d /workspace/.cargo/registry ]; then
@@ -35,7 +49,6 @@ CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" \
     "$cargo_bin" vendor --locked --offline --manifest-path "$root/Cargo.toml" \
     "$cache_context/vendor" > "$cache_context/cargo-config.toml"
 
-env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
-    docker --host=unix:///var/run/docker.sock buildx build --pull=false --network=none --load \
+docker "$docker_target_option" "$docker_target" buildx build --pull=false --network=none --load \
     --build-context "dependency-cache=$cache_context" \
     --tag independent-validation-prototype:local "$root"
