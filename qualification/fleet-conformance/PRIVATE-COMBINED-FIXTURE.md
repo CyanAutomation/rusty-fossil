@@ -28,7 +28,8 @@ routes require the random token stored in the fixture's mode-0600 `.dev.vars`.
 The allowlist is method-specific and requires HTTPS at the exact
 `soyuz-fixture.test:18443` origin without query, fragment, or user-info:
 
-- Signed worker POSTs: assignment claim and run completion.
+- Signed worker POSTs: fleet enrollment, fleet heartbeat, assignment claim,
+  and run completion.
 - Token-gated fixture POSTs: local synthetic submit, local operator action,
   and release of the held claim.
 - Token-gated GETs: health, registry readback, receipt, redacted combined
@@ -60,14 +61,17 @@ temporary test-only state copies, then verifies `serve` exits before opening
 the listener with the specific expired-certificate diagnostic. Fixture
 preparation and the one-day certificate lifetime are unchanged.
 
-The existing managed-fleet workflow exercises the same pinned combined worker
-through lost response, restart, replay, and event audit in its own disposable
-fixture. Its hosted native ARM64 lifecycle run uses the older combined-worker
-entry point, not this new sidecar. Rust CI runs this sidecar entry point under
-Wrangler and exercises its actual HTTPS routes, auth, registry readback,
-receipt forwarding, result, and release against synthetic local D1, but does
-not run the full lost-response/restart/replay lifecycle through the sidecar.
-No physical Agentlab or Rurilab execution is established by these tests.
+The managed-fleet workflow keeps the existing hosted lifecycle job through the
+older combined-worker entry point. A separate hosted native ARM64 job starts
+this exact sidecar entry point on `127.0.0.1:18443` in a separate scratch state
+directory, then runs the same pinned runtime and worker through enrollment,
+approval, claim loss, controller restart, completion replay, registry
+readback, and cleanup. Its one relay binds only the isolated Docker bridge
+gateway at port 18443 and forwards to the loopback sidecar; no container port
+is published and the Docker network is internal. The test audits one worker
+launch, one logical claim/start/completion, assignment counts 0→1→0, zero
+publications, and released slots. This synthetic hosted evidence does not
+establish physical Agentlab or Rurilab readiness.
 
 ## Local fixture handoff
 

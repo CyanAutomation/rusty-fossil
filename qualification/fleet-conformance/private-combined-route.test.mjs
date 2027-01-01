@@ -9,6 +9,8 @@ const token = "synthetic-control-token";
 const origin = `https://soyuz-fixture.test:${port}`;
 const claimPath = "/v1/worker/assignments/claim";
 const completionPath = "/v1/worker/runs/018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02/completed";
+const enrollmentPath = "/v1/worker/fleet/enroll";
+const heartbeatPath = "/v1/worker/fleet/heartbeat";
 const request = (path, method = "GET", headers = {}) => new Request(`${origin}${path}`, { method, headers });
 
 test("private combined route requires its exact TLS host and dedicated port", () => {
@@ -22,6 +24,8 @@ test("private combined route requires its exact TLS host and dedicated port", ()
   assert.equal(privateCombinedRoute(new URL(`${origin}/__rf/operator/lab_arm_1`), "POST", port), "fixture-control");
   assert.equal(privateCombinedRoute(new URL(`${origin}${claimPath}`), "POST", port), "worker");
   assert.equal(privateCombinedRoute(new URL(`${origin}${completionPath}`), "POST", port), "worker");
+  assert.equal(privateCombinedRoute(new URL(`${origin}${enrollmentPath}`), "POST", port), "worker");
+  assert.equal(privateCombinedRoute(new URL(`${origin}${heartbeatPath}`), "POST", port), "worker");
 
   for (const [url, method, configuredPort] of [
     [`http://soyuz-fixture.test:${port}/health`, "GET", port],
@@ -38,6 +42,9 @@ test("private combined route requires its exact TLS host and dedicated port", ()
     [`${origin}/__rf/receipt/not-a-uuid`, "GET", port],
     [`${origin}/__rf/registry/lab.arm_1`, "GET", port],
     [`${origin}/v1/worker/assignments/claim`, "GET", port],
+    [`${origin}${enrollmentPath}`, "GET", port],
+    [`${origin}${heartbeatPath}`, "GET", port],
+    [`${origin}/v1/worker/fleet/rotate-request`, "POST", port],
     [`${origin}/__rf/unknown`, "POST", port],
     [`${origin}/health`, "GET", "18444"],
   ]) assert.equal(privateCombinedRoute(new URL(url), method, configuredPort), "deny", `${method} ${url}`);
@@ -101,6 +108,8 @@ test("authorization denies control and worker requests before reads, writes, or 
   }))).status, 403);
   assert.equal((await call(request("/__rf/registry/lab_arm_1"), { ...env, SOYUZ_ENVIRONMENT: "production" })).status, 403);
   assert.equal((await call(request(claimPath, "POST"))).status, 401);
+  assert.equal((await call(request(enrollmentPath, "POST"))).status, 401);
+  assert.equal((await call(request(heartbeatPath, "POST"))).status, 401);
   assert.equal((await call(request(claimPath, "POST", {
     "x-fleet-signature": "synthetic", authorization: "Bearer synthetic",
   }))).status, 401);
@@ -179,7 +188,7 @@ test("result control returns bounded lifecycle evidence without the run identifi
   assert.equal(fake.observed.writes, 0);
 });
 
-test("release is the only control forwarded as a mutation and signed worker URLs are preserved", async () => {
+test("fixture controls are forwarded and only approved signed worker URLs pass", async () => {
   const fake = fakeDb();
   const forwarded = [];
   const env = { SOYUZ_ENVIRONMENT: "development", RF_PRIVATE_COMBINED_PORT: port,
@@ -197,6 +206,14 @@ test("release is the only control forwarded as a mutation and signed worker URLs
   }), env, {}, combined);
   assert.equal(worker.status, 200);
   assert.equal(forwarded.pop(), `${origin}${claimPath}`);
+
+  for (const path of [enrollmentPath, heartbeatPath]) {
+    const response = await handlePrivateCombinedRequest(request(path, "POST", {
+      "x-fleet-signature": "synthetic-signed-request",
+    }), env, {}, combined);
+    assert.equal(response.status, 200);
+    assert.equal(forwarded.pop(), `${origin}${path}`);
+  }
   assert.equal(fake.observed.writes, 0);
 });
 

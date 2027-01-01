@@ -23,6 +23,61 @@ permissions:
   attestations: read
 
 jobs:
+  private-sidecar:
+    name: Hosted ARM64 private sidecar signed lifecycle
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: CyanAutomation/soyuz
+          ref: 39d6a6b989f686f76efd04e839a1687ad1d4c84a
+          path: .fixture-soyuz
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+      - name: Test offline gate and private sidecar contracts
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s qualification/managed-fleet-combined -p 'test_*.py' -v
+          node --test qualification/fleet-conformance/private-combined-route.test.mjs
+      - name: Verify the signed runtime index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify \
+            oci://docker.io/cyanautomation/rusty-fossil@sha256:e6d66207473a2e05b5edeb4baa23934100cbd3f7bea08551576f332b14c39929 \
+            --repo CyanAutomation/rusty-fossil \
+            --signer-workflow CyanAutomation/rusty-fossil/.github/workflows/publish-v1014-candidate.yml \
+            --source-digest 834e582517fdc7909e32077471791d3f6ce22dcf \
+            --source-ref refs/heads/main
+      - name: Install pinned local Soyuz dependencies
+        run: |
+          set -euo pipefail
+          mv .fixture-soyuz "$RUNNER_TEMP/combined-soyuz"
+          cd "$RUNNER_TEMP/combined-soyuz"
+          npm ci --no-audit --no-fund
+      - name: Run one bounded lifecycle through the loopback sidecar
+        run: |
+          set -euo pipefail
+          python3 -B qualification/managed-fleet-combined/run_combined.py --run-hosted \
+            --private-sidecar \
+            --soyuz-source "$RUNNER_TEMP/combined-soyuz" \
+            --evidence "$RUNNER_TEMP/private-sidecar-evidence/result.json"
+      - name: Retain redacted sidecar evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: managed-fleet-private-sidecar-redacted
+          path: ${{ runner.temp }}/private-sidecar-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
   combined:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
     name: Hosted native ARM64 signed lifecycle

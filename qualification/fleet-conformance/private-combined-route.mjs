@@ -2,6 +2,10 @@
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const REGISTRY_READ = /^\/__rf\/registry\/[A-Za-z0-9_-]{1,64}$/;
 const COMPLETION = new RegExp(`^/v1/worker/runs/${UUID}/completed$`);
+const SIGNED_FLEET_ROUTES = [
+  ["/v1/worker/fleet/enroll", "worker"],
+  ["/v1/worker/fleet/heartbeat", "worker"],
+];
 const RECEIPT = new RegExp(`^/__rf/receipt/${UUID}$`);
 const RESULT = new RegExp(`^/__rf/combined/result/${UUID}$`);
 const OPERATOR = /^\/__rf\/operator\/[A-Za-z0-9_-]{1,64}$/;
@@ -18,6 +22,7 @@ const ROUTES_BY_METHOD = new Map([
     ["/__rf/combined/release", "release"],
     ["/__rf/submit", "fixture-control"],
     [OPERATOR, "fixture-control"],
+    ...SIGNED_FLEET_ROUTES,
     ["/v1/worker/assignments/claim", "worker"],
     [COMPLETION, "worker"],
   ]],

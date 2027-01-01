@@ -1,10 +1,14 @@
 """Offline tests for the hosted-only qualification gate."""
 import importlib.util
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import ipaddress
 import json
+import ssl
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
+import threading
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -141,6 +145,43 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(combined.GateError):
             combined.private_service_address(item, "soyuz_internal", subnet, "172.28.0.1")
 
+    def test_sidecar_control_connects_to_loopback_with_exact_tls_hostname(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *_args):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            certificate, private_key = root / "server.pem", root / "server.key"
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-keyout", str(private_key), "-out", str(certificate),
+                "-subj", "/CN=soyuz-fixture.test",
+                "-addext", "subjectAltName=DNS:soyuz-fixture.test",
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            server = HTTPServer(("127.0.0.1", 0), Handler)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certificate, private_key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = combined.control(
+                    f"https://soyuz-fixture.test:{server.server_port}", certificate,
+                    "synthetic-token", "/health", connect_host="127.0.0.1",
+                )
+                self.assertEqual(result, {"ok": True})
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+                server.server_close()
+
     def test_workflow_pins_exact_attested_source_and_calls_signed_controls(self):
         root = HERE.parents[1]
         workflow = (root / ".github/workflows/managed-fleet-combined.yml").read_text()
@@ -175,6 +216,20 @@ class GateTests(unittest.TestCase):
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", workflow)
         self.assertIn("github.event.pull_request.draft == false", workflow)
 
+    def test_private_sidecar_lifecycle_runs_through_its_loopback_entrypoint(self):
+        workflow = (HERE.parents[1] / ".github/workflows/managed-fleet-combined.yml").read_text()
+        harness = (HERE / "run_combined.py").read_text()
+        self.assertIn("Hosted ARM64 private sidecar signed lifecycle", workflow)
+        self.assertIn("--private-sidecar", workflow)
+        self.assertIn("private-combined-fixture.sh", harness)
+        self.assertIn('PRIVATE_SIDECAR_PORT = 18443', harness)
+        self.assertIn('"sidecar_entrypoint": "src/rf-private-combined-fixture.ts"', harness)
+        self.assertIn('"sidecar_listener": "127.0.0.1:18443"', harness)
+        self.assertIn('"controller_relay_bind": "isolated_bridge_gateway:18443"', harness)
+        self.assertIn('"private_network_internal": True', harness)
+        self.assertIn('"registry_remote_assignment_counts": readback_counts', harness)
+        self.assertIn('"controller_restarted": True', harness)
+
     def test_private_registry_readback_is_exercised_across_the_synthetic_lifecycle(self):
         harness = (HERE / "run_combined.py").read_text()
         private_config = json.loads((HERE.parent / "fleet-conformance" / "wrangler.rf-private.jsonc").read_text())
@@ -205,6 +260,22 @@ class GateTests(unittest.TestCase):
                 combined.check_replay(bad, "run")
         with self.assertRaises(combined.GateError):
             combined.check_replay(events + [events[0]], "run")
+
+    def test_redacted_sidecar_replay_proves_retry_counts_and_single_logical_run(self):
+        events = [
+            {"kind": "claim", "attempts": 2, "logicalRequests": 1, "logicalRuns": 1},
+            {"kind": "completed", "attempts": 2, "logicalRequests": 1, "logicalRuns": 1},
+        ]
+        self.assertEqual(combined.check_redacted_replay(events), (2, 2))
+        for bad in (
+            events[:1],
+            [events[0], dict(events[1], attempts=1)],
+            [dict(events[0], logicalRequests=2), events[1]],
+            [events[0], dict(events[1], logicalRuns=2)],
+            events + [events[0]],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(combined.GateError):
+                combined.check_redacted_replay(bad)
 
     def test_unique_launch_and_released_slot_required(self):
         with tempfile.TemporaryDirectory() as directory:
