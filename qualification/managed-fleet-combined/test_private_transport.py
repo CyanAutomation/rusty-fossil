@@ -89,10 +89,7 @@ def stop_process_group(process):
 def wait_for_relay_listener_close(relay, timeout=3):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((relay.bind_address, relay.port), timeout=0.2):
-                pass
-        except OSError:
+        if not listeners_for(relay.port):
             return True
         time.sleep(0.05)
     return False
