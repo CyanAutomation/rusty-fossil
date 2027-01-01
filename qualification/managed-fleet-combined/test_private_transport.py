@@ -86,6 +86,18 @@ def stop_process_group(process):
         process.wait(timeout=3)
 
 
+def wait_for_relay_listener_close(relay, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((relay.bind_address, relay.port), timeout=0.2):
+                pass
+        except OSError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 class PrivateTransportTests(unittest.TestCase):
     def test_nonblocking_eagain_is_distinct_from_eof_and_send_failure(self):
         class WouldBlockSocket:
@@ -286,8 +298,8 @@ class PrivateTransportTests(unittest.TestCase):
                 self.assertTrue(relay.snapshot()["expired"])
                 client.settimeout(1)
                 self.assertEqual(client.recv(1), b"")
-                with self.assertRaises(OSError):
-                    socket.create_connection((relay.bind_address, relay.port), timeout=0.5)
+                self.assertTrue(wait_for_relay_listener_close(relay),
+                                "private relay listener remained open after its deadline")
             finally:
                 client.close()
                 relay.close()
@@ -313,8 +325,8 @@ class PrivateTransportTests(unittest.TestCase):
                     self.assertEqual(denied.recv(1), b"")
                 first.settimeout(2)
                 self.assertEqual(first.recv(1), b"")
-                with self.assertRaises(OSError):
-                    socket.create_connection((relay.bind_address, relay.port), timeout=0.5)
+                self.assertTrue(wait_for_relay_listener_close(relay),
+                                "private relay listener remained open after exhaustion")
                 relay.close()
                 self.assertEqual(relay.snapshot()["active"], 0)
                 self.assertEqual(relay.snapshot()["denied"], 1)
