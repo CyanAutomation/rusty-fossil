@@ -1,6 +1,7 @@
 """Offline tests for the hosted-only qualification gate."""
 import importlib.util
 import ipaddress
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -171,6 +172,25 @@ class GateTests(unittest.TestCase):
         ):
             self.assertIn("      - " + path, workflow)
         self.assertIn("if-no-files-found: error", workflow)
+
+    def test_private_registry_readback_is_exercised_across_the_synthetic_lifecycle(self):
+        harness = (HERE / "run_combined.py").read_text()
+        private_config = json.loads((HERE.parent / "fleet-conformance" / "wrangler.rf-private.jsonc").read_text())
+        private_setup = (HERE.parent / "fleet-conformance" / "private-fixture.sh").read_text()
+        fixture = HERE.parent / "fleet-conformance" / "worker.fixture.ts.in"
+        readback = HERE.parent / "fleet-conformance" / "private-registry-readback.mjs"
+        self.assertEqual(private_config["main"], "src/rf-private-fixture.ts")
+        self.assertIn('config["main"] = "src/rf-combined.ts"', harness)
+        self.assertIn("private-registry-readback.mjs:src/private-registry-readback.mjs", private_setup)
+        self.assertTrue(readback.is_file())
+        self.assertIn('"fleet-conformance/private-registry-readback.mjs"', harness)
+        self.assertIn('"fleet-conformance/private-registry-readback.d.mts"', harness)
+        self.assertIn('"src/private-registry-readback.mjs"', harness)
+        self.assertIn('"/__rf/registry/lab_arm_1"', harness)
+        self.assertIn('"remoteAssignments"', harness)
+        self.assertIn("pending_expired", readback.read_text())
+        self.assertIn("remote_assignment_count", readback.read_text())
+        self.assertIn(r"__rf\/registry\/", fixture.read_text())
 
     def test_replays_preserve_both_identities(self):
         events = [{"kind": kind, "request_id": identity, "run_id": "run"}

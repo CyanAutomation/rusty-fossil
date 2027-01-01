@@ -25,6 +25,6 @@ export function privateRoute(url, method, port = "443") {
       || /^\/__rf\/operator\/[a-zA-Z0-9_-]{1,64}$/.test(path)
       || /^\/__rf\/expire-rotation\/[a-zA-Z0-9_-]{1,64}$/.test(path)
       || /^\/__rf\/expire-claim\//.test(path) && receipt.test(path)
-    ))) return "control";
+    )) || (method === "GET" && /^\/__rf\/registry\/[a-zA-Z0-9_-]{1,64}$/.test(path))) return "control";
   return "deny";
 }

@@ -4,6 +4,8 @@ import { handleRequest } from "./request-routing";
 import { handleFleetDashboardRequest } from "./api/fleet-registry";
 import { reconcileAdmissions } from "./queue/reconcile";
 import type { Env } from "./env";
+import { readRegistrySnapshot } from "./private-registry-readback.mjs";
+import type { PrivateRegistryReadback } from "./private-registry-readback.mjs";
 
 type FixtureEnv = Env & { RF_FIXTURE_CONTROL: string };
 const fixtureMetrics = { invocations: 0, elapsedMs: 0, maximumElapsedMs: 0 };
@@ -73,6 +75,15 @@ export default {
         await env.DB.prepare("UPDATE runs SET claim_expires_at = ? WHERE id = ? AND status = 'claimed'")
           .bind(new Date(Date.now() - 1000).toISOString(), expireClaim[1]).run();
         return Response.json({ expired: true });
+      }
+      const registry = /^\/__rf\/registry\/([a-zA-Z0-9_-]{1,64})$/.exec(url.pathname);
+      if (registry && request.method === "GET") {
+        try {
+          const snapshot: PrivateRegistryReadback = await readRegistrySnapshot(env.DB, registry[1]!);
+          return Response.json(snapshot);
+        } catch {
+          return Response.json({ error: { code: "FIXTURE_REGISTRY_READ_FAILED" } }, { status: 503 });
+        }
       }
       if (url.pathname === "/__rf/reconcile" && request.method === "POST") {
         await reconcileAdmissions(env);

@@ -577,6 +577,10 @@ class Fixture:
         command(["git", "-C", soyuz, "checkout", "--quiet", "--detach", SOYUZ])
         (soyuz / "node_modules").symlink_to(self.source / "node_modules", target_is_directory=True)
         shutil.copy(HERE.parent / "fleet-conformance/worker.fixture.ts.in", soyuz / "src/rf-loopback-fixture.ts")
+        shutil.copy(HERE.parent / "fleet-conformance/private-registry-readback.mjs",
+                    soyuz / "src/private-registry-readback.mjs")
+        shutil.copy(HERE.parent / "fleet-conformance/private-registry-readback.d.mts",
+                    soyuz / "src/private-registry-readback.d.mts")
         shutil.copy(HERE / "combined-worker.ts.in", soyuz / "src/rf-combined.ts")
         self.control_token = secrets.token_hex(32)
         private_file(soyuz / ".dev.vars", "RF_FIXTURE_CONTROL=" + self.control_token + "\n")
@@ -625,6 +629,27 @@ class Fixture:
 
     def api(self, path, body=None, authorized=True):
         return control(self.origin, self.ca, self.control_token, path, body, authorized=authorized)
+
+    def registry_readback(self, expected_assignments):
+        snapshot = self.api("/__rf/registry/lab_arm_1")
+        require(type(snapshot) is dict and set(snapshot) == {"schemaVersion", "node"}
+                and snapshot["schemaVersion"] == 1,
+                "private fixture registry readback schema mismatch")
+        node = snapshot["node"]
+        required = {"nodeId", "generation", "state", "fingerprint", "capacity", "enrollment",
+                    "lastHeartbeatAt", "reportedActive", "remoteAssignments"}
+        require(type(node) is dict and set(node) == required,
+                "private fixture registry node schema mismatch")
+        require(node["nodeId"] == "lab_arm_1" and node["generation"] == 1
+                and node["state"] == "enabled" and node["fingerprint"] == self.fingerprint
+                and node["capacity"] == 1,
+                "private fixture registry identity or capacity mismatch")
+        require(node["enrollment"] == {"status": "not_pending", "expiresAt": None},
+                "private fixture enrollment is unexpectedly pending or expired")
+        require(type(node["remoteAssignments"]) is int
+                and node["remoteAssignments"] == expected_assignments,
+                "private fixture remote assignment count mismatch")
+        return node["remoteAssignments"]
 
     def signed_controls(self, mode):
         identity = self.state / "fleet-identity/lab_arm_1-1.pk8"
@@ -806,6 +831,12 @@ class Fixture:
         else:
             raise GateError("unauthorized fixture control was accepted")
         try:
+            self.api("/__rf/registry/lab_arm_1", authorized=False)
+        except urllib.error.HTTPError as error:
+            require(error.code == 403, "unauthorized registry readback returned unexpected status")
+        else:
+            raise GateError("unauthorized registry readback was accepted")
+        try:
             control(self.origin, self.ca, "", "/v1/worker/fleet/heartbeat", {"active": 0},
                     authorized=False)
         except urllib.error.HTTPError as error:
@@ -822,7 +853,8 @@ class Fixture:
             except ssl.SSLCertVerificationError:
                 continue
             raise GateError("invalid TLS trust or hostname was accepted")
-        self.evidence["negative_controls"] = ["unauthorized_control", "unsigned_heartbeat",
+        self.evidence["negative_controls"] = ["unauthorized_control", "unauthorized_registry_readback",
+                                               "unsigned_heartbeat",
                                                "wrong_ca", "wrong_hostname"]
 
     def start_audit(self):
@@ -866,6 +898,7 @@ class Fixture:
         self.api(action, {"action": "approve", "expectedFingerprint": self.fingerprint,
                           "capacity": 1, "capabilities": ["task:patch"]})
         self.api(action, {"action": "enable", "expectedFingerprint": self.fingerprint})
+        readback_counts = [self.registry_readback(0)]
         self.signed_controls("invalid")
         self.start_audit()
         submitted = self.api("/__rf/submit", REQUEST)
@@ -877,6 +910,7 @@ class Fixture:
             events = self.api("/__rf/combined/status")["events"]
             return any(e["kind"] == "claim" for e in events)
         wait_for("committed claim with lost response", held_claim, 240)
+        readback_counts.append(self.registry_readback(1))
         docker("stop", "--time", "20", self.controller, timeout=40)
         self.signed_controls("busy")
         self.api("/__rf/combined/release", {})
@@ -897,6 +931,7 @@ class Fixture:
             return result if (result.get("run") or {}).get("status") == "completed" and \
                 counts.get("run.completed") == 1 else None
         result = wait_for("single terminal event", terminal, 120)
+        readback_counts.append(self.registry_readback(0))
         counts = {e["type"]: e["count"] for e in result["events"]}
         require(counts.get("run.claimed") == 1 and counts.get("run.started") == 1,
                 "duplicate or missing lifecycle events")
@@ -911,6 +946,7 @@ class Fixture:
                 "worker count, network or security policy mismatch")
         self.evidence.update(db_evidence)
         self.evidence.update({"claim_attempts": claims, "completion_attempts": completions,
+                              "registry_remote_assignment_counts": readback_counts,
                               "lifecycle_events": {k: counts[k] for k in
                                   ("run.claimed", "run.started", "run.completed")},
                               "worker_audit": dict(self.audit), "publications": 0,

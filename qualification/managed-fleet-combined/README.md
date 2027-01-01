@@ -45,6 +45,15 @@ network, with the exact five audited mounts and existing capability, identity,
 resource, and read-only constraints. No route, host firewall, daemon setting,
 or host networking mode is changed.
 
+The combined control routes exist only because this hosted runner stages
+`combined-worker.ts.in` as `src/rf-combined.ts` and selects it as the local
+Wrangler `main`. The existing private-fixture runbook selects
+`src/rf-private-fixture.ts`, whose explicit route allowlist intentionally
+returns 404 for `/__rf/combined/status`. Do not attribute a 404 from that
+base entry point to registry or credential state. Its separate
+`/__rf/registry/{nodeId}` readback is token-gated and read-only; it reports
+only a fingerprint and bounded state fields, never key or run contents.
+
 The gate audits each trusted container's exact network and fixture host
 mapping, rejects every host port binding, and verifies the controller proxy
 target lies inside the inspected private subnet. It verifies the private
@@ -78,6 +87,10 @@ CA, wrong TLS hostname, pending and stale signed claims, an invalid signed
 claim, a tampered signed claim, and a claim rejected while the slot is
 occupied. Any missing evidence, unexpected duplicate, route
 mismatch, extra mount, unexpected image, or cleanup failure fails the gate.
+The registry readback must match the synthetic worker fingerprint, generation,
+enabled state, and one-slot capacity. Its remote assignment count must move
+from zero to one while the claim is active and return to zero after completion;
+the response contains no public key or run ID.
 
 The workflow retains bounded redacted JSON evidence and its SHA-256 for 14
 days. It does not retain raw credentials, keys, request bodies, prompts, or

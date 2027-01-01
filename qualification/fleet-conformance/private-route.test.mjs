@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { privateRoute } from "./private-route.mjs";
 import { handlePrivateRequest } from "./private-handler.mjs";
+import { readRegistrySnapshot } from "./private-registry-readback.mjs";
 
 const run = "018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02";
 const route = (path, method = "GET", host = "soyuz-fixture.test") =>
@@ -34,6 +36,10 @@ test("operator controls are separately classified for secret verification", () =
   assert.equal(route("/__rf/submit", "POST"), "control");
   assert.equal(route("/__rf/operator/lab_arm_2", "POST"), "control");
   assert.equal(route(`/__rf/receipt/${run}`), "control");
+  assert.equal(route("/__rf/registry/lab_arm_1"), "control");
+  assert.equal(route("/__rf/registry/lab_arm_1", "POST"), "deny");
+  assert.equal(route("/__rf/registry/invalid.node"), "deny");
+  assert.equal(route("/__rf/combined/status"), "deny");
   assert.equal(route("/__rf/unknown", "POST"), "deny");
 });
 
@@ -67,4 +73,122 @@ test("controls require a private token and signed requests preserve their URL", 
   assert.equal(seen.pop(), "https://soyuz-fixture.test/v1/worker/fleet/heartbeat");
   assert.equal((await call("/__rf/submit", { "x-rf-fixture-control": "local-only" },
     { ...env, SOYUZ_ENVIRONMENT: "production" })).status, 403);
+});
+
+test("registry readback control authenticates before calling the fixture", async () => {
+  const env = { SOYUZ_ENVIRONMENT: "development", RF_FIXTURE_CONTROL: "local-only" };
+  const seen = [];
+  const fixture = { fetch: async request => {
+    seen.push(request.url);
+    return Response.json({ schemaVersion: 1, node: null });
+  } };
+  const request = headers => handlePrivateRequest(
+    new Request("https://soyuz-fixture.test/__rf/registry/lab_arm_1", { headers }), env, {}, fixture);
+
+  assert.equal((await request({})).status, 403);
+  assert.equal((await request({ "x-rf-fixture-control": "wrong" })).status, 403);
+  assert.deepEqual(seen, []);
+
+  const response = await request({ "x-rf-fixture-control": "local-only" });
+  assert.equal(response.status, 200);
+  assert.equal(seen.pop(), "https://127.0.0.1/__rf/registry/lab_arm_1");
+});
+
+function fakeD1(row) {
+  const observed = { statements: [], bound: [], writes: 0 };
+  return {
+    observed,
+    db: {
+      prepare(sql) {
+        observed.statements.push(sql);
+        return {
+          bind(...values) {
+            observed.bound.push(values);
+            return {
+              async first() { return row; },
+              async run() { observed.writes += 1; throw new Error("readback must not write"); },
+            };
+          },
+        };
+      },
+    },
+  };
+}
+
+test("readback matches a synthetic pending expired identity without exposing key material", async () => {
+  const nodeId = "lab_arm_1";
+  const publicKey = "11".repeat(32);
+  const now = Date.UTC(2027, 0, 1, 0, 0, 0);
+  const fixture = fakeD1({
+    node_id: nodeId,
+    generation: 1,
+    public_key: publicKey,
+    state: "pending",
+    capacity: 0,
+    enrollment_expires_at: now - 1_000,
+    last_heartbeat_at: null,
+    reported_active: 0,
+    remote_assignment_count: 0,
+  });
+
+  const snapshot = await readRegistrySnapshot(fixture.db, nodeId, now);
+
+  assert.deepEqual(snapshot, {
+    schemaVersion: 1,
+    node: {
+      nodeId,
+      generation: 1,
+      state: "pending",
+      fingerprint: createHash("sha256").update(Buffer.from(publicKey, "hex")).digest("hex"),
+      capacity: 0,
+      enrollment: {
+        status: "pending_expired",
+        expiresAt: new Date(now - 1_000).toISOString(),
+      },
+      lastHeartbeatAt: null,
+      reportedActive: false,
+      remoteAssignments: 0,
+    },
+  });
+  assert.equal(fixture.observed.bound.length, 1);
+  assert.deepEqual(fixture.observed.bound[0], [nodeId]);
+  assert.match(fixture.observed.statements[0], /COUNT\(\*\).*FROM runs/s);
+  assert.match(fixture.observed.statements[0], /r\.status IN \('claimed', 'running', 'cancel_requested'\)/);
+  assert.equal(fixture.observed.writes, 0);
+  assert.equal(JSON.stringify(snapshot).includes(publicKey), false);
+  assert.equal(JSON.stringify(snapshot).includes("public_key"), false);
+});
+
+test("readback reports an enabled synthetic identity and one remote assignment", async () => {
+  const nodeId = "lab_arm_1";
+  const publicKey = "22".repeat(32);
+  const now = Date.UTC(2027, 0, 1, 0, 0, 0);
+  const heartbeat = now - 30_000;
+  const fixture = fakeD1({
+    node_id: nodeId,
+    generation: 2,
+    public_key: publicKey,
+    state: "enabled",
+    capacity: 1,
+    enrollment_expires_at: null,
+    last_heartbeat_at: heartbeat,
+    reported_active: 1,
+    remote_assignment_count: 1,
+  });
+
+  const snapshot = await readRegistrySnapshot(fixture.db, nodeId, now);
+  assert.equal(snapshot.node.generation, 2);
+  assert.equal(snapshot.node.state, "enabled");
+  assert.equal(snapshot.node.capacity, 1);
+  assert.deepEqual(snapshot.node.enrollment, { status: "not_pending", expiresAt: null });
+  assert.equal(snapshot.node.lastHeartbeatAt, new Date(heartbeat).toISOString());
+  assert.equal(snapshot.node.reportedActive, true);
+  assert.equal(snapshot.node.remoteAssignments, 1);
+  assert.equal(fixture.observed.writes, 0);
+});
+
+test("readback rejects malformed node IDs before querying the registry", async () => {
+  const fixture = fakeD1(null);
+  await assert.rejects(readRegistrySnapshot(fixture.db, "../lab_arm_1", Date.now()), /node ID/i);
+  assert.deepEqual(fixture.observed.statements, []);
 });
