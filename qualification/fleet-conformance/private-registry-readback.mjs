@@ -1,6 +1,7 @@
 const NODE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const FINGERPRINT = /^[a-f0-9]{64}$/;
 const STATES = new Set(["pending", "enabled", "draining", "paused", "rejected", "revoked"]);
+const ACTIVE_VALUES = new Set([0, 1]);
 
 const READBACK_SQL = `SELECT
     n.node_id, n.generation, n.public_key, n.state, n.capacity,
@@ -34,19 +35,36 @@ async function fingerprint(publicKey) {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
+function isIntegerBetween(value, minimum, maximum) {
+  return Number.isSafeInteger(value) && value >= minimum && value <= maximum;
+}
+
+function isOptionalPositiveTimestamp(value) {
+  return value === null || isIntegerBetween(value, 1, Number.MAX_SAFE_INTEGER);
+}
+
+function hasValidEnrollmentExpiry(row) {
+  if (row.state === "pending") {
+    return isIntegerBetween(row.enrollment_expires_at, 1, Number.MAX_SAFE_INTEGER);
+  }
+  return row.enrollment_expires_at === null;
+}
+
+function hasValidRowFields(row, requestedNodeId) {
+  return [
+    row.node_id === requestedNodeId,
+    isIntegerBetween(row.generation, 1, 999_999_999),
+    STATES.has(row.state),
+    isIntegerBetween(row.capacity, 0, 64),
+    hasValidEnrollmentExpiry(row),
+    isOptionalPositiveTimestamp(row.last_heartbeat_at),
+    ACTIVE_VALUES.has(row.reported_active),
+    isIntegerBetween(row.remote_assignment_count, 0, Number.MAX_SAFE_INTEGER),
+  ].every(Boolean);
+}
+
 function validateRow(row, requestedNodeId) {
-  if (!row || typeof row !== "object"
-    || row.node_id !== requestedNodeId
-    || !Number.isSafeInteger(row.generation) || row.generation < 1 || row.generation > 999_999_999
-    || !STATES.has(row.state)
-    || !Number.isSafeInteger(row.capacity) || row.capacity < 0 || row.capacity > 64
-    || (row.state === "pending"
-      && (!Number.isSafeInteger(row.enrollment_expires_at) || row.enrollment_expires_at < 1))
-    || (row.state !== "pending" && row.enrollment_expires_at !== null)
-    || (row.last_heartbeat_at !== null
-      && (!Number.isSafeInteger(row.last_heartbeat_at) || row.last_heartbeat_at < 1))
-    || ![0, 1].includes(row.reported_active)
-    || !Number.isSafeInteger(row.remote_assignment_count) || row.remote_assignment_count < 0) {
+  if (!row || typeof row !== "object" || !hasValidRowFields(row, requestedNodeId)) {
     throw new Error("registry readback row failed validation");
   }
 }

@@ -43,12 +43,39 @@ test("operator controls are separately classified for secret verification", () =
   assert.equal(route("/__rf/unknown", "POST"), "deny");
 });
 
+test("each fixture path is allowed only for its declared method", () => {
+  const routes = [
+    ["/health", "GET", "health"],
+    ["/v1/worker/fleet/heartbeat", "POST", "worker"],
+    [`/v1/worker/runs/${run}`, "GET", "worker"],
+    [`/v1/worker/runs/${run}/completed`, "POST", "worker"],
+    ["/__rf/metrics", "GET", "control"],
+    ["/__rf/submit", "POST", "control"],
+    ["/__rf/registry/lab_arm_1", "GET", "control"],
+  ];
+
+  for (const [path, method, expected] of routes) {
+    assert.equal(route(path, method), expected, `${method} ${path}`);
+    assert.equal(route(path, method === "GET" ? "POST" : "GET"), "deny", `${path} wrong method`);
+  }
+  for (const method of ["HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+    assert.equal(route("/health", method), "deny", `${method} /health`);
+  }
+});
+
 test("the configured unprivileged origin is exact", () => {
   const alternate = new URL("https://soyuz-fixture.test:8443/health");
   assert.equal(privateRoute(alternate, "GET", "8443"), "health");
   assert.equal(privateRoute(alternate, "GET", "443"), "deny");
   assert.equal(privateRoute(new URL("https://soyuz-fixture.test/health"), "GET", "8443"), "deny");
   assert.equal(privateRoute(new URL("https://soyuz-fixture.test:9443/health"), "GET", "9443"), "deny");
+  for (const url of [
+    new URL("https://example.test/health"),
+    new URL("https://soyuz-fixture.test.example.com/health"),
+    new URL("https://user@soyuz-fixture.test/health"),
+    new URL("https://user:secret@soyuz-fixture.test/health"),
+    new URL("https://soyuz-fixture.test/health#fragment"),
+  ]) assert.equal(privateRoute(url, "GET"), "deny", url.href);
 });
 
 test("controls require a private token and signed requests preserve their URL", async () => {
@@ -112,6 +139,21 @@ function fakeD1(row) {
         };
       },
     },
+  };
+}
+
+function pendingRow(overrides = {}) {
+  return {
+    node_id: "lab_arm_1",
+    generation: 1,
+    public_key: "33".repeat(32),
+    state: "pending",
+    capacity: 0,
+    enrollment_expires_at: 1,
+    last_heartbeat_at: null,
+    reported_active: 0,
+    remote_assignment_count: 0,
+    ...overrides,
   };
 }
 
@@ -209,6 +251,45 @@ test("readback fails closed on timestamp values forbidden by the pinned registry
     const fixture = fakeD1(row);
     await assert.rejects(readRegistrySnapshot(fixture.db, row.node_id, now),
       /registry readback row failed validation/);
+    assert.equal(fixture.observed.writes, 0);
+  }
+});
+
+test("readback accepts schema boundaries and rejects invalid registry field boundaries", async () => {
+  const maximum = fakeD1(pendingRow({
+    generation: 999_999_999,
+    capacity: 64,
+    enrollment_expires_at: 1,
+    last_heartbeat_at: 1,
+    reported_active: 1,
+  }));
+  const boundary = await readRegistrySnapshot(maximum.db, "lab_arm_1", 0);
+  assert.equal(boundary.node.generation, 999_999_999);
+  assert.equal(boundary.node.capacity, 64);
+  assert.deepEqual(boundary.node.enrollment, {
+    status: "pending_current",
+    expiresAt: new Date(1).toISOString(),
+  });
+  assert.equal(boundary.node.lastHeartbeatAt, new Date(1).toISOString());
+
+  const invalidRows = [
+    [pendingRow({ node_id: "other_node" }), /registry readback row failed validation/],
+    [pendingRow({ generation: 0 }), /registry readback row failed validation/],
+    [pendingRow({ generation: 1_000_000_000 }), /registry readback row failed validation/],
+    [pendingRow({ capacity: -1 }), /registry readback row failed validation/],
+    [pendingRow({ capacity: 65 }), /registry readback row failed validation/],
+    [pendingRow({ state: "unknown" }), /registry readback row failed validation/],
+    [pendingRow({ state: "enabled" }), /registry readback row failed validation/],
+    [pendingRow({ public_key: "AA".repeat(32) }), /public_key/],
+    [pendingRow({ last_heartbeat_at: -1 }), /registry readback row failed validation/],
+    [pendingRow({ reported_active: 2 }), /registry readback row failed validation/],
+    [pendingRow({ remote_assignment_count: -1 }), /registry readback row failed validation/],
+    [pendingRow({ remote_assignment_count: Number.MAX_SAFE_INTEGER + 1 }), /registry readback row failed validation/],
+  ];
+  for (const [row, expected] of invalidRows) {
+    const fixture = fakeD1(row);
+    await assert.rejects(readRegistrySnapshot(fixture.db, "lab_arm_1", 0),
+      expected);
     assert.equal(fixture.observed.writes, 0);
   }
 });
