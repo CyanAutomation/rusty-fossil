@@ -54,6 +54,14 @@ base entry point to registry or credential state. Its separate
 `/__rf/registry/{nodeId}` readback is token-gated and read-only; it reports
 only a fingerprint and bounded state fields, never key or run contents.
 
+The registry readback is only an identity and remote-assignment preflight. It
+does not show the combined fixture's fault controls or event history. The base
+private fixture still returns 404 for `/__rf/combined/status` with either a
+missing or valid token because that route is not in its selected entry point.
+The hosted run's controlled lost-response, restart, replay, and event-audit
+evidence applies to its disposable synthetic D1 state only. It does not make
+Agentlab ready for a combined physical execution.
+
 The gate audits each trusted container's exact network and fixture host
 mapping, rejects every host port binding, and verifies the controller proxy
 target lies inside the inspected private subnet. It verifies the private
@@ -117,6 +125,19 @@ on Agentlab. A successful hosted ARM64 result is required but does not approve
 the physical task. The operator must provide the exact reviewed and approved
 merged `main` SHA; do not infer a candidate SHA from a branch head or use a
 floating `HEAD`.
+
+The current physical fixture path is not qualified for the requested combined
+fault gate. Do not change the existing `wrangler.rf-private.jsonc` `main` to
+`combined-worker.ts.in`, do not use that hosted test harness on the real
+fixture, and do not treat a successful registry readback as a substitute for
+fault injection and event audit. A separate follow-on PR must add and test a
+private-combined fixture entry point in a new state directory, with exact
+source/config digests, strict token/host/method authorization, and a synthetic
+local D1/Queue state. Its preparation, backup, and rollback requirements are
+listed in [the private fixture upgrade plan](../fleet-conformance/PRIVATE-FIXTURE.md#separate-combined-fixture-upgrade).
+The existing fixture state and registry rows must remain untouched during that
+phase. Until that follow-on change has passed actual local HTTPS authorization
+tests and exact-head CI, no physical combined execution is ready to start.
 
 Before any separate approval, review the final exact-head CI, attestation,
 frozen ARM64 runtime and worker children, and redacted combined evidence. Then

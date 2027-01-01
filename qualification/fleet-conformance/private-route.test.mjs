@@ -187,6 +187,32 @@ test("readback reports an enabled synthetic identity and one remote assignment",
   assert.equal(fixture.observed.writes, 0);
 });
 
+test("readback fails closed on timestamp values forbidden by the pinned registry schema", async () => {
+  const now = Date.UTC(2027, 0, 1, 0, 0, 0);
+  const base = {
+    node_id: "lab_arm_1",
+    generation: 1,
+    public_key: "33".repeat(32),
+    state: "pending",
+    capacity: 0,
+    enrollment_expires_at: 0,
+    last_heartbeat_at: null,
+    reported_active: 0,
+    remote_assignment_count: 0,
+  };
+
+  for (const row of [
+    base,
+    { ...base, enrollment_expires_at: null },
+    { ...base, state: "enabled", enrollment_expires_at: null, last_heartbeat_at: 0 },
+  ]) {
+    const fixture = fakeD1(row);
+    await assert.rejects(readRegistrySnapshot(fixture.db, row.node_id, now),
+      /registry readback row failed validation/);
+    assert.equal(fixture.observed.writes, 0);
+  }
+});
+
 test("readback rejects malformed node IDs before querying the registry", async () => {
   const fixture = fakeD1(null);
   await assert.rejects(readRegistrySnapshot(fixture.db, "../lab_arm_1", Date.now()), /node ID/i);

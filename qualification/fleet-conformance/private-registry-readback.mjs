@@ -18,8 +18,9 @@ function requireInteger(value, minimum, field) {
 
 function isoTimestamp(value, field) {
   if (value === null) return null;
-  requireInteger(value, 0, field);
-  if (value === 0) return null;
+  // Soyuz stores millisecond timestamps as positive integers. Zero is not
+  // the missing value; accepting it would hide an invalid registry row.
+  requireInteger(value, 1, field);
   const timestamp = new Date(value).toISOString();
   return timestamp;
 }
@@ -39,11 +40,11 @@ function validateRow(row, requestedNodeId) {
     || !Number.isSafeInteger(row.generation) || row.generation < 1 || row.generation > 999_999_999
     || !STATES.has(row.state)
     || !Number.isSafeInteger(row.capacity) || row.capacity < 0 || row.capacity > 64
-    || (row.enrollment_expires_at !== null
-      && (!Number.isSafeInteger(row.enrollment_expires_at) || row.enrollment_expires_at < 0))
+    || (row.state === "pending"
+      && (!Number.isSafeInteger(row.enrollment_expires_at) || row.enrollment_expires_at < 1))
     || (row.state !== "pending" && row.enrollment_expires_at !== null)
     || (row.last_heartbeat_at !== null
-      && (!Number.isSafeInteger(row.last_heartbeat_at) || row.last_heartbeat_at < 0))
+      && (!Number.isSafeInteger(row.last_heartbeat_at) || row.last_heartbeat_at < 1))
     || ![0, 1].includes(row.reported_active)
     || !Number.isSafeInteger(row.remote_assignment_count) || row.remote_assignment_count < 0) {
     throw new Error("registry readback row failed validation");
@@ -63,9 +64,7 @@ export async function readRegistrySnapshot(db, nodeId, now = Date.now()) {
 
   let enrollmentStatus = "not_pending";
   if (row.state === "pending") {
-    enrollmentStatus = row.enrollment_expires_at === null
-      ? "pending_expiry_missing"
-      : row.enrollment_expires_at <= now ? "pending_expired" : "pending_current";
+    enrollmentStatus = row.enrollment_expires_at <= now ? "pending_expired" : "pending_current";
   }
 
   return {

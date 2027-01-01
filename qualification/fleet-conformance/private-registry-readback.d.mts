@@ -7,7 +7,7 @@ export interface PrivateRegistryReadback {
     fingerprint: string;
     capacity: number;
     enrollment: {
-      status: "not_pending" | "pending_current" | "pending_expired" | "pending_expiry_missing";
+      status: "not_pending" | "pending_current" | "pending_expired";
       expiresAt: string | null;
     };
     lastHeartbeatAt: string | null;
