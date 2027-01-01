@@ -1310,9 +1310,11 @@ impl RepositoryPolicy {
             .arg("fetch.recurseSubmodules=false")
             .arg("-c")
             .arg("submodule.recurse=false")
-            // A detached post-commit maintenance process can mutate .git during the freeze walk.
+            // Suppress maintenance and legacy auto-gc during the freeze walk.
             .arg("-c")
             .arg("maintenance.auto=false")
+            .arg("-c")
+            .arg("gc.auto=0")
             .arg("-c")
             .arg("protocol.file.allow=never")
             .arg("-c")
@@ -1830,7 +1832,9 @@ fn local_git_command(cwd: &Path) -> StdCommand {
         .arg("-c")
         .arg("submodule.recurse=false")
         .arg("-c")
-        .arg("maintenance.auto=false");
+        .arg("maintenance.auto=false")
+        .arg("-c")
+        .arg("gc.auto=0");
     command
 }
 
@@ -2831,12 +2835,22 @@ mod tests {
             "the per-command maintenance override must not persist in repository config"
         );
         assert_eq!(
+            git(&workspace.path, &["config", "--local", "--get", "gc.auto"]),
+            "1",
+            "the per-command legacy auto-gc override must not persist in repository config"
+        );
+        assert_eq!(
             git(
                 &local_control,
                 &["config", "--local", "--get", "maintenance.auto"]
             ),
             "true",
             "the local command override must not persist in repository config"
+        );
+        assert_eq!(
+            git(&local_control, &["config", "--local", "--get", "gc.auto"]),
+            "1",
+            "the local legacy auto-gc override must not persist in repository config"
         );
 
         prepare_worker_access(&workspace.path).unwrap();
