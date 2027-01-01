@@ -98,8 +98,9 @@ result_id="018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02"
 [[ "$(http_status --request POST --data '{}' --header 'x-rf-fixture-control: wrong' \
   "$origin/__rf/combined/release")" == 403 ]]
 [[ "$(http_status --request POST --data '{}' "$origin/v1/worker/assignments/claim")" == 401 ]]
-[[ "$(http_status --request POST --data '{}' --header 'content-type: application/json' \
-  --header 'x-fleet-signature: synthetic-invalid' \
+[[ "$(http_status --request POST --data '{"requestId":"018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02","available":1}' \
+  --header 'content-type: application/json' --header 'x-soyuz-worker-id: rf_fixture_combined_ci' \
+  --header 'x-fleet-generation: 7' --header 'x-fleet-signature: synthetic-invalid' \
   "$origin/v1/worker/assignments/claim")" == 401 ]]
 [[ "$(curl --silent --show-error --noproxy '*' --connect-to "soyuz-fixture.test:18444:127.0.0.1:$port" \
   --cacert "$state/ca.pem" --output /dev/null --write-out '%{http_code}' \
