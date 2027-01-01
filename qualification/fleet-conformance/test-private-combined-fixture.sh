@@ -53,7 +53,21 @@ stop() {
   result=$?
   trap - EXIT INT TERM
   if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
-  if (( result != 0 )); then echo "Private combined smoke failed; retain the isolated state and inspect its redacted log." >&2; fi
+  if (( result != 0 )); then
+    echo "Private combined smoke failed; the isolated server log follows with local control material redacted." >&2
+    if [[ -f "$state/smoke.log" ]]; then
+      python3 - "$state/smoke.log" "$state/soyuz/.dev.vars" <<'PY'
+import pathlib, sys
+log_path, vars_path = map(pathlib.Path, sys.argv[1:])
+content = log_path.read_text(errors="replace")
+for line in vars_path.read_text().splitlines():
+    name, separator, value = line.partition("=")
+    if separator and value:
+        content = content.replace(value, "[redacted]")
+print("\n".join(content.splitlines()[-60:]), file=sys.stderr)
+PY
+    fi
+  fi
   exit "$result"
 }
 trap stop EXIT
