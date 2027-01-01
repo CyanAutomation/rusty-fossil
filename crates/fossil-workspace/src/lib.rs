@@ -1310,6 +1310,9 @@ impl RepositoryPolicy {
             .arg("fetch.recurseSubmodules=false")
             .arg("-c")
             .arg("submodule.recurse=false")
+            // A detached post-commit maintenance process can mutate .git during the freeze walk.
+            .arg("-c")
+            .arg("maintenance.auto=false")
             .arg("-c")
             .arg("protocol.file.allow=never")
             .arg("-c")
@@ -1825,7 +1828,9 @@ fn local_git_command(cwd: &Path) -> StdCommand {
         .arg("-c")
         .arg("fetch.recurseSubmodules=false")
         .arg("-c")
-        .arg("submodule.recurse=false");
+        .arg("submodule.recurse=false")
+        .arg("-c")
+        .arg("maintenance.auto=false");
     command
 }
 
@@ -2533,11 +2538,7 @@ mod tests {
     }
 
     fn git(cwd: &std::path::Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .output()
-            .unwrap();
+        let output = super::local_git_command(cwd).args(args).output().unwrap();
         assert!(
             output.status.success(),
             "git {} failed: {}",
@@ -2647,6 +2648,55 @@ mod tests {
 
         assert_eq!(changes.len(), 1);
         assert!(!sentinel.exists(), "repository clean filter was executed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_change_inspection_disables_detached_git_maintenance_before_freeze() {
+        let directory = tempdir().unwrap();
+        let policy = policy(directory.path());
+        let (mut workspace, _) = prepared_git_workspace(&policy);
+        std::fs::write(workspace.path.join("tracked.txt"), "base\n").unwrap();
+        git(&workspace.path, &["add", "tracked.txt"]);
+        git(&workspace.path, &["commit", "--quiet", "-m", "base"]);
+        workspace.resolved_commit = git(&workspace.path, &["rev-parse", "HEAD"]);
+
+        git(&workspace.path, &["config", "maintenance.auto", "true"]);
+        git(&workspace.path, &["config", "gc.auto", "1"]);
+        std::fs::write(workspace.path.join("tracked.txt"), "worker output\n").unwrap();
+        git(&workspace.path, &["add", "tracked.txt"]);
+        let trace = directory.path().join("git-trace.json");
+        let output = policy
+            .git_command(&workspace.path, None)
+            .env("GIT_TRACE2_EVENT", &trace)
+            .args(["commit", "--quiet", "-m", "worker change"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let trace = std::fs::read_to_string(trace).unwrap();
+        assert!(
+            !trace.contains("\"argv\":[\"git\",\"maintenance\",\"run\",\"--auto\""),
+            "automatic Git maintenance started before workspace freeze: {trace}"
+        );
+        assert_eq!(
+            git(
+                &workspace.path,
+                &["config", "--local", "--get", "maintenance.auto"]
+            ),
+            "true",
+            "the per-command maintenance override must not persist in repository config"
+        );
+
+        prepare_worker_access(&workspace.path).unwrap();
+        assert!(matches!(
+            policy.inspect_changes(&workspace).await,
+            Err(WorkspaceError::WorkspaceHeadChanged)
+        ));
     }
 
     #[tokio::test]
