@@ -1,5 +1,6 @@
 """Offline tests for the hosted-only qualification gate."""
 import importlib.util
+import importlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import ipaddress
 import json
@@ -7,6 +8,7 @@ import ssl
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -16,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("combined", HERE / "run_combined.py")
 combined = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(combined)
+transport_ssh = importlib.import_module("private_transport_ssh")
 
 
 class GateTests(unittest.TestCase):
@@ -278,6 +281,8 @@ class GateTests(unittest.TestCase):
         self.assertIn("if-no-files-found: error", workflow)
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", workflow)
         self.assertIn("github.event.pull_request.draft == false", workflow)
+        self.assertIn("Prestage the digest-pinned native ARM64 curl probe", workflow)
+        self.assertIn("test_private_password_ssh.py", workflow)
 
     def test_private_sidecar_lifecycle_runs_through_its_loopback_entrypoint(self):
         workflow = (HERE.parents[1] / ".github/workflows/managed-fleet-combined.yml").read_text()
@@ -362,6 +367,178 @@ class GateTests(unittest.TestCase):
         self.assertEqual(argv[:4], ["docker", "--host", combined.LOCAL_DOCKER, "run"])
         self.assertIn("--network", argv)
         self.assertIn("isolated-worker", argv)
+
+    def test_credential_free_tls_probe_is_strict_and_expects_authenticated_route_denial(self):
+        script = combined.credential_free_tls_probe_script("172.28.0.1")
+        self.assertIn("--cacert /run/fixture-ca.pem", script)
+        self.assertIn("--pinnedpubkey /run/fixture-server-pubkey.pem", script)
+        self.assertIn("--resolve soyuz-fixture.test:18443:172.28.0.1", script)
+        self.assertIn("%{http_code} %{ssl_verify_result} %{remote_ip}", script)
+        self.assertIn("403 0 172.28.0.1", script)
+        self.assertIn("/health", script)
+        for forbidden in ("--insecure", "RF_FIXTURE_CONTROL", "x-rf-fixture-control",
+                          "auth-token", "Authorization:"):
+            self.assertNotIn(forbidden, script)
+        for mode, expected in (
+            ("wrong-ca", "60 172.28.0.1"),
+            ("wrong-hostname", "60 172.28.0.1"),
+            ("wrong-token", "403 0 172.28.0.1"),
+            ("unsigned-heartbeat", "401 0 172.28.0.1"),
+        ):
+            with self.subTest(mode=mode):
+                control = combined.credential_free_tls_probe_script("172.28.0.1", mode)
+                self.assertIn(expected, control)
+                self.assertNotIn("--insecure", control)
+                self.assertNotIn("RF_FIXTURE_CONTROL", control)
+                self.assertNotIn("auth-token", control)
+        with self.assertRaises(combined.GateError):
+            combined.credential_free_tls_probe_script("0.0.0.0")
+
+    def test_curl_probe_image_is_index_pinned_and_native_arm_child_pinned(self):
+        manifest = {"manifests": [
+            {"platform": {"os": "linux", "architecture": "amd64"},
+             "digest": "sha256:" + "a" * 64},
+            {"platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+             "digest": combined.CURL_PROBE_CHILD},
+        ]}
+        self.assertEqual(combined.platform_child(manifest), combined.CURL_PROBE_CHILD)
+        self.assertTrue(combined.CURL_PROBE_IMAGE.startswith("quay.io/curl/curl@sha256:"))
+        self.assertEqual(len(combined.CURL_PROBE_CHILD), len("sha256:") + 64)
+
+    def test_password_ssh_options_remain_interactive_strict_and_keyless(self):
+        options = transport_ssh.operator_password_ssh_options()
+        self.assertEqual(transport_ssh.SSH_WINDOW_SECONDS, 900)
+        self.assertIn("-oBatchMode=no", options)
+        self.assertIn("-oPubkeyAuthentication=no", options)
+        self.assertIn("-oPreferredAuthentications=password,keyboard-interactive", options)
+        self.assertNotIn("-oBatchMode=yes", options)
+        self.assertFalse(any(option == "-i" or option.startswith("-oIdentityFile=")
+                             for option in options))
+        with tempfile.TemporaryDirectory() as directory:
+            known_hosts = Path(directory) / "known_hosts"
+            known_hosts.write_text("[agentlab.test]:22 ssh-ed25519 synthetic-host-key\n")
+            command = transport_ssh.build_ssh_command(
+                "password", "agentlab.test", "fixture-user", known_hosts)
+            self.assertEqual(command[0:4], ["ssh", "-F", "/dev/null", "-N"])
+            self.assertIn("-oStrictHostKeyChecking=yes", command)
+            self.assertIn("-oExitOnForwardFailure=yes", command)
+            self.assertIn("-R", command)
+            self.assertIn("127.0.0.1:18444:127.0.0.1:18443", command)
+            self.assertFalse(any(argument == "-i" or argument.startswith("-oIdentityFile=")
+                                 for argument in command))
+            self.assertNotIn("synthetic-secret", " ".join(command))
+            self.assertFalse(any("Password=" in argument or "sshpass" in argument
+                                 for argument in command))
+            with self.assertRaises(ValueError):
+                transport_ssh.build_ssh_command(
+                    "password", "agentlab.test", "fixture-user", known_hosts,
+                    identity=Path(directory) / "identity")
+            unattended = subprocess.run(
+                [sys.executable, str(HERE.parents[1] / "qualification/fleet-conformance/private_transport_ssh.py"),
+                 "password", "--host", "agentlab.test", "--account", "fixture-user",
+                 "--known-hosts", str(known_hosts)], text=True, capture_output=True, check=False)
+            self.assertEqual(unattended.returncode, 78)
+            self.assertIn("operator_authentication_needed", unattended.stderr)
+            identity = Path(directory) / "approved-identity"
+            identity.write_text("synthetic private identity placeholder")
+            identity.chmod(0o600)
+            key_command = transport_ssh.build_ssh_command(
+                "key", "agentlab.test", "fixture-user", known_hosts, identity=identity)
+            self.assertIn("-oBatchMode=yes", key_command)
+            self.assertIn("-oIdentitiesOnly=yes", key_command)
+            self.assertIn("-oIdentityAgent=none", key_command)
+            self.assertIn(str(identity), key_command)
+
+    def test_credential_free_probe_runs_with_shared_exact_peer_network_and_no_environment_token(self):
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.private_transport = True
+        fixture.sidecar_relay = object()
+        fixture.project = "rf-transport-test"
+        fixture.id = "synthetic-instance"
+        fixture.gateway = "172.28.0.1"
+        fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
+        fixture.fixture_server_pubkey = Path("/tmp/scoped-fixture-server-pubkey.pem")
+        fixture.env = {"PATH": "/usr/bin", "HOME": "/tmp/isolated-home"}
+        marker = "credential_free_tls_http_403 1"
+        completed = subprocess.CompletedProcess([], 0, marker + "\n", "")
+        with patch.object(combined, "command", return_value=completed) as invoke:
+            self.assertEqual(fixture.run_credential_free_tls_probe("controller", "positive"), marker)
+        argv = invoke.call_args_list[0].args[0]
+        self.assertIn("--pull=never", argv)
+        self.assertIn("container:rf-transport-test-controller", argv)
+        self.assertIn("--read-only", argv)
+        self.assertIn("--cap-drop", argv)
+        self.assertIn("ALL", argv)
+        self.assertIn("65532:65532", argv)
+        self.assertIn(combined.CURL_PROBE_IMAGE, argv)
+        self.assertNotIn("--env", argv)
+        self.assertFalse(any(value.startswith("-e") for value in argv))
+        self.assertIn("/run/fixture-ca.pem", " ".join(argv))
+        self.assertIn("/run/fixture-server-pubkey.pem", " ".join(argv))
+        self.assertNotIn("control-token", " ".join(argv))
+        self.assertNotIn("Authorization:", " ".join(argv))
+        self.assertEqual(invoke.call_args_list[0].kwargs["env"], fixture.env)
+
+    def test_credential_free_probe_requires_both_redacted_peer_role_counts(self):
+        class RelayCounts:
+            def __init__(self):
+                self.values = {
+                    "upstream_failures": 0,
+                    "trusted_peer_roles": {
+                        role: {"accepted": 0, "established": 0, "upstream_failures": 0}
+                        for role in ("controller", "supervisor")
+                    },
+                }
+
+            def snapshot(self):
+                return json.loads(json.dumps(self.values))
+
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.private_transport = True
+        fixture.fixture_server_fingerprint = "ab" * 32
+        fixture.sidecar_relay = RelayCounts()
+        fixture.evidence = {"private_transport": {}}
+        fixture.api = lambda path: {"schemaVersion": 1, "fixture": "private-combined"}
+
+        def probe(role, mode):
+            counts = fixture.sidecar_relay.values["trusted_peer_roles"][role]
+            counts["accepted"] += 1
+            counts["established"] += 1
+            if mode == "positive":
+                return "credential_free_tls_http_403 1"
+            if mode == "wrong-ca":
+                return "credential_free_wrong_ca_denied 1"
+            if mode == "wrong-hostname":
+                return "credential_free_wrong_hostname_denied 1"
+            if mode == "wrong-token":
+                return "credential_free_wrong_token_denied 1"
+            return "credential_free_unsigned_heartbeat_denied 1"
+
+        fixture.run_credential_free_tls_probe = probe
+        fixture.private_transport_tls_probes()
+        evidence = fixture.evidence["private_transport"]["credential_free_probe"]
+        self.assertFalse(evidence["credential_free_probe_token_present"])
+        self.assertEqual(set(evidence["role_results"]), {"controller", "supervisor"})
+        for outcomes in evidence["role_results"].values():
+            self.assertEqual(set(outcomes), {
+                "positive", "wrong-ca", "wrong-hostname", "wrong-token", "unsigned-heartbeat",
+            })
+            self.assertTrue(all(item["relay_accepted"] > 0 and item["relay_established"] > 0
+                                and item["upstream_failures"] == 0
+                                for item in outcomes.values()))
+
+    def test_private_transport_runbook_has_password_and_credential_free_stages(self):
+        runbook = (HERE.parents[1] / "qualification/fleet-conformance/PRIVATE-TRANSPORT-RUNBOOK.md").read_text()
+        for expected in (
+            "password-authentication path",
+            "normal, non-echoed SSH password prompt",
+            "operator_authentication_needed",
+            "--pinnedpubkey",
+            "HTTP 403",
+            "8.24.0",
+            "synthetic LAN-equivalent",
+        ):
+            self.assertIn(expected, runbook)
 
     def test_private_registry_readback_is_exercised_across_the_synthetic_lifecycle(self):
         harness = (HERE / "run_combined.py").read_text()
