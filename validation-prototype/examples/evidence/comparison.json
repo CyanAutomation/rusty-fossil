@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "baseline_source": {
+    "repository": "fixture/demo",
+    "revision": {
+      "kind": "snapshot_sha256",
+      "value": "2ad1a8462efa3443acfa6991989748fad1c0c4b5697a4f96ea625a349ddd2ff8"
+    }
+  },
+  "post_change_source": {
+    "repository": "fixture/demo",
+    "revision": {
+      "kind": "snapshot_sha256",
+      "value": "d97d5a54ef03d2e54f5651281a8c5fe32a66d74d6f403a7653e709e0bb93aa46"
+    }
+  },
+  "profile": {
+    "id": "fixture-validation",
+    "version": 1,
+    "toolchain_id": "rustc-1.89.0",
+    "dependency_strategy": "synthetic-no-install-v1"
+  },
+  "items": [
+    {
+      "check_id": "fixture.unchanged-pass",
+      "required": true,
+      "baseline": "passed",
+      "post_change": "passed",
+      "classification": "unchanged_pass"
+    },
+    {
+      "check_id": "fixture.pre-existing-failure",
+      "required": true,
+      "baseline": "failed",
+      "post_change": "failed",
+      "classification": "pre_existing_failure"
+    },
+    {
+      "check_id": "fixture.new-regression",
+      "required": true,
+      "baseline": "passed",
+      "post_change": "failed",
+      "classification": "newly_introduced_regression"
+    },
+    {
+      "check_id": "fixture.fixed-failure",
+      "required": true,
+      "baseline": "failed",
+      "post_change": "passed",
+      "classification": "fixed_failure"
+    },
+    {
+      "check_id": "fixture.not-applicable",
+      "required": false,
+      "baseline": "not_applicable",
+      "post_change": "not_applicable",
+      "classification": "not_applicable"
+    },
+    {
+      "check_id": "fixture.unavailable",
+      "required": true,
+      "baseline": "unavailable",
+      "post_change": "unavailable",
+      "classification": "unavailable_evidence"
+    },
+    {
+      "check_id": "fixture.timeout-probe",
+      "required": true,
+      "baseline": "timed_out",
+      "post_change": "timed_out",
+      "classification": "pre_existing_failure"
+    }
+  ],
+  "summary": {
+    "unchanged_pass": 1,
+    "pre_existing_failure": 2,
+    "newly_introduced_regression": 1,
+    "fixed_failure": 1,
+    "missing_evidence": 0,
+    "unavailable_evidence": 1,
+    "not_applicable": 1,
+    "required_gate_clear": false
+  }
+}

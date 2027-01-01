@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "request_id": "3241780f2e4473f18415962397c4f73b1124270a92243d3d6a20f742bea6c830",
+  "source": {
+    "repository": "fixture/demo",
+    "revision": {
+      "kind": "snapshot_sha256",
+      "value": "2ad1a8462efa3443acfa6991989748fad1c0c4b5697a4f96ea625a349ddd2ff8"
+    }
+  },
+  "profile": {
+    "id": "fixture-validation",
+    "version": 1,
+    "toolchain_id": "rustc-1.89.0",
+    "dependency_strategy": "synthetic-no-install-v1"
+  },
+  "checks": [
+    {
+      "check_id": "fixture.unchanged-pass",
+      "required": true,
+      "outcome": {
+        "status": "passed",
+        "exit_status": 0,
+        "elapsed_ms": 0,
+        "evidence": {
+          "output": "fixture check matched expected bytes",
+          "output_sha256": "8ef5ad7ea4f970faa1264d09960a3b370c70c817568f506160f93c325020f0bf",
+          "original_bytes": 36,
+          "truncated": false,
+          "redacted": true
+        }
+      }
+    },
+    {
+      "check_id": "fixture.pre-existing-failure",
+      "required": true,
+      "outcome": {
+        "status": "failed",
+        "exit_status": 1,
+        "elapsed_ms": 0,
+        "evidence": {
+          "output": "fixture check did not match expected bytes",
+          "output_sha256": "18c9762c0dde611a11d353e8d701bbadb5063f7bb371db9990ad86a938c13d08",
+          "original_bytes": 42,
+          "truncated": false,
+          "redacted": true
+        }
+      }
+    },
+    {
+      "check_id": "fixture.new-regression",
+      "required": true,
+      "outcome": {
+        "status": "passed",
+        "exit_status": 0,
+        "elapsed_ms": 0,
+        "evidence": {
+          "output": "fixture check matched expected bytes",
+          "output_sha256": "8ef5ad7ea4f970faa1264d09960a3b370c70c817568f506160f93c325020f0bf",
+          "original_bytes": 36,
+          "truncated": false,
+          "redacted": true
+        }
+      }
+    },
+    {
+      "check_id": "fixture.fixed-failure",
+      "required": true,
+      "outcome": {
+        "status": "failed",
+        "exit_status": 1,
+        "elapsed_ms": 0,
+        "evidence": {
+          "output": "fixture check did not match expected bytes",
+          "output_sha256": "18c9762c0dde611a11d353e8d701bbadb5063f7bb371db9990ad86a938c13d08",
+          "original_bytes": 42,
+          "truncated": false,
+          "redacted": true
+        }
+      }
+    },
+    {
+      "check_id": "fixture.not-applicable",
+      "required": false,
+      "outcome": {
+        "status": "not_applicable",
+        "exit_status": null,
+        "elapsed_ms": 0,
+        "evidence": {
+          "output": "fixture profile has no platform-specific check",
+          "output_sha256": "71c59aeaba7a2752e3994f459352b90204450b073798665792d836fe6a80d402",
+          "original_bytes": 46,
+          "truncated": false,
+          "redacted": true
+        }
+      }
+    },
+    {
+      "check_id": "fixture.unavailable",
+      "required": true,
+      "outcome": {
+        "status": "unavailable",
+        "exit_status": null,
+        "elapsed_ms": 0,
+        "evidence": {
+          "output": "dependency installation is outside this offline fixture profile",
+          "output_sha256": "e532bfbe535310cf1bb1245d7d5a8edbca3e33265bc7c0f28252720befdc1dd4",
+          "original_bytes": 63,
+          "truncated": false,
+          "redacted": true
+        }
+      }
+    },
+    {
+      "check_id": "fixture.timeout-probe",
+      "required": true,
+      "outcome": {
+        "status": "timed_out",
+        "exit_status": null,
+        "elapsed_ms": 121,
+        "evidence": {
+          "output": "fixed local timeout probe exceeded its runtime budget",
+          "output_sha256": "5e2568654dfe2684f32dc25132bf7a1564959c46086a71e59aed2813b3251f8d",
+          "original_bytes": 53,
+          "truncated": false,
+          "redacted": true
+        }
+      }
+    }
+  ]
+}
