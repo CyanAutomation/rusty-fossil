@@ -1310,6 +1310,11 @@ impl RepositoryPolicy {
             .arg("fetch.recurseSubmodules=false")
             .arg("-c")
             .arg("submodule.recurse=false")
+            // Suppress maintenance and legacy auto-gc during the freeze walk.
+            .arg("-c")
+            .arg("maintenance.auto=false")
+            .arg("-c")
+            .arg("gc.auto=0")
             .arg("-c")
             .arg("protocol.file.allow=never")
             .arg("-c")
@@ -1825,7 +1830,11 @@ fn local_git_command(cwd: &Path) -> StdCommand {
         .arg("-c")
         .arg("fetch.recurseSubmodules=false")
         .arg("-c")
-        .arg("submodule.recurse=false");
+        .arg("submodule.recurse=false")
+        .arg("-c")
+        .arg("maintenance.auto=false")
+        .arg("-c")
+        .arg("gc.auto=0");
     command
 }
 
@@ -2322,7 +2331,7 @@ mod tests {
     use fossil_core::queue::SoyuzRunRequest;
     use serde_json::json;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -2533,11 +2542,7 @@ mod tests {
     }
 
     fn git(cwd: &std::path::Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .output()
-            .unwrap();
+        let output = super::local_git_command(cwd).args(args).output().unwrap();
         assert!(
             output.status.success(),
             "git {} failed: {}",
@@ -2545,6 +2550,72 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn auto_maintenance_argvs(trace_path: &std::path::Path, git_version: &str) -> Vec<Vec<String>> {
+        std::fs::read_to_string(trace_path)
+            .unwrap_or_else(|error| {
+                panic!("{git_version} did not produce a readable Git Trace2 log: {error}")
+            })
+            .lines()
+            .enumerate()
+            .filter_map(|(line_number, line)| {
+                let event: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|error| {
+                    panic!(
+                        "invalid Git Trace2 JSON on line {}: {error}",
+                        line_number + 1
+                    )
+                });
+                if event.get("event").and_then(serde_json::Value::as_str) != Some("child_start") {
+                    return None;
+                }
+                let argv = event.get("argv")?.as_array()?;
+                let argv = argv
+                    .iter()
+                    .map(serde_json::Value::as_str)
+                    .collect::<Option<Vec<_>>>()?
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let maintenance_run = argv
+                    .windows(3)
+                    .any(|args| args == ["maintenance", "run", "--auto"]);
+                let gc_auto = argv.windows(2).any(|args| args == ["gc", "--auto"]);
+                (maintenance_run || gc_auto).then_some(argv)
+            })
+            .collect()
+    }
+
+    async fn traced_git_commit(
+        mut command: tokio::process::Command,
+        trace_path: &std::path::Path,
+        description: &str,
+    ) {
+        assert!(
+            !trace_path.exists(),
+            "{description} requires a fresh Git Trace2 path"
+        );
+        command
+            .env("GIT_TRACE2_EVENT", trace_path)
+            .args(["commit", "--quiet", "-m", description])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+            .await
+            .unwrap_or_else(|_| panic!("{description} Git commit timed out"))
+            .unwrap_or_else(|error| panic!("{description} Git commit could not run: {error}"));
+        assert!(
+            output.status.success(),
+            "{description} Git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn stage_auto_maintenance_commit(cwd: &std::path::Path) {
+        git(cwd, &["config", "maintenance.auto", "true"]);
+        git(cwd, &["config", "gc.auto", "1"]);
+        std::fs::write(cwd.join("tracked.txt"), "worker output\n").unwrap();
+        git(cwd, &["add", "tracked.txt"]);
     }
 
     fn prepared_git_workspace(policy: &RepositoryPolicy) -> (PreparedWorkspace, WorkspaceIdentity) {
@@ -2647,6 +2718,146 @@ mod tests {
 
         assert_eq!(changes.len(), 1);
         assert!(!sentinel.exists(), "repository clean filter was executed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_git_commands_disable_auto_maintenance_before_freeze() {
+        let directory = tempdir().unwrap();
+        let policy = policy(directory.path());
+        let (mut workspace, _) = prepared_git_workspace(&policy);
+        std::fs::write(workspace.path.join("tracked.txt"), "base\n").unwrap();
+        git(&workspace.path, &["add", "tracked.txt"]);
+        git(&workspace.path, &["commit", "--quiet", "-m", "base"]);
+        workspace.resolved_commit = git(&workspace.path, &["rev-parse", "HEAD"]);
+
+        let positive_control = directory.path().join("positive-control");
+        std::fs::create_dir(&positive_control).unwrap();
+        git(&positive_control, &["init", "--quiet"]);
+        git(
+            &positive_control,
+            &["config", "user.name", "Rusty Fossil Tests"],
+        );
+        git(
+            &positive_control,
+            &["config", "user.email", "tests@example.invalid"],
+        );
+        std::fs::write(positive_control.join("tracked.txt"), "base\n").unwrap();
+        git(&positive_control, &["add", "tracked.txt"]);
+        git(&positive_control, &["commit", "--quiet", "-m", "base"]);
+        stage_auto_maintenance_commit(&positive_control);
+
+        let mut unguarded = Command::new("git");
+        unguarded
+            .current_dir(&positive_control)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            .env("HOME", "/")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CEILING_DIRECTORIES", directory.path())
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-c")
+            .arg("core.hooksPath=/dev/null");
+        let git_version = Command::new("git")
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            .arg("--version")
+            .output()
+            .expect("git --version must work for the positive control");
+        assert!(git_version.status.success());
+        let git_version = String::from_utf8_lossy(&git_version.stdout)
+            .trim()
+            .to_owned();
+        let positive_trace = directory.path().join("positive-control-trace.json");
+        traced_git_commit(
+            tokio::process::Command::from(unguarded),
+            &positive_trace,
+            "unguarded positive control",
+        )
+        .await;
+        let positive_argvs = auto_maintenance_argvs(&positive_trace, &git_version);
+        assert!(
+            !positive_argvs.is_empty(),
+            "{git_version} did not emit a Trace2 child_start argv for automatic `git maintenance run --auto` or `git gc --auto` in the unguarded disposable positive control; this Git behavior is not covered by the regression"
+        );
+
+        stage_auto_maintenance_commit(&workspace.path);
+        let policy_trace = directory.path().join("policy-command-trace.json");
+        traced_git_commit(
+            policy.git_command(&workspace.path, None),
+            &policy_trace,
+            "workspace policy command",
+        )
+        .await;
+        let policy_argvs = auto_maintenance_argvs(&policy_trace, &git_version);
+        assert!(
+            policy_argvs.is_empty(),
+            "{git_version} started automatic maintenance through RepositoryPolicy::git_command: {policy_argvs:?}"
+        );
+
+        let local_control = directory.path().join("local-command-control");
+        std::fs::create_dir(&local_control).unwrap();
+        git(&local_control, &["init", "--quiet"]);
+        git(
+            &local_control,
+            &["config", "user.name", "Rusty Fossil Tests"],
+        );
+        git(
+            &local_control,
+            &["config", "user.email", "tests@example.invalid"],
+        );
+        std::fs::write(local_control.join("tracked.txt"), "base\n").unwrap();
+        git(&local_control, &["add", "tracked.txt"]);
+        git(&local_control, &["commit", "--quiet", "-m", "base"]);
+        stage_auto_maintenance_commit(&local_control);
+        let local_trace = directory.path().join("local-command-trace.json");
+        traced_git_commit(
+            tokio::process::Command::from(super::local_git_command(&local_control)),
+            &local_trace,
+            "local workspace command",
+        )
+        .await;
+        let local_argvs = auto_maintenance_argvs(&local_trace, &git_version);
+        assert!(
+            local_argvs.is_empty(),
+            "{git_version} started automatic maintenance through local_git_command: {local_argvs:?}"
+        );
+
+        assert_eq!(
+            git(
+                &workspace.path,
+                &["config", "--local", "--get", "maintenance.auto"]
+            ),
+            "true",
+            "the per-command maintenance override must not persist in repository config"
+        );
+        assert_eq!(
+            git(&workspace.path, &["config", "--local", "--get", "gc.auto"]),
+            "1",
+            "the per-command legacy auto-gc override must not persist in repository config"
+        );
+        assert_eq!(
+            git(
+                &local_control,
+                &["config", "--local", "--get", "maintenance.auto"]
+            ),
+            "true",
+            "the local command override must not persist in repository config"
+        );
+        assert_eq!(
+            git(&local_control, &["config", "--local", "--get", "gc.auto"]),
+            "1",
+            "the local legacy auto-gc override must not persist in repository config"
+        );
+
+        prepare_worker_access(&workspace.path).unwrap();
+        assert!(matches!(
+            policy.inspect_changes(&workspace).await,
+            Err(WorkspaceError::WorkspaceHeadChanged)
+        ));
     }
 
     #[tokio::test]
