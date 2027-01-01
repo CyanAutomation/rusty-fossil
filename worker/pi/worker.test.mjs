@@ -254,7 +254,7 @@ test("pins the package and complete Pi package graph to 1.12.0", async () => {
   const semver = lock.packages["node_modules/semver"];
   assert.equal(semver?.version, "7.8.6", "Pi 1.12.0 must include the fixed semver release");
   assert.match(semver.integrity, /^sha512-/);
-  assert.equal(lock.packages["node_modules/@isaacs/nonrecursive-glob-match"]?.version, "1.1.0");
+  assert.equal(lock.packages["node_modules/@isaacs/nonrecursive-glob-match"]?.version, "1.1.14");
 });
 
 test("the installed Pi executable is exactly version 1.12.0", () => {

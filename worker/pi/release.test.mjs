@@ -206,7 +206,7 @@ function checkPatchedGraph(manifest, lock) {
   }
   assert.equal(
     lock.packages["node_modules/@isaacs/nonrecursive-glob-match"]?.version,
-    "1.1.0",
+    "1.1.14",
     "minimatch must retain the patched helper resolution",
   );
   assert.equal(manifest.version, PI_VERSION, "the private install manifest must identify the bundled Pi runtime");
