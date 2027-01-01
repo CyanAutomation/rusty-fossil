@@ -67,10 +67,22 @@ wraps that pinned fault worker behind an exact loopback origin, token-gated
 controls, and redacted status/result projections. The workflow has a separate
 hosted native ARM64 job that runs the full signed lifecycle through the exact
 new sidecar entry point. Wrangler stays on `127.0.0.1:18443` in its own scratch
-state; controllers connect through a relay bound only to the gateway of the
-run-owned internal Docker bridge. The older combined-worker entry point still
-has its separate hosted lifecycle job. Neither synthetic result is physical
-registry or heartbeat evidence.
+state; the job exercises a temporary SSH reverse forward with `GatewayPorts
+no` and strict host-key verification, then a bounded relay bound only to the
+gateway of the run-owned internal Docker bridge. The relay narrows its peer
+allowlist to the controller's exact address and forwards only to the reverse
+listener on loopback. The same job checks TLS, signed handler denials, source
+network comparators (including a same-bridge sibling and a synthetic
+LAN-equivalent bridge), and fail-closed tunnel and relay loss before running
+the synthetic lifecycle. The synthetic LAN comparator does not prove physical
+LAN behavior. The older combined-worker entry point still has its separate
+hosted lifecycle job. Neither synthetic result is physical registry or
+heartbeat evidence.
+
+The [private transport runbook](../fleet-conformance/PRIVATE-TRANSPORT-RUNBOOK.md)
+documents one separately approved Agentlab transport-only window. It does not
+authorize a worker lifecycle or changes to sshd, bridge, firewall, or host
+network settings.
 
 The gate audits each trusted container's exact network and fixture host
 mapping, rejects every host port binding, and verifies the controller proxy

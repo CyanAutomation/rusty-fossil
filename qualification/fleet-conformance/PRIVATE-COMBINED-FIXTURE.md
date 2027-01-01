@@ -67,12 +67,24 @@ older combined-worker entry point. A separate hosted native ARM64 job starts
 this exact sidecar entry point on `127.0.0.1:18443` in a separate scratch state
 directory, then runs the same pinned runtime and worker through enrollment,
 approval, claim loss, controller restart, completion replay, registry
-readback, and cleanup. Its one relay binds only the isolated Docker bridge
-gateway at port 18443 and forwards to the loopback sidecar; no container port
-is published and the Docker network is internal. The test audits one worker
-launch, one logical claim/start/completion, assignment counts 0→1→0, zero
-publications, and released slots. This synthetic hosted evidence does not
-establish physical Agentlab or Rurilab readiness.
+readback, and cleanup. The private transport qualification starts a temporary
+OpenSSH server with `GatewayPorts no`, strict temporary host-key verification,
+and an exact loopback reverse forward to the sidecar. A bounded peer-restricted
+relay binds only the isolated Docker bridge gateway at port 18443 and forwards
+only to that loopback SSH listener. Its peer rule narrows to the controller's
+reserved exact `/32`; independent positive controls cover a same-bridge
+sibling, the worker network, a second internal bridge, and a **synthetic
+LAN-equivalent** bridge. The latter does not establish physical LAN behavior.
+It also checks exact-host TLS and denial on tunnel and relay loss. No host
+port is published, and the worker network remains internal and isolated. The test
+audits one worker launch, one logical claim/start/completion, assignment
+counts 0→1→0, zero publications, and released slots. This synthetic hosted
+evidence does not establish physical Agentlab or Rurilab readiness.
+
+The separate [private transport runbook](PRIVATE-TRANSPORT-RUNBOOK.md) is for
+one separately approved Agentlab transport-only window. It uses the existing
+sshd policy without changing host or network settings and does not authorize a
+worker lifecycle.
 
 ## Local fixture handoff
 
