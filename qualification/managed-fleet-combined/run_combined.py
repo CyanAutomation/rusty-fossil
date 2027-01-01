@@ -2,6 +2,7 @@
 """Native ARM64 hosted-only combined managed-fleet qualification."""
 import argparse
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -13,6 +14,7 @@ import signal
 import socket
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,6 +46,8 @@ REQUEST = {
 }
 LABEL = "io.rusty-fossil.combined-instance"
 LOCAL_DOCKER = "unix:///var/run/docker.sock"
+PRIVATE_SIDECAR_PORT = 18443
+PRIVATE_SIDECAR_STATE = ".local/share/rf-fleet-v1014-soyuz-private-combined-18443"
 
 
 class GateError(RuntimeError):
@@ -179,6 +183,36 @@ def check_replay(events, run_id):
     require(len({e["request_id"] for e in completions}) == 1, "callback identity changed")
     return len(claims), len(completions)
 
+
+def check_redacted_replay(events):
+    require(isinstance(events, list) and len(events) == 2,
+            "redacted sidecar event kinds differ")
+    observed = {}
+    for event in events:
+        require(isinstance(event, dict)
+                and set(event) == {"kind", "attempts", "logicalRequests", "logicalRuns"}
+                and event.get("kind") in {"claim", "completed"}
+                and event["kind"] not in observed,
+                "redacted sidecar event schema differs")
+        counts = (event["attempts"], event["logicalRequests"], event["logicalRuns"])
+        require(all(type(value) is int and value >= 0 for value in counts),
+                "redacted sidecar event counts are invalid")
+        observed[event["kind"]] = counts
+    require(observed == {"claim": (2, 1, 1), "completed": (2, 1, 1)},
+            "redacted sidecar replay did not preserve one logical request and run")
+    return observed["claim"][0], observed["completed"][0]
+
+
+def negative_control_attempt_count(evidence):
+    require(isinstance(evidence, dict), "negative control evidence is invalid")
+    controls = evidence.get("negative_controls")
+    signed = evidence.get("signed_admission_controls", {})
+    require(isinstance(controls, list) and all(isinstance(item, str) for item in controls),
+            "negative control list is invalid")
+    require(isinstance(signed, dict)
+            and all(type(value) is int and value >= 0 for value in signed.values()),
+            "signed admission control counts are invalid")
+    return len(controls) + sum(signed.values())
 
 
 def valid_workspace_identity(value):
@@ -316,29 +350,61 @@ def certs(directory, gateway):
     return ca, key, leaf
 
 
-def control(origin, ca, token, path, body=None, *, authorized=True):
+class ConnectHostHTTPSConnection(http.client.HTTPSConnection):
+    """Connect to a scoped local address while keeping the exact fixture TLS host."""
+
+    def __init__(self, host, connect_host, **kwargs):
+        self.connect_host = connect_host
+        super().__init__(host, **kwargs)
+
+    def connect(self):
+        self.sock = socket.create_connection((self.connect_host, self.port), self.timeout,
+                                             self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+class ConnectHostHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context, connect_host):
+        super().__init__(context=context)
+        self.connect_host = connect_host
+
+    def https_open(self, request):
+        return self.do_open(
+            lambda host, **kwargs: ConnectHostHTTPSConnection(
+                host, self.connect_host, **kwargs),
+            request,
+            context=self._context,
+        )
+
+
+def control(origin, ca, token, path, body=None, *, authorized=True, connect_host=None):
     context = ssl.create_default_context(cafile=str(ca))
     headers = {"Content-Type": "application/json"}
     if authorized:
         headers["x-rf-fixture-control"] = token
     req = urllib.request.Request(origin + path, data=None if body is None else json.dumps(body).encode(),
                                  headers=headers, method="GET" if body is None else "POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                         urllib.request.HTTPSHandler(context=context))
+    https_handler = (ConnectHostHTTPSHandler(context, connect_host) if connect_host else
+                     urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), https_handler)
     with opener.open(req, timeout=10) as response:
         return json.load(response)
 
 
-class LoopbackProxy:
-    """Forward localhost-only control traffic to this fixture's private bridge listener."""
+class TcpRelay:
+    """Forward traffic between two explicitly scoped private endpoints."""
 
-    def __init__(self, gateway, target_port):
-        self.gateway = gateway
+    def __init__(self, bind_host, bind_port, target_host, target_port):
+        self.bind_host = bind_host
+        self.bind_port = bind_port
+        self.target_host = target_host
         self.target_port = target_port
         self.stop_event = threading.Event()
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listener.bind(("127.0.0.1", 0))
+        self.listener.bind((bind_host, bind_port))
         self.listener.listen(8)
         self.listener.settimeout(0.5)
         self.port = self.listener.getsockname()[1]
@@ -365,7 +431,7 @@ class LoopbackProxy:
         upstream = None
         try:
             client.settimeout(15)
-            upstream = socket.create_connection((self.gateway, self.target_port), timeout=5)
+            upstream = socket.create_connection((self.target_host, self.target_port), timeout=5)
             upstream.settimeout(15)
             reverse = threading.Thread(target=self._copy, args=(upstream, client), daemon=True)
             reverse.start()
@@ -395,6 +461,13 @@ class LoopbackProxy:
         self.stop_event.set()
         self.listener.close()
         self.thread.join(timeout=2)
+
+
+class LoopbackProxy(TcpRelay):
+    """Forward localhost-only control traffic to a fixture's private bridge listener."""
+
+    def __init__(self, gateway, target_port):
+        super().__init__("127.0.0.1", 0, gateway, target_port)
 
 
 # Only these fixed labels may be derived from service logs. Never retain a
@@ -466,9 +539,10 @@ def create_source(repo, env):
 
 
 class Fixture:
-    def __init__(self, scratch, source):
+    def __init__(self, scratch, source, *, private_sidecar=False):
         self.tmp = scratch
         self.source = source
+        self.private_sidecar = private_sidecar
         self.id = secrets.token_hex(16)
         self.project = "rf-combined-" + self.id
         self.soyuz_network = self.project + "_soyuz_internal"
@@ -477,6 +551,8 @@ class Fixture:
         self.gateway = None
         self.proxy = None
         self.controller_proxy = None
+        self.sidecar_relay = None
+        self.control_connect_host = None
         self.names = []
         self.compose_owned = False
         self.services_owned = False
@@ -570,6 +646,9 @@ class Fixture:
                 and not gateway.is_loopback and not gateway.is_link_local,
                 "scoped Soyuz fixture gateway is invalid")
         self.gateway = str(gateway)
+        if self.private_sidecar:
+            self.start_private_sidecar()
+            return
         ca, key, leaf = certs(self.tmp, self.gateway)
         self.ca = ca
         soyuz = self.tmp / "soyuz"
@@ -627,8 +706,71 @@ class Fixture:
             "controller_readiness_binding": "127.0.0.1",
         }
 
+    def start_private_sidecar(self):
+        script = HERE.parent / "fleet-conformance/private-combined-fixture.sh"
+        command(["bash", script, "prepare", self.source], env=self.env, cwd=ROOT, timeout=1800)
+        self.private_sidecar_state = Path(self.env["HOME"]) / PRIVATE_SIDECAR_STATE
+        self.ca = self.private_sidecar_state / "ca.pem"
+        variables = self.private_sidecar_state / "soyuz/.dev.vars"
+        fd = os.open(variables, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r", encoding="ascii") as token_file:
+            info = os.fstat(token_file.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600,
+                    "private sidecar control token file ownership or mode differs")
+            token_data = token_file.read(128)
+        match = re.fullmatch(r"RF_FIXTURE_CONTROL=([0-9a-f]{64})\n", token_data)
+        require(match is not None, "private sidecar control token file schema differs")
+        self.control_token = match.group(1)
+        self.fixture_port = PRIVATE_SIDECAR_PORT
+        self.service_origin = f"https://soyuz-fixture.test:{PRIVATE_SIDECAR_PORT}"
+        self.origin = self.service_origin
+        self.control_connect_host = "127.0.0.1"
+        self.log = open(self.tmp / "private-sidecar.log", "w",
+                        opener=lambda p, f: os.open(p, f, 0o600))
+        self.worker = subprocess.Popen(["bash", script, "serve"], cwd=ROOT, env=self.env,
+                                       stdout=self.log, stderr=self.log, start_new_session=True)
+
+        def healthy():
+            require(self.worker.poll() is None, "private combined sidecar exited")
+            try:
+                self.api("/__rf/combined/status")
+                return True
+            except (OSError, urllib.error.URLError):
+                return False
+
+        wait_for("loopback private combined sidecar", healthy, 120)
+        self.sidecar_relay = TcpRelay(self.gateway, PRIVATE_SIDECAR_PORT,
+                                      "127.0.0.1", PRIVATE_SIDECAR_PORT)
+        network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
+        require(private_network_matches(network, self.id),
+                "private sidecar bridge changed before service startup")
+        self.evidence["fixture_route"] = {
+            "driver": "private_sidecar_with_scoped_bridge_relay",
+            "sidecar_entrypoint": "src/rf-private-combined-fixture.ts",
+            "sidecar_listener": "127.0.0.1:18443",
+            "source_lock_verified": True,
+            "controller_origin": "https://soyuz-fixture.test:18443",
+            "controller_relay_bind": "isolated_bridge_gateway:18443",
+            "controller_relay_target": "127.0.0.1:18443",
+            "private_network_internal": True,
+            "host_port_publication": False,
+        }
+
     def api(self, path, body=None, authorized=True):
-        return control(self.origin, self.ca, self.control_token, path, body, authorized=authorized)
+        if path.startswith("/__rf/receipt/"):
+            route = "receipt"
+        elif path.startswith("/__rf/combined/result/"):
+            route = "result"
+        elif path.startswith("/__rf/registry/"):
+            route = "registry"
+        elif path.startswith("/__rf/operator/"):
+            route = "operator"
+        else:
+            route = path
+        self.evidence["last_control_route"] = route
+        return control(self.origin, self.ca, self.control_token, path, body,
+                       authorized=authorized, connect_host=self.control_connect_host)
 
     def registry_readback(self, expected_assignments):
         snapshot = self.api("/__rf/registry/lab_arm_1")
@@ -838,11 +980,35 @@ class Fixture:
             raise GateError("unauthorized registry readback was accepted")
         try:
             control(self.origin, self.ca, "", "/v1/worker/fleet/heartbeat", {"active": 0},
-                    authorized=False)
+                    authorized=False, connect_host=self.control_connect_host)
         except urllib.error.HTTPError as error:
             require(error.code == 401, "unsigned heartbeat returned unexpected status")
         else:
             raise GateError("unsigned heartbeat was accepted")
+        forged = urllib.request.Request(
+            self.origin + "/v1/worker/fleet/heartbeat",
+            data=json.dumps({"active": 0}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "x-soyuz-worker-id": "lab_arm_1",
+                "x-fleet-generation": "1",
+                "x-fleet-time": str(int(time.time() * 1000)),
+                "x-fleet-nonce": secrets.token_hex(16),
+                "x-fleet-signature": "0" * 128,
+            },
+            method="POST",
+        )
+        context = ssl.create_default_context(cafile=str(self.ca))
+        https_handler = (ConnectHostHTTPSHandler(context, self.control_connect_host)
+                         if self.control_connect_host else
+                         urllib.request.HTTPSHandler(context=context))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), https_handler)
+        try:
+            with opener.open(forged, timeout=10) as response:
+                forged_status = response.status
+        except urllib.error.HTTPError as error:
+            forged_status = error.code
+        require(forged_status == 401, "forged signed worker request was accepted")
         port = int(self.origin.rsplit(":", 1)[1])
         for context, hostname in ((ssl.create_default_context(), "localhost"),
                                   (ssl.create_default_context(cafile=str(self.ca)), "wrong.test")):
@@ -854,7 +1020,7 @@ class Fixture:
                 continue
             raise GateError("invalid TLS trust or hostname was accepted")
         self.evidence["negative_controls"] = ["unauthorized_control", "unauthorized_registry_readback",
-                                               "unsigned_heartbeat",
+                                               "unsigned_heartbeat", "forged_signature",
                                                "wrong_ca", "wrong_hostname"]
 
     def start_audit(self):
@@ -894,65 +1060,101 @@ class Fixture:
 
     def exercise(self):
         self.negative_controls()
+        self.evidence["lifecycle_checkpoint"] = "negative_controls_passed"
         action = "/__rf/operator/lab_arm_1"
         self.api(action, {"action": "approve", "expectedFingerprint": self.fingerprint,
                           "capacity": 1, "capabilities": ["task:patch"]})
+        self.evidence["lifecycle_checkpoint"] = "node_approved"
         self.api(action, {"action": "enable", "expectedFingerprint": self.fingerprint})
+        self.evidence["lifecycle_checkpoint"] = "node_enabled"
         readback_counts = [self.registry_readback(0)]
-        self.signed_controls("invalid")
+        self.evidence["lifecycle_checkpoint"] = "initial_registry_readback"
+        if not self.private_sidecar:
+            self.signed_controls("invalid")
         self.start_audit()
         submitted = self.api("/__rf/submit", REQUEST)
         run_id = submitted.get("data", {}).get("id", "")
         require(re.fullmatch(r"[0-9a-f-]{36}", run_id), "missing run identity")
-        self.evidence["run_id"] = run_id
+        self.evidence["lifecycle_checkpoint"] = "synthetic_run_submitted"
         wait_for("local queue receipt", lambda: self.api("/__rf/receipt/" + run_id)["received"], 120)
+        self.evidence["lifecycle_checkpoint"] = "queue_receipt_confirmed"
         def held_claim():
             events = self.api("/__rf/combined/status")["events"]
             return any(e["kind"] == "claim" for e in events)
         wait_for("committed claim with lost response", held_claim, 240)
+        self.evidence["lifecycle_checkpoint"] = "claim_committed_response_lost"
         readback_counts.append(self.registry_readback(1))
         docker("stop", "--time", "20", self.controller, timeout=40)
-        self.signed_controls("busy")
+        self.evidence["lifecycle_checkpoint"] = "controller_stopped_during_held_claim"
+        if not self.private_sidecar:
+            self.signed_controls("busy")
         self.api("/__rf/combined/release", {})
+        self.evidence["lifecycle_checkpoint"] = "claim_response_released"
         docker("start", self.controller)
         wait_for("restarted controller readiness", self.ready, 120)
+        self.evidence["lifecycle_checkpoint"] = "controller_restarted"
         def completed():
             require(not launch_requires_review(self.state / "fossil.sqlite3"),
                     "supervisor marked the launch for manual review")
             status = self.api("/__rf/combined/status")
             events = status["events"]
-            return status if sum(e["kind"] == "completed" for e in events) >= 2 else None
+            completed_attempts = sum(
+                e.get("attempts", 1) for e in events if e["kind"] == "completed")
+            return status if completed_attempts >= 2 else None
         status = wait_for("trusted completion replay", completed, 420)
-        claims, completions = check_replay(status["events"], run_id)
-        require(status["control"]["completion_lost"] == 1, "completion loss was not injected")
+        self.evidence["lifecycle_checkpoint"] = "completion_replay_observed"
+        if self.private_sidecar:
+            claims, completions = check_redacted_replay(status["events"])
+            completion_lost = status["control"]["completionResponseLost"]
+        else:
+            claims, completions = check_replay(status["events"], run_id)
+            completion_lost = status["control"]["completion_lost"]
+        require(completion_lost is True or completion_lost == 1,
+                "completion loss was not injected")
         def terminal():
             result = self.api("/__rf/combined/result/" + run_id)
             counts = {e["type"]: e["count"] for e in result["events"]}
-            return result if (result.get("run") or {}).get("status") == "completed" and \
+            run_status = result.get("runStatus") if self.private_sidecar else \
+                (result.get("run") or {}).get("status")
+            return result if run_status == "completed" and \
                 counts.get("run.completed") == 1 else None
         result = wait_for("single terminal event", terminal, 120)
+        self.evidence["lifecycle_checkpoint"] = "single_terminal_event_observed"
         readback_counts.append(self.registry_readback(0))
         counts = {e["type"]: e["count"] for e in result["events"]}
         require(counts.get("run.claimed") == 1 and counts.get("run.started") == 1,
                 "duplicate or missing lifecycle events")
-        require(result["publications"] == 0, "publication was created")
-        require(result["nodes"] == [{"node_id": "lab_arm_1", "generation": 1,
-                                      "state": "enabled", "capacity": 1}],
-                "unexpected node or capacity")
+        publication_count = result.get("publicationCount") if self.private_sidecar else \
+            result.get("publications")
+        require(publication_count == 0, "publication was created")
+        if not self.private_sidecar:
+            require(result["nodes"] == [{"node_id": "lab_arm_1", "generation": 1,
+                                          "state": "enabled", "capacity": 1}],
+                    "unexpected node or capacity")
         db_evidence = wait_for("local slot release and callback delivery",
                               lambda: self.local_complete(run_id), 120)
         wait_for("worker audit", lambda: self.audit["valid"], 30)
         require(self.audit == {"creates": 1, "starts": 1, "valid": True},
                 "worker count, network or security policy mismatch")
         self.evidence.update(db_evidence)
+        self.evidence["lifecycle_checkpoint"] = "cleanup_and_worker_audit_verified"
         self.evidence.update({"claim_attempts": claims, "completion_attempts": completions,
                               "registry_remote_assignment_counts": readback_counts,
+                              "registry_fingerprint_match": True,
+                              "registry_generation": 1,
+                              "registry_state": "enabled",
+                              "registry_capacity": 1,
                               "lifecycle_events": {k: counts[k] for k in
                                   ("run.claimed", "run.started", "run.completed")},
                               "worker_audit": dict(self.audit), "publications": 0,
-                              "negative_control_attempts": len(self.evidence["negative_controls"])
-                                  + sum(self.evidence["signed_admission_controls"].values()),
+                              "negative_control_attempts": negative_control_attempt_count(self.evidence),
                               "controller_restarted": True})
+        if self.private_sidecar:
+            self.evidence["sidecar_signed_negative_controls"] = {
+                "forged_signature_denied": True,
+                "valid_signed_enrollment_claim_and_completion": True,
+                "manual_pending_invalid_busy_claim_vectors": "covered by existing combined entrypoint qualification",
+            }
 
     def capture_diagnostics(self):
         """Capture bounded, allowlisted state before scoped teardown."""
@@ -995,10 +1197,17 @@ class Fixture:
         try:
             status = self.api("/__rf/combined/status")
             diagnostics["signed_requests"] = {
-                kind: sum(event.get("kind") == kind for event in status["events"])
+                kind: sum(event.get("attempts", 1) for event in status["events"]
+                          if event.get("kind") == kind)
                 for kind in ("claim", "completed")}
-            diagnostics["faults"] = {key: int(status["control"][key]) for key in
-                                     ("hold_claim", "completion_lost")}
+            if self.private_sidecar:
+                diagnostics["faults"] = {
+                    "claim_held": bool(status["control"]["claimHeld"]),
+                    "completion_response_lost": bool(status["control"]["completionResponseLost"]),
+                }
+            else:
+                diagnostics["faults"] = {key: int(status["control"][key]) for key in
+                                         ("hold_claim", "completion_lost")}
         except (OSError, ValueError, KeyError, TypeError):
             diagnostics["fixture_unavailable"] = True
         if hasattr(self, "audit"):
@@ -1064,6 +1273,8 @@ class Fixture:
         for proxy in (self.proxy, self.controller_proxy):
             if proxy is not None:
                 proxy.close()
+        if self.sidecar_relay is not None:
+            self.sidecar_relay.close()
         if self.log:
             self.log.close()
         if self.compose_owned:
@@ -1105,6 +1316,8 @@ def main():
     parser.add_argument("--run-hosted", action="store_true", required=True)
     parser.add_argument("--soyuz-source", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--private-sidecar", action="store_true",
+                        help="run the pinned new loopback sidecar entrypoint")
     args = parser.parse_args()
     if args.evidence.exists() or args.evidence.with_suffix(args.evidence.suffix + ".sha256").exists():
         parser.error("evidence output must be new")
@@ -1116,7 +1329,7 @@ def main():
     try:
         guard_host(os.environ, os.uname().machine, os.uname().sysname)
         scratch = Path(tempfile.mkdtemp(prefix="rf-combined-", dir=os.environ.get("RUNNER_TEMP"))).resolve()
-        fixture = Fixture(scratch, args.soyuz_source.resolve())
+        fixture = Fixture(scratch, args.soyuz_source.resolve(), private_sidecar=args.private_sidecar)
         stage = "preflight"
         fixture.preflight()
         stage = "local HTTPS fixture"
@@ -1125,7 +1338,8 @@ def main():
         fixture.prepare_broker()
         stage = "pending enrollment"
         fixture.enroll()
-        fixture.signed_controls("pending")
+        if not fixture.private_sidecar:
+            fixture.signed_controls("pending")
         stage = "standalone services"
         fixture.create_services()
         stage = "signed lifecycle and replay"
@@ -1134,6 +1348,14 @@ def main():
     except (GateError, OSError, ValueError, sqlite3.Error) as error:
         evidence["failure_stage"] = stage
         evidence["failure"] = str(error) if isinstance(error, GateError) else type(error).__name__
+        if fixture and fixture.evidence.get("lifecycle_checkpoint"):
+            evidence["failure_checkpoint"] = fixture.evidence["lifecycle_checkpoint"]
+        if fixture and fixture.evidence.get("last_control_route"):
+            evidence["failure_route"] = fixture.evidence["last_control_route"]
+        if isinstance(error, urllib.error.HTTPError):
+            evidence["failure_http_status"] = error.code
+        elif isinstance(error, urllib.error.URLError):
+            evidence["failure_transport_type"] = type(error.reason).__name__
         if fixture and fixture.services_owned:
             try:
                 fixture.capture_diagnostics()

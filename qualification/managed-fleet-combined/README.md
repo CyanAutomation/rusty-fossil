@@ -62,6 +62,16 @@ The hosted run's controlled lost-response, restart, replay, and event-audit
 evidence applies to its disposable synthetic D1 state only. It does not make
 Agentlab ready for a combined physical execution.
 
+The separate [private-combined fixture](../fleet-conformance/PRIVATE-COMBINED-FIXTURE.md)
+wraps that pinned fault worker behind an exact loopback origin, token-gated
+controls, and redacted status/result projections. The workflow has a separate
+hosted native ARM64 job that runs the full signed lifecycle through the exact
+new sidecar entry point. Wrangler stays on `127.0.0.1:18443` in its own scratch
+state; controllers connect through a relay bound only to the gateway of the
+run-owned internal Docker bridge. The older combined-worker entry point still
+has its separate hosted lifecycle job. Neither synthetic result is physical
+registry or heartbeat evidence.
+
 The gate audits each trusted container's exact network and fixture host
 mapping, rejects every host port binding, and verifies the controller proxy
 target lies inside the inspected private subnet. It verifies the private
@@ -128,16 +138,16 @@ floating `HEAD`.
 
 The current physical fixture path is not qualified for the requested combined
 fault gate. Do not change the existing `wrangler.rf-private.jsonc` `main` to
-`combined-worker.ts.in`, do not use that hosted test harness on the real
-fixture, and do not treat a successful registry readback as a substitute for
-fault injection and event audit. A separate follow-on PR must add and test a
-private-combined fixture entry point in a new state directory, with exact
-source/config digests, strict token/host/method authorization, and a synthetic
-local D1/Queue state. Its preparation, backup, and rollback requirements are
-listed in [the private fixture upgrade plan](../fleet-conformance/PRIVATE-FIXTURE.md#separate-combined-fixture-upgrade).
-The existing fixture state and registry rows must remain untouched during that
-phase. Until that follow-on change has passed actual local HTTPS authorization
-tests and exact-head CI, no physical combined execution is ready to start.
+`combined-worker.ts.in`, do not use the hosted harness on the real fixture,
+and do not treat a successful registry readback as a substitute for fault
+injection and event audit. This follow-on adds a separately isolated
+private-combined entry point with exact source/config digests, strict
+token/host/method authorization, and synthetic local D1/Queue state. Its
+preparation, backup, and rollback requirements are listed in [the private
+fixture upgrade plan](../fleet-conformance/PRIVATE-FIXTURE.md#separate-combined-fixture-upgrade).
+The existing fixture state and registry rows remain untouched. Physical
+combined execution stays gated on exact-head hosted ARM64 proof through the
+new sidecar plus current Agentlab read-only evidence and separate approvals.
 
 Before any separate approval, review the final exact-head CI, attestation,
 frozen ARM64 runtime and worker children, and redacted combined evidence. Then

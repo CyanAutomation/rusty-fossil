@@ -29,7 +29,10 @@ jobs:
       - name: Test private routing policy
         run: |
           node --test qualification/fleet-conformance/private-route.test.mjs
+          node --test qualification/fleet-conformance/private-combined-route.test.mjs
           bash -n qualification/fleet-conformance/private-fixture.sh
+          bash -n qualification/fleet-conformance/private-combined-fixture.sh
+          bash -n qualification/fleet-conformance/test-private-combined-fixture.sh
           bash -n qualification/fleet-conformance/check-private-fixture-tls.sh
           bash -n qualification/fleet-conformance/test-private-fixture.sh
           python3 -m unittest -v qualification/fleet-conformance/test_private_fixture_tls.py
@@ -43,6 +46,18 @@ jobs:
           bash qualification/fleet-conformance/test-private-fixture.sh
           bash qualification/fleet-conformance/private-fixture.sh prepare "$GITHUB_WORKSPACE/.fixture-soyuz" 192.168.1.2 8443
           bash qualification/fleet-conformance/test-private-fixture.sh 8443
+      - name: Smoke-test the isolated private combined fixture
+        env:
+          HOME: ${{ runner.temp }}/rf-private-combined-home
+          CI: true
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME"
+          bash qualification/fleet-conformance/test-private-combined-fixture.sh \
+            "$GITHUB_WORKSPACE/.fixture-soyuz"
+          python3 qualification/fleet-conformance/test_private_combined_expiry.py \
+            qualification/fleet-conformance/private-combined-fixture.sh \
+            "$HOME/.local/share/rf-fleet-v1014-soyuz-private-combined-18443"
 
   msrv:
     name: Check minimum supported Rust version
