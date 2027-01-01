@@ -1789,6 +1789,19 @@ class Fixture:
         self.api("/__rf/combined/release", {})
         self.evidence["lifecycle_checkpoint"] = "claim_response_released"
         docker("start", self.controller)
+        if self.private_transport:
+            for role in ("controller", "supervisor"):
+                item = json.loads(docker("container", "inspect",
+                                          self.project + "-" + role))[0]
+                require(item.get("Image") == self.runtime_image_id
+                        and item.get("State", {}).get("Running") is True
+                        and trusted_service_network_matches(item, self.soyuz_network, self.gateway)
+                        and has_no_published_ports(item),
+                        role + " identity or network changed after controller restart")
+                address = private_service_address(item, self.soyuz_network,
+                                                  self.soyuz_subnet, self.gateway, role)
+                require(address == self.trusted_service_addresses[role],
+                        role + " address changed after controller restart")
         wait_for("restarted controller readiness", self.ready, 120)
         self.evidence["lifecycle_checkpoint"] = "controller_restarted"
         def completed():

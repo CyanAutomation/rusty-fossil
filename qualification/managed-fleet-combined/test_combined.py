@@ -313,6 +313,7 @@ class GateTests(unittest.TestCase):
         self.assertIn('"exact_controller_and_supervisor_ips"', harness)
         self.assertIn('private_service_addresses(', harness)
         self.assertIn('role_counts[role]["established"] > 0', harness)
+        self.assertIn('role + " address changed after controller restart"', harness)
         self.assertIn('"same_bridge_sibling"', harness)
         self.assertIn('"synthetic_lan_equivalent"', harness)
         self.assertIn("start_network_sentinel", harness)
