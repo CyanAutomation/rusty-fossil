@@ -28,8 +28,9 @@ routes require the random token stored in the fixture's mode-0600 `.dev.vars`.
 The allowlist is method-specific and requires HTTPS at the exact
 `soyuz-fixture.test:18443` origin without query, fragment, or user-info:
 
+- Signed worker GET: fenced read of one exact run ID.
 - Signed worker POSTs: fleet enrollment, fleet heartbeat, assignment claim,
-  and run completion.
+  and the run `started`, `events`, and `completed` callbacks.
 - Token-gated fixture POSTs: local synthetic submit, local operator action,
   and release of the held claim.
 - Token-gated GETs: health, registry readback, receipt, redacted combined
