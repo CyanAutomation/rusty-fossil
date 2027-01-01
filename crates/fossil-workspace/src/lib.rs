@@ -2327,7 +2327,7 @@ mod tests {
     use fossil_core::queue::SoyuzRunRequest;
     use serde_json::json;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -2666,13 +2666,19 @@ mod tests {
         std::fs::write(workspace.path.join("tracked.txt"), "worker output\n").unwrap();
         git(&workspace.path, &["add", "tracked.txt"]);
         let trace = directory.path().join("git-trace.json");
-        let output = policy
-            .git_command(&workspace.path, None)
-            .env("GIT_TRACE2_EVENT", &trace)
-            .args(["commit", "--quiet", "-m", "worker change"])
-            .output()
-            .await
-            .unwrap();
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            policy
+                .git_command(&workspace.path, None)
+                .env("GIT_TRACE2_EVENT", &trace)
+                .args(["commit", "--quiet", "-m", "worker change"])
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("traced Git commit timed out")
+        .unwrap();
         assert!(
             output.status.success(),
             "git commit failed: {}",
