@@ -55,6 +55,9 @@ jobs:
           mkdir -p "$HOME"
           bash qualification/fleet-conformance/test-private-combined-fixture.sh \
             "$GITHUB_WORKSPACE/.fixture-soyuz"
+          python3 qualification/fleet-conformance/test_private_combined_expiry.py \
+            qualification/fleet-conformance/private-combined-fixture.sh \
+            "$HOME/.local/share/rf-fleet-v1014-soyuz-private-combined-18443"
 
   msrv:
     name: Check minimum supported Rust version

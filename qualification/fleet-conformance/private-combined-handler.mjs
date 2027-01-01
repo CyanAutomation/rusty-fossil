@@ -109,6 +109,8 @@ async function authorizedControl(route, request, env, context, combined, url) {
   if (route === "result") {
     return safeReadback(() => combinedResult(env.DB, url.pathname.split("/").at(-1)));
   }
+  // Receipt is a token-gated read forwarded to the pinned fixture's read-only handler.
+  if (route === "receipt") return combined.fetch(request, env, context);
   return combined.fetch(request, env, context);
 }
 

@@ -33,6 +33,7 @@ test("private combined route requires its exact TLS host and dedicated port", ()
     [`${origin}/health#fragment`, "GET", port],
     [`${origin}/__rf/combined/status`, "POST", port],
     [`${origin}/__rf/combined/release`, "GET", port],
+    [`${origin}/__rf/receipt/018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02`, "POST", port],
     [`${origin}/__rf/combined/result/not-a-uuid`, "GET", port],
     [`${origin}/__rf/receipt/not-a-uuid`, "GET", port],
     [`${origin}/__rf/registry/lab.arm_1`, "GET", port],
@@ -92,6 +93,9 @@ test("authorization denies control and worker requests before reads, writes, or 
   const call = (req, currentEnv = env) => handlePrivateCombinedRequest(req, currentEnv, {}, combined);
 
   assert.equal((await call(request("/__rf/combined/status"))).status, 403);
+  assert.equal((await call(request(
+    "/__rf/receipt/018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02",
+  ))).status, 403);
   assert.equal((await call(request("/__rf/combined/release", "POST", {
     "x-rf-fixture-control": "wrong",
   }))).status, 403);
@@ -193,5 +197,29 @@ test("release is the only control forwarded as a mutation and signed worker URLs
   }), env, {}, combined);
   assert.equal(worker.status, 200);
   assert.equal(forwarded.pop(), `${origin}${claimPath}`);
+  assert.equal(fake.observed.writes, 0);
+});
+
+test("receipt is token-gated and forwarded to the pinned read-only fixture handler", async () => {
+  const fake = fakeDb();
+  const forwarded = [];
+  const env = { SOYUZ_ENVIRONMENT: "development", RF_PRIVATE_COMBINED_PORT: port,
+    RF_FIXTURE_CONTROL: token, DB: fake.db };
+  const combined = { async fetch(req) {
+    forwarded.push(req.url);
+    return Response.json({ received: false, events: [] });
+  } };
+  const path = "/__rf/receipt/018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02";
+
+  const denied = await handlePrivateCombinedRequest(request(path), env, {}, combined);
+  assert.equal(denied.status, 403);
+  assert.deepEqual(forwarded, []);
+
+  const response = await handlePrivateCombinedRequest(request(path, "GET", {
+    "x-rf-fixture-control": token,
+  }), env, {}, combined);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { received: false, events: [] });
+  assert.deepEqual(forwarded, [`${origin}${path}`]);
   assert.equal(fake.observed.writes, 0);
 });

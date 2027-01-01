@@ -25,6 +25,15 @@ private_env() {
     CI=true WRANGLER_SEND_METRICS=false CLOUDFLARE_SEND_METRICS=false "$@"
 }
 
+check_certificate_expiry() {
+  local certificate="$1"
+  local label="$2"
+  if ! openssl x509 -in "$certificate" -noout -checkend 0 >/dev/null 2>&1; then
+    echo "Private combined fixture $label certificate has expired; prepare a fresh isolated fixture." >&2
+    exit 2
+  fi
+}
+
 verify_lock() {
   python3 - "$root" "${1:-}" "$revision" <<'PY'
 import hashlib, json, pathlib, sys
@@ -156,6 +165,8 @@ EOF
   openssl x509 -req -in "$state/tls.csr" -CA "$state/ca.pem" -CAkey "$state/ca.key" \
     -CAcreateserial -days 1 -sha256 -extfile "$state/leaf.cnf" -extensions leaf \
     -out "$state/server.pem" >/dev/null 2>&1
+  check_certificate_expiry "$state/ca.pem" "TLS CA"
+  check_certificate_expiry "$state/server.pem" "TLS leaf"
   openssl verify -CAfile "$state/ca.pem" "$state/server.pem" >/dev/null
   openssl x509 -in "$state/server.pem" -noout -checkhost soyuz-fixture.test >/dev/null
   chmod 0600 "$state/ca.key" "$state/tls.key"
@@ -197,6 +208,8 @@ for relative in ("soyuz/.dev.vars", "ca.key", "tls.key"):
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
         sys.exit("Private fixture secret-file ownership or mode check failed")
 PY
+check_certificate_expiry "$state/ca.pem" "TLS CA"
+check_certificate_expiry "$state/server.pem" "TLS leaf"
 openssl verify -CAfile "$state/ca.pem" "$state/server.pem" >/dev/null
 openssl x509 -in "$state/server.pem" -noout -checkhost soyuz-fixture.test >/dev/null
 python3 - "$port" <<'PY'

@@ -94,6 +94,7 @@ done
 [[ "$(http_status "$origin/__rf/registry/rf_fixture_combined_ci")" == 403 ]]
 result_id="018f6f7b-3a1c-7cc1-8df2-2f16a7a66d02"
 [[ "$(http_status "$origin/__rf/combined/result/$result_id")" == 403 ]]
+[[ "$(http_status "$origin/__rf/receipt/$result_id")" == 403 ]]
 [[ "$(http_status --header "@$state/control-header" "$origin/__rf/combined/release")" == 404 ]]
 [[ "$(http_status --request POST --data '{}' --header 'x-rf-fixture-control: wrong' \
   "$origin/__rf/combined/release")" == 403 ]]
@@ -112,6 +113,10 @@ curl_fixture --fail --header "@$state/control-header" "$origin/__rf/combined/sta
   > "$state/status-before.json"
 curl_fixture --fail --header "@$state/control-header" "$origin/__rf/combined/result/$result_id" \
   > "$state/result-empty.json"
+curl_fixture --fail --header "@$state/control-header" "$origin/__rf/receipt/$result_id" \
+  > "$state/receipt-empty.json"
+curl_fixture --fail --header "@$state/control-header" "$origin/__rf/combined/status" \
+  > "$state/status-after-receipt.json"
 python3 - "$state" "$result_id" <<'PY'
 import hashlib, json, pathlib, sys
 state, result_id = pathlib.Path(sys.argv[1]), sys.argv[2]
@@ -142,9 +147,13 @@ assert status == {
 }
 assert "synthetic-claim" not in json.dumps(status)
 assert "synthetic-completion" not in json.dumps(status)
+assert json.loads((state / "status-after-receipt.json").read_text()) == status
 result = json.loads((state / "result-empty.json").read_text())
 assert result == {"schemaVersion": 1, "runStatus": None, "events": [], "publicationCount": 0}
 assert result_id not in json.dumps(result)
+receipt = json.loads((state / "receipt-empty.json").read_text())
+assert receipt == {"received": False, "events": []}
+assert result_id not in json.dumps(receipt)
 PY
 
 curl_fixture --fail --request POST --data '{}' --header "@$state/control-header" \

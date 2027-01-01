@@ -34,6 +34,11 @@ The allowlist is method-specific and requires HTTPS at the exact
 - Token-gated GETs: health, registry readback, receipt, redacted combined
   status, and redacted combined result.
 
+The receipt route is intentionally forwarded after token authorization to the
+pinned local worker fixture's read-only receipt handler. It returns only a
+boolean and event counts; the sidecar smoke checks both denial without the
+token and an empty synthetic receipt through the real HTTPS entry point.
+
 Status and result responses omit raw public keys, run IDs, request IDs, and
 callback IDs. The status response reports attempts and distinct logical
 request/run counts by event kind, along with the claim hold and completion-loss
@@ -50,13 +55,19 @@ authorized release changes only the isolated fault-control row. The seed SQL
 files are included in the source lock and must never be used against a
 deployed or existing fixture database.
 
+The hosted CI also creates deterministic expired CA and leaf certificates in
+temporary test-only state copies, then verifies `serve` exits before opening
+the listener with the specific expired-certificate diagnostic. Fixture
+preparation and the one-day certificate lifetime are unchanged.
+
 The existing managed-fleet workflow exercises the same pinned combined worker
 through lost response, restart, replay, and event audit in its own disposable
-fixture. Its hosted run is separate from this wrapper smoke; this wrapper has
-not yet been run through the full lifecycle gate. The gate is skipped while a
-PR is draft and runs when the PR is marked ready for review; this lets the
-fixture changes be reviewed while the main CI failure is investigated. No
-physical Agentlab or Rurilab execution is established by these tests.
+fixture. Its hosted native ARM64 lifecycle run uses the older combined-worker
+entry point, not this new sidecar. Rust CI runs this sidecar entry point under
+Wrangler and exercises its actual HTTPS routes, auth, registry readback,
+receipt forwarding, result, and release against synthetic local D1, but does
+not run the full lost-response/restart/replay lifecycle through the sidecar.
+No physical Agentlab or Rurilab execution is established by these tests.
 
 ## Local fixture handoff
 
