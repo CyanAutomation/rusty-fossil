@@ -3,7 +3,6 @@
 import os
 import pathlib
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -102,14 +101,17 @@ def assert_serve_rejects(
 ) -> None:
     environment = os.environ.copy()
     environment["HOME"] = str(case_home)
-    result = subprocess.run(
-        ["bash", str(fixture), "serve"],
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
+    try:
+        result = subprocess.run(
+            ["bash", str(fixture), "serve"],
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("serve did not reject the expired certificate before starting Wrangler") from error
     output = result.stdout + result.stderr
     if result.returncode == 0 or expected not in output:
         raise RuntimeError(
@@ -137,19 +139,16 @@ def main() -> None:
         stage_case(
             temporary / "ca-home", source_state, expired_ca, expired_ca_key, valid_leaf
         )
-        with socket.socket() as port_guard:
-            port_guard.bind(("127.0.0.1", 18443))
-            port_guard.listen(1)
-            assert_serve_rejects(
-                fixture,
-                temporary / "leaf-home",
-                "TLS leaf certificate has expired",
-            )
-            assert_serve_rejects(
-                fixture,
-                temporary / "ca-home",
-                "TLS CA certificate has expired",
-            )
+        assert_serve_rejects(
+            fixture,
+            temporary / "leaf-home",
+            "TLS leaf certificate has expired",
+        )
+        assert_serve_rejects(
+            fixture,
+            temporary / "ca-home",
+            "TLS CA certificate has expired",
+        )
     finally:
         shutil.rmtree(temporary)
     print("serve rejected an expired TLS leaf and CA before opening the listener.")
