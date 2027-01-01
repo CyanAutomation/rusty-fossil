@@ -203,6 +203,17 @@ def check_redacted_replay(events):
     return observed["claim"][0], observed["completed"][0]
 
 
+def negative_control_attempt_count(evidence):
+    require(isinstance(evidence, dict), "negative control evidence is invalid")
+    controls = evidence.get("negative_controls")
+    signed = evidence.get("signed_admission_controls", {})
+    require(isinstance(controls, list) and all(isinstance(item, str) for item in controls),
+            "negative control list is invalid")
+    require(isinstance(signed, dict)
+            and all(type(value) is int and value >= 0 for value in signed.values()),
+            "signed admission control counts are invalid")
+    return len(controls) + sum(signed.values())
+
 
 def valid_workspace_identity(value):
     return isinstance(value, str) and re.fullmatch(
@@ -1136,8 +1147,7 @@ class Fixture:
                               "lifecycle_events": {k: counts[k] for k in
                                   ("run.claimed", "run.started", "run.completed")},
                               "worker_audit": dict(self.audit), "publications": 0,
-                              "negative_control_attempts": len(self.evidence["negative_controls"])
-                                  + sum(self.evidence["signed_admission_controls"].values()),
+                              "negative_control_attempts": negative_control_attempt_count(self.evidence),
                               "controller_restarted": True})
         if self.private_sidecar:
             self.evidence["sidecar_signed_negative_controls"] = {

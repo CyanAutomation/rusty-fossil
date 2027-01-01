@@ -277,6 +277,22 @@ class GateTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(combined.GateError):
                 combined.check_redacted_replay(bad)
 
+    def test_negative_control_count_supports_sidecar_without_admission_matrix(self):
+        self.assertEqual(combined.negative_control_attempt_count({
+            "negative_controls": ["unsigned_heartbeat", "forged_signature"],
+        }), 2)
+        self.assertEqual(combined.negative_control_attempt_count({
+            "negative_controls": ["unsigned_heartbeat", "forged_signature"],
+            "signed_admission_controls": {"pending": 2, "invalid": 2, "busy": 1},
+        }), 7)
+        for evidence in (
+            {},
+            {"negative_controls": "unsigned_heartbeat"},
+            {"negative_controls": [], "signed_admission_controls": {"bad": True}},
+        ):
+            with self.subTest(evidence=evidence), self.assertRaises(combined.GateError):
+                combined.negative_control_attempt_count(evidence)
+
     def test_unique_launch_and_released_slot_required(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.sqlite3"
