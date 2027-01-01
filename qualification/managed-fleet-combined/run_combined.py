@@ -969,7 +969,7 @@ class Fixture:
             raise GateError("unauthorized registry readback was accepted")
         try:
             control(self.origin, self.ca, "", "/v1/worker/fleet/heartbeat", {"active": 0},
-                    authorized=False)
+                    authorized=False, connect_host=self.control_connect_host)
         except urllib.error.HTTPError as error:
             require(error.code == 401, "unsigned heartbeat returned unexpected status")
         else:
