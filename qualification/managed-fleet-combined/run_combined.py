@@ -1595,8 +1595,8 @@ class Fixture:
         if self.private_transport and self.sidecar_relay is not None:
             self.sidecar_relay.restrict_peers(
                 (self.controller_address + "/32", self.supervisor_address + "/32"),
-                peer_roles={"controller": self.controller_address,
-                            "supervisor": self.supervisor_address},
+                peer_roles={self.controller_address: "controller",
+                            self.supervisor_address: "supervisor"},
             )
             self.evidence["private_transport"]["peer_allowlist_after_enrollment"] = \
                 "exact_controller_and_supervisor_ips"
