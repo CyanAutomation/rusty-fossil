@@ -6,7 +6,7 @@
     "src/rf-combined.ts": "11e7f4b6f784e34244bfbf3e4eab1d8717071384c10655ff483da914a5c0787e",
     "src/private-registry-readback.mjs": "3dbffc9521c3325fc78f647ae7c345507aa6eee4241ea00c925eff98c55a1098",
     "src/private-registry-readback.d.mts": "5849102e105422e28370b108f7d9244ac91919b137c51d3a10f9a7bfae5447d1",
-    "src/private-combined-route.mjs": "413542adc3e170d01e8c7416494c2e52586a728b66c83c8db0c239205f8e442e",
+    "src/private-combined-route.mjs": "cb147bf6c5d2522bb45185048cd2b3f87639993bba4a6109db6a639a942d7912",
     "src/private-combined-handler.mjs": "2a8b5b4c9aca0f5fb7927895fbb8281e40ee33ff7a2ed8f3aa61e973516e1d68",
     "src/private-combined-handler.d.mts": "b4cc7afdeec046949e4959beb0b1b50d373e262678855d48d7d7a6c4f9d23822",
     "src/rf-private-combined-fixture.ts": "bd54b40c998df3a571c6abbe6cd040654bd5024766c4bd7cfc1c2737f13f86b3",

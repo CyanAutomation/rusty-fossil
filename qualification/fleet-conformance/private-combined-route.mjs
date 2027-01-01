@@ -1,7 +1,8 @@
 // Method-scoped routes for the disposable local combined fixture only.
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const REGISTRY_READ = /^\/__rf\/registry\/[A-Za-z0-9_-]{1,64}$/;
-const COMPLETION = new RegExp(`^/v1/worker/runs/${UUID}/completed$`);
+const FENCED_RUN_READ = new RegExp(`^/v1/worker/runs/${UUID}$`);
+const SIGNED_RUN_WRITES = new RegExp(`^/v1/worker/runs/${UUID}/(?:started|events|completed)$`);
 const SIGNED_FLEET_ROUTES = [
   ["/v1/worker/fleet/enroll", "worker"],
   ["/v1/worker/fleet/heartbeat", "worker"],
@@ -15,6 +16,7 @@ const ROUTES_BY_METHOD = new Map([
     ["/health", "health"],
     ["/__rf/combined/status", "status"],
     [REGISTRY_READ, "registry"],
+    [FENCED_RUN_READ, "worker"],
     [RECEIPT, "receipt"],
     [RESULT, "result"],
   ]],
@@ -24,7 +26,7 @@ const ROUTES_BY_METHOD = new Map([
     [OPERATOR, "fixture-control"],
     ...SIGNED_FLEET_ROUTES,
     ["/v1/worker/assignments/claim", "worker"],
-    [COMPLETION, "worker"],
+    [SIGNED_RUN_WRITES, "worker"],
   ]],
 ]);
 
