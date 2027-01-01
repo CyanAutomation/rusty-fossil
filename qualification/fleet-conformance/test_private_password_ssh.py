@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise attended password SSH against disposable local OpenSSH on hosted ARM64."""
+import fcntl
 import os
 from pathlib import Path
 import pty
@@ -230,6 +231,7 @@ def run():
         pty_descriptors.extend((master, slave))
         client = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
                                   start_new_session=True,
+                                  preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0),
                                   env={"PATH": os.environ["PATH"], "HOME": str(state),
                                        "TERM": "xterm"})
         clients.append(client)
@@ -267,6 +269,7 @@ def run():
         denied_client = subprocess.Popen(
             denied_args, stdin=denied_slave, stdout=denied_slave, stderr=denied_slave,
             start_new_session=True,
+            preexec_fn=lambda: fcntl.ioctl(denied_slave, termios.TIOCSCTTY, 0),
             env={"PATH": os.environ["PATH"], "HOME": str(state), "TERM": "xterm"})
         clients.append(denied_client)
         os.close(denied_slave)
