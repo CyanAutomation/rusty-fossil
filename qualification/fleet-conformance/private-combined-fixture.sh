@@ -123,6 +123,9 @@ PY
   cp "$root/qualification/managed-fleet-combined/fault-state.sql" "$state/soyuz/fixture/fault-state.sql"
   cp "$root/qualification/fleet-conformance/private-combined-registry-seed.sql" "$state/soyuz/fixture/registry-seed.sql"
   cp "$root/qualification/fleet-conformance/private-combined-event-seed.sql" "$state/soyuz/fixture/event-seed.sql"
+  [[ -z "$(git -C "$state/soyuz" status --porcelain --untracked-files=no)" ]] || {
+    echo "Staged fixture unexpectedly changed a tracked Soyuz file." >&2; exit 2;
+  }
   verify_lock "$state/soyuz"
   cp "$root/qualification/fleet-conformance/private-combined-source.lock.json" \
     "$state/soyuz/fixture/source.lock.json"
@@ -163,6 +166,9 @@ EOF
     --config "$config" --persist-to "$state/d1-state"
   private_env ./node_modules/.bin/wrangler d1 execute DB --local \
     --config "$config" --persist-to "$state/d1-state" --file "$state/soyuz/fixture/fault-state.sql" >/dev/null
+  [[ -z "$(git -C "$state/soyuz" status --porcelain --untracked-files=no)" ]] || {
+    echo "Fixture preparation changed a tracked Soyuz file." >&2; exit 2;
+  }
   python3 - "$state" <<'PY'
 import pathlib, sys
 state = pathlib.Path(sys.argv[1])
@@ -172,11 +178,14 @@ PY
   exit 0
 fi
 
-[[ -f "$state/READY" && -f "$state/$config" && -f "$state/server.pem" ]] || {
+[[ -f "$state/READY" && -f "$state/soyuz/$config" && -f "$state/server.pem" ]] || {
   echo "Prepared private combined fixture not found." >&2; exit 2;
 }
 [[ "$(git -C "$state/soyuz" rev-parse HEAD)" == "$revision" ]] || {
   echo "Prepared Soyuz revision changed." >&2; exit 2;
+}
+[[ -z "$(git -C "$state/soyuz" status --porcelain --untracked-files=no)" ]] || {
+  echo "Prepared fixture contains a tracked Soyuz change." >&2; exit 2;
 }
 verify_lock "$state/soyuz"
 python3 - "$state" <<'PY'
