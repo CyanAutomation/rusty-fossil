@@ -33,27 +33,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Stage a temporary OpenSSH server binary
+      - name: Verify hosted OpenSSH server prerequisite
         run: |
           set -euo pipefail
-          if ! command -v sshd >/dev/null 2>&1; then
-            package_dir="$RUNNER_TEMP/password-ssh-openssh-server"
-            mkdir -p "$package_dir"
-            cd "$package_dir"
-            apt-get download openssh-server
-            set -- "$package_dir"/openssh-server_*.deb
-            test -f "$1"
-            dpkg-deb -x "$1" "$package_dir/root"
-            test -x "$package_dir/root/usr/sbin/sshd"
-            echo "$package_dir/root/usr/sbin" >> "$GITHUB_PATH"
-          fi
+          command -v sshd >/dev/null 2>&1 || { echo 'hosted sshd prerequisite missing' >&2; exit 1; }
       - name: Prove password authentication and exact loopback reverse forwarding
         run: python3 -B qualification/fleet-conformance/test_private_password_ssh.py
 
   private-sidecar:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
     name: Hosted ARM64 private sidecar signed lifecycle
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
+    permissions:
+      contents: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -67,20 +61,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 26
-      - name: Stage a run-local OpenSSH server binary without installing a service
+      - name: Verify hosted OpenSSH server prerequisite
         run: |
           set -euo pipefail
-          if ! command -v sshd >/dev/null 2>&1; then
-            package_dir="$RUNNER_TEMP/openssh-server-package"
-            mkdir -p "$package_dir"
-            cd "$package_dir"
-            apt-get download openssh-server
-            set -- "$package_dir"/openssh-server_*.deb
-            test -f "$1"
-            dpkg-deb -x "$1" "$package_dir/root"
-            test -x "$package_dir/root/usr/sbin/sshd"
-            echo "$package_dir/root/usr/sbin" >> "$GITHUB_PATH"
-          fi
+          command -v sshd >/dev/null 2>&1 || { echo 'hosted sshd prerequisite missing' >&2; exit 1; }
       - name: Test offline gate and private sidecar contracts
         run: |
           set -euo pipefail
@@ -106,7 +90,8 @@ jobs:
           docker run --pull=never --platform linux/arm64 --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges --user 65532:65532 --entrypoint /bin/sh \
             "$image" -c 'set -eu; test "$(uname -m)" = aarch64; test "$(id -u)" -ne 0; command -v curl >/dev/null; \
-              command -v sleep >/dev/null; test -r /etc/ssl/certs/ca-certificates.crt; curl --version >/dev/null'
+              command -v sleep >/dev/null; test -r /etc/ssl/certs/ca-certificates.crt; \
+              curl_version="$(curl --version)"; case "$curl_version" in curl\ 8.24.0\ *) ;; *) exit 1 ;; esac'
       - name: Verify the signed runtime index
         env:
           GH_TOKEN: ${{ github.token }}

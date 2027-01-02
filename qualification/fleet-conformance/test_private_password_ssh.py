@@ -29,10 +29,16 @@ def safe_run(args, *, data=None, timeout=10):
     return result
 
 
-def free_port():
-    with socket.socket(socket.AF_INET) as sock:
+def reserve_port(excluded=()):
+    excluded = set(excluded)
+    for _ in range(32):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        port = sock.getsockname()[1]
+        if port not in excluded:
+            return sock, port
+        sock.close()
+    raise RuntimeError("could not reserve a unique loopback SSH port")
 
 
 def bound_target(excluded):
@@ -126,6 +132,7 @@ def run():
     clients = []
     pty_descriptors = []
     ports = set()
+    reservations = []
     try:
         privsep_dir = Path("/run/sshd")
         if not privsep_dir.exists():
@@ -138,10 +145,9 @@ def run():
         if privsep_dir.is_symlink() or not privsep_dir.is_dir():
             raise RuntimeError("OpenSSH privilege-separation path is not a real directory")
 
-        ssh_port = free_port()
-        reverse_port = free_port()
-        while reverse_port == ssh_port:
-            reverse_port = free_port()
+        ssh_reservation, ssh_port = reserve_port()
+        reverse_reservation, reverse_port = reserve_port({ssh_port})
+        reservations.extend((ssh_reservation, reverse_reservation))
         ports.update((ssh_port, reverse_port))
         target, target_port = bound_target({ssh_port, reverse_port})
         ports.add(target_port)
@@ -187,6 +193,8 @@ def run():
         )))
         config.chmod(0o600)
         safe_run(["sudo", "-n", sshd_binary, "-t", "-f", str(config)])
+        ssh_reservation.close()
+        reservations.remove(ssh_reservation)
         sshd = subprocess.Popen(["sudo", "-n", sshd_binary, "-D", "-e", "-f", str(config)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
@@ -211,6 +219,8 @@ def run():
         wrong_known_hosts.write_text(
             f"[127.0.0.1]:{ssh_port} {wrong_fields[0]} {wrong_fields[1]}\n")
         wrong_known_hosts.chmod(0o600)
+        reverse_reservation.close()
+        reservations.remove(reverse_reservation)
         rejected_host = subprocess.run(
             build_ssh_command("password", "127.0.0.1", user, wrong_known_hosts,
                               ssh_port=ssh_port, remote_forward_port=reverse_port,
@@ -257,15 +267,16 @@ def run():
         if listener_addresses(reverse_port) != [f"127.0.0.1:{reverse_port}"]:
             raise RuntimeError("password SSH reverse listener was not loopback-only")
 
-        denied_port = free_port()
-        while denied_port in ports:
-            denied_port = free_port()
+        denied_reservation, denied_port = reserve_port(ports)
+        reservations.append(denied_reservation)
         ports.add(denied_port)
         denied_args = build_ssh_command(
             "password", "127.0.0.1", user, known_hosts, ssh_port=ssh_port,
             remote_forward_port=denied_port, local_target_port=target_port)
         denied_master, denied_slave = pty.openpty()
         pty_descriptors.extend((denied_master, denied_slave))
+        denied_reservation.close()
+        reservations.remove(denied_reservation)
         denied_client = subprocess.Popen(
             denied_args, stdin=denied_slave, stdout=denied_slave, stderr=denied_slave,
             start_new_session=True,
@@ -287,6 +298,8 @@ def run():
         print("synthetic_password_ssh_wrong_host_key_denied=1")
         print("synthetic_password_ssh_exact_permit_listen=1")
     finally:
+        for reservation in reservations:
+            reservation.close()
         for client in clients:
             stop_process(client)
         for descriptor in pty_descriptors:
@@ -334,7 +347,11 @@ def run():
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                     if cleanup_error is None:
                         cleanup_error = error
-            shutil.rmtree(state, ignore_errors=True)
+            try:
+                shutil.rmtree(state)
+            except OSError as error:
+                if cleanup_error is None:
+                    cleanup_error = error
         if cleanup_error is not None:
             raise RuntimeError("temporary password SSH fixture cleanup failed") from cleanup_error
 

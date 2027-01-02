@@ -33,6 +33,7 @@ RUNTIME_CHILD = "sha256:e7d69210df2b5dd9fff76fea2c08d0fc9a526e274f5bd4864b4c033e
 WORKER_CHILD = "sha256:b128ed59ea36d4dc5554eb260c499de95177f4cef6595dad2dba228562666f45"
 CURL_PROBE_IMAGE = "quay.io/curl/curl@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c"
 CURL_PROBE_CHILD = "sha256:6ab52666d9ec2bf44b2606df38f6fc07004004211c1bb2fa337665ae84582564"
+CURL_PROBE_VERSION = "8.24.0"
 COMMIT = "13af0760607eb9a898ea4951515df3c10b93d138"
 SOURCE_COMMIT = "834e582517fdc7909e32077471791d3f6ce22dcf"
 MIN_RUNNER_CPUS = 4
@@ -157,7 +158,7 @@ def credential_free_tls_probe_script(gateway, mode="positive"):
             "--output /dev/null --write-out '%{exitcode} %{remote_ip}' "
             f"--resolve {url_host}:18443:{address} {ca_argument} {pin_argument} "
             f"https://{url_host}:18443/health); rc=$?; set -e; "
-            f"test \"$rc\" -eq 60 && test \"$out\" = '{expected}'"
+            f"if [ \"$rc\" -ne 60 ]; then exit 1; fi; test \"$out\" = '{expected}'"
         )
         marker = "credential_free_wrong_ca_denied"
     elif mode == "wrong-hostname":
@@ -170,9 +171,22 @@ def credential_free_tls_probe_script(gateway, mode="positive"):
             "--output /dev/null --write-out '%{exitcode} %{remote_ip}' "
             f"--resolve {url_host}:18443:{address} {ca_argument} {pin_argument} "
             f"https://{url_host}:18443/health); rc=$?; set -e; "
-            f"test \"$rc\" -eq 60 && test \"$out\" = '{expected}'"
+            f"if [ \"$rc\" -ne 60 ]; then exit 1; fi; test \"$out\" = '{expected}'"
         )
         marker = "credential_free_wrong_hostname_denied"
+    elif mode == "wrong-spki":
+        url_host = "soyuz-fixture.test"
+        ca_argument = "--cacert /run/fixture-ca.pem"
+        pin_argument = "--pinnedpubkey /run/wrong-fixture-server-pubkey.pem"
+        expected = f"90 {address}"
+        result = (
+            "set +e; out=$(curl --noproxy '*' --silent --show-error --max-time 8 "
+            "--output /dev/null --write-out '%{exitcode} %{remote_ip}' "
+            f"--resolve {url_host}:18443:{address} {ca_argument} {pin_argument} "
+            f"https://{url_host}:18443/health); rc=$?; set -e; "
+            f"if [ \"$rc\" -ne 90 ]; then exit 1; fi; test \"$out\" = '{expected}'"
+        )
+        marker = "credential_free_wrong_spki_denied"
     else:
         raise GateError("private transport TLS probe mode is invalid")
     return (
@@ -180,6 +194,17 @@ def credential_free_tls_probe_script(gateway, mode="positive"):
         "test -r /etc/ssl/certs/ca-certificates.crt; "
         + result + f"; printf '{marker} 1\\n'"
     )
+
+
+def require_curl_probe_version(version_output):
+    first_line = version_output.splitlines()[0] if version_output.splitlines() else ""
+    match = re.match(r"^curl ([0-9]+)\.([0-9]+)\.([0-9]+)(?:\s|$)", first_line)
+    require(match is not None, "curl probe version output is invalid")
+    version = tuple(int(part) for part in match.groups())
+    require(version >= (7, 75, 0), "curl probe lacks %{exitcode} write-out support")
+    require(version == tuple(int(part) for part in CURL_PROBE_VERSION.split(".")),
+            "curl probe image version differs from the qualified immutable image")
+    return first_line.split()[1]
 
 
 def require_runner_resources(*, cpus, memory_bytes, docker_free_bytes, scratch_free_bytes):
@@ -791,6 +816,7 @@ class Fixture:
         self.transport_sentinels = []
         self.transport_probe_binary = None
         self.fixture_server_pubkey = None
+        self.fixture_wrong_server_pubkey = None
         self.fixture_server_fingerprint = None
         self.transport_comparators = {}
         self.control_connect_host = None
@@ -875,16 +901,18 @@ class Fixture:
                 "set -eu; test \"$(uname -m)\" = aarch64; test \"$(id -u)\" -ne 0; "
                 "command -v curl >/dev/null; "
                 "command -v sleep >/dev/null; test -r /etc/ssl/certs/ca-certificates.crt; "
-                "curl --version >/dev/null",
+                "curl --version",
             ], env=self.env, timeout=20, check=False)
             require(smoke.returncode == 0,
                     "digest-pinned curl image lacks its nonroot TLS probe tools")
+            curl_version = require_curl_probe_version(smoke.stdout)
             self.evidence["transport_probe_image"] = {
                 "source": "curl/curl-container official curl image",
                 "image": CURL_PROBE_IMAGE,
                 "index_digest": CURL_PROBE_IMAGE.rsplit("@", 1)[1],
                 "arm64_child_digest": child,
                 "native_arm64": True,
+                "curl_version": curl_version,
                 "nonroot_probe_uid": 65532,
                 "tools": ["/bin/sh", "sleep", "curl", "/etc/ssl/certs/ca-certificates.crt"],
                 "prestage_verified": True,
@@ -1020,6 +1048,14 @@ class Fixture:
                     "private sidecar leaf certificate fingerprint is invalid")
             self.fixture_server_pubkey = pubkey
             self.fixture_server_fingerprint = fingerprint.replace(":", "").lower()
+            wrong_key = self.tmp / "fixture-wrong-server.key"
+            command(["openssl", "genpkey", "-algorithm", "ED25519", "-out", wrong_key])
+            wrong_key.chmod(0o600)
+            wrong_pubkey = self.tmp / "fixture-wrong-server-pubkey.pem"
+            private_file(wrong_pubkey, command([
+                "openssl", "pkey", "-in", wrong_key, "-pubout",
+            ]).stdout, 0o444)
+            self.fixture_wrong_server_pubkey = wrong_pubkey
         variables = self.private_sidecar_state / "soyuz/.dev.vars"
         fd = os.open(variables, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "r", encoding="ascii") as token_file:
@@ -1610,6 +1646,10 @@ class Fixture:
         require(self.private_transport and self.sidecar_relay is not None
                 and self.fixture_server_pubkey is not None,
                 "credential-free private transport probe is not prepared")
+        pubkey = (self.fixture_wrong_server_pubkey if mode == "wrong-spki"
+                  else self.fixture_server_pubkey)
+        require(pubkey is not None and pubkey.is_file(),
+                "credential-free private transport SPKI control is not prepared")
         service_name = self.project + "-" + role
         probe_name = self.project + "-tls-probe-" + role + "-" + secrets.token_hex(4)
         script = credential_free_tls_probe_script(self.gateway, mode)
@@ -1620,22 +1660,48 @@ class Fixture:
             "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", "65532:65532",
             "--mount", "type=bind,src=" + str(self.ca) + ",dst=/run/fixture-ca.pem,readonly",
-            "--mount", "type=bind,src=" + str(self.fixture_server_pubkey) +
+            "--mount", "type=bind,src=" + str(pubkey) +
             ",dst=/run/fixture-server-pubkey.pem,readonly",
-            "--entrypoint", "/bin/sh", CURL_PROBE_IMAGE, "-c", script,
         ]
+        if mode == "wrong-spki":
+            arguments[-1] = "type=bind,src=" + str(pubkey) + ",dst=/run/wrong-fixture-server-pubkey.pem,readonly"
+        arguments.extend([
+            "--entrypoint", "/bin/sh", CURL_PROBE_IMAGE, "-c", script,
+        ])
+        result = None
+        primary_error = None
+        cleanup_error = None
         try:
             result = command(arguments, env=self.env, timeout=20, check=False)
-        finally:
-            try:
-                command(["docker", "--host", LOCAL_DOCKER, "rm", "-f", probe_name],
-                        env=self.env, check=False, timeout=10)
-            except GateError:
-                pass
+        except (GateError, OSError, ValueError) as error:
+            primary_error = error
+        try:
+            command(["docker", "--host", LOCAL_DOCKER, "rm", "-f", probe_name],
+                    env=self.env, check=False, timeout=10)
+            listed = command([
+                "docker", "--host", LOCAL_DOCKER, "ps", "-aq", "--filter",
+                "name=^/" + probe_name + "$",
+            ], env=self.env, check=False, timeout=10)
+            require(listed.returncode == 0 and not listed.stdout.strip(),
+                    "credential-free private transport probe cleanup could not be verified")
+        except (GateError, OSError, ValueError) as error:
+            cleanup_error = error
+        if primary_error is not None:
+            if cleanup_error is not None:
+                raise GateError(
+                    "credential-free private transport probe failed and cleanup could not be verified"
+                ) from primary_error
+            raise primary_error
+        if cleanup_error is not None:
+            raise GateError(
+                "credential-free private transport probe cleanup could not be verified"
+            ) from cleanup_error
+        require(result is not None, "credential-free private transport probe returned no result")
         marker = {
             "positive": "credential_free_tls_http_403 1",
             "wrong-ca": "credential_free_wrong_ca_denied 1",
             "wrong-hostname": "credential_free_wrong_hostname_denied 1",
+            "wrong-spki": "credential_free_wrong_spki_denied 1",
             "wrong-token": "credential_free_wrong_token_denied 1",
             "unsigned-heartbeat": "credential_free_unsigned_heartbeat_denied 1",
         }.get(mode)
@@ -1653,7 +1719,8 @@ class Fixture:
         local_health = self.api("/health")
         require(local_health == {"schemaVersion": 1, "fixture": "private-combined"},
                 "authenticated local health did not identify the private combined fixture")
-        modes = ("positive", "wrong-ca", "wrong-hostname", "wrong-token", "unsigned-heartbeat")
+        modes = ("positive", "wrong-ca", "wrong-hostname", "wrong-spki",
+                 "wrong-token", "unsigned-heartbeat")
         role_results = {}
         before_all = self.sidecar_relay.snapshot()
         for role in ("controller", "supervisor"):

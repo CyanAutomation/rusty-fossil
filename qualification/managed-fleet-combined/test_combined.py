@@ -4,6 +4,7 @@ import importlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import ipaddress
 import json
+import os
 import ssl
 from pathlib import Path
 import sqlite3
@@ -15,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "fleet-conformance"))
 SPEC = importlib.util.spec_from_file_location("combined", HERE / "run_combined.py")
 combined = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(combined)
@@ -303,7 +305,10 @@ class GateTests(unittest.TestCase):
         harness = (HERE / "run_combined.py").read_text()
         relay = (HERE.parents[1] / "qualification/fleet-conformance/private_reverse_transport.py").read_text()
         self.assertIn("--private-transport", workflow)
-        self.assertEqual(workflow.count("Stage a run-local OpenSSH server binary"), 1)
+        self.assertEqual(workflow.count("hosted sshd prerequisite missing"), 2)
+        self.assertEqual(workflow.count("apt-get download"), 0)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false", workflow)
+        self.assertIn("attestations: read", workflow)
         self.assertIn("-p 'test_combined.py'", workflow)
         self.assertIn('"GatewayPorts no"', harness)
         self.assertIn('sshd_binary = shutil.which("sshd")', harness)
@@ -382,6 +387,7 @@ class GateTests(unittest.TestCase):
         for mode, expected in (
             ("wrong-ca", "60 172.28.0.1"),
             ("wrong-hostname", "60 172.28.0.1"),
+            ("wrong-spki", "90 172.28.0.1"),
             ("wrong-token", "403 0 172.28.0.1"),
             ("unsigned-heartbeat", "401 0 172.28.0.1"),
         ):
@@ -393,6 +399,42 @@ class GateTests(unittest.TestCase):
                 self.assertNotIn("auth-token", control)
         with self.assertRaises(combined.GateError):
             combined.credential_free_tls_probe_script("0.0.0.0")
+
+    def test_tls_denial_shell_fails_closed_for_real_generated_script(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary_dir = Path(directory)
+            (binary_dir / "curl").write_text(
+                "#!/bin/sh\nprintf '%s %s' \"$FAKE_CURL_EXIT_CODE\" \"$FAKE_CURL_REMOTE_IP\"\n"
+                "exit \"$FAKE_CURL_EXIT_CODE\"\n")
+            (binary_dir / "curl").chmod(0o755)
+            (binary_dir / "id").write_text("#!/bin/sh\nprintf '65532\\n'\n")
+            (binary_dir / "id").chmod(0o755)
+            for mode, expected_code in (("wrong-ca", 60), ("wrong-hostname", 60),
+                                        ("wrong-spki", 90)):
+                script = combined.credential_free_tls_probe_script("172.28.0.1", mode)
+                for code in (0, 7, 28, 60):
+                    with self.subTest(mode=mode, curl_code=code, peer="incorrect"):
+                        result = subprocess.run(
+                            ["/bin/sh", "-c", script], text=True, capture_output=True,
+                            env=dict(os.environ, PATH=directory, FAKE_CURL_EXIT_CODE=str(code),
+                                     FAKE_CURL_REMOTE_IP="172.28.0.99"), check=False)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("credential_free_wrong_", result.stdout)
+                with self.subTest(mode=mode, curl_code=expected_code, peer="exact"):
+                    result = subprocess.run(
+                        ["/bin/sh", "-c", script], text=True, capture_output=True,
+                        env=dict(os.environ, PATH=directory,
+                                 FAKE_CURL_EXIT_CODE=str(expected_code),
+                                 FAKE_CURL_REMOTE_IP="172.28.0.1"), check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("credential_free_wrong_", result.stdout)
+
+    def test_curl_probe_image_exact_version_has_write_out_exitcode_support(self):
+        self.assertEqual(combined.require_curl_probe_version(
+            "curl 8.24.0 (aarch64-linux-gnu) libcurl/8.24.0\n"), "8.24.0")
+        for output in ("curl 7.74.0 (old)\n", "curl 8.25.0 (different pin)\n", "curl unknown\n"):
+            with self.subTest(output=output), self.assertRaises(combined.GateError):
+                combined.require_curl_probe_version(output)
 
     def test_curl_probe_image_is_index_pinned_and_native_arm_child_pinned(self):
         manifest = {"manifests": [
@@ -457,11 +499,13 @@ class GateTests(unittest.TestCase):
         fixture.id = "synthetic-instance"
         fixture.gateway = "172.28.0.1"
         fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
-        fixture.fixture_server_pubkey = Path("/tmp/scoped-fixture-server-pubkey.pem")
+        fixture.fixture_server_pubkey = Path(__file__).resolve()
+        fixture.fixture_wrong_server_pubkey = Path(__file__).resolve()
         fixture.env = {"PATH": "/usr/bin", "HOME": "/tmp/isolated-home"}
         marker = "credential_free_tls_http_403 1"
         completed = subprocess.CompletedProcess([], 0, marker + "\n", "")
-        with patch.object(combined, "command", return_value=completed) as invoke:
+        listed = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(combined, "command", side_effect=[completed, listed, listed]) as invoke:
             self.assertEqual(fixture.run_credential_free_tls_probe("controller", "positive"), marker)
         argv = invoke.call_args_list[0].args[0]
         self.assertIn("--pull=never", argv)
@@ -478,6 +522,24 @@ class GateTests(unittest.TestCase):
         self.assertNotIn("control-token", " ".join(argv))
         self.assertNotIn("Authorization:", " ".join(argv))
         self.assertEqual(invoke.call_args_list[0].kwargs["env"], fixture.env)
+        self.assertIn("--filter", invoke.call_args_list[2].args[0])
+
+    def test_credential_free_probe_fails_if_owned_container_cleanup_is_unverified(self):
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.private_transport = True
+        fixture.sidecar_relay = object()
+        fixture.project = "rf-transport-test"
+        fixture.id = "synthetic-instance"
+        fixture.gateway = "172.28.0.1"
+        fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
+        fixture.fixture_server_pubkey = Path(__file__).resolve()
+        fixture.fixture_wrong_server_pubkey = Path(__file__).resolve()
+        fixture.env = {"PATH": "/usr/bin", "HOME": "/tmp/isolated-home"}
+        completed = subprocess.CompletedProcess([], 0, "credential_free_tls_http_403 1\n", "")
+        orphaned = subprocess.CompletedProcess([], 0, "orphaned-container-id\n", "")
+        with patch.object(combined, "command", side_effect=[completed, completed, orphaned]):
+            with self.assertRaisesRegex(combined.GateError, "cleanup could not be verified"):
+                fixture.run_credential_free_tls_probe("controller", "positive")
 
     def test_credential_free_probe_requires_both_redacted_peer_role_counts(self):
         class RelayCounts:
@@ -510,6 +572,8 @@ class GateTests(unittest.TestCase):
                 return "credential_free_wrong_ca_denied 1"
             if mode == "wrong-hostname":
                 return "credential_free_wrong_hostname_denied 1"
+            if mode == "wrong-spki":
+                return "credential_free_wrong_spki_denied 1"
             if mode == "wrong-token":
                 return "credential_free_wrong_token_denied 1"
             return "credential_free_unsigned_heartbeat_denied 1"
@@ -521,7 +585,8 @@ class GateTests(unittest.TestCase):
         self.assertEqual(set(evidence["role_results"]), {"controller", "supervisor"})
         for outcomes in evidence["role_results"].values():
             self.assertEqual(set(outcomes), {
-                "positive", "wrong-ca", "wrong-hostname", "wrong-token", "unsigned-heartbeat",
+                "positive", "wrong-ca", "wrong-hostname", "wrong-spki",
+                "wrong-token", "unsigned-heartbeat",
             })
             self.assertTrue(all(item["relay_accepted"] > 0 and item["relay_established"] > 0
                                 and item["upstream_failures"] == 0
