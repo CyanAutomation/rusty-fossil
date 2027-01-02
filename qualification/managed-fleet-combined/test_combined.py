@@ -494,6 +494,13 @@ class GateTests(unittest.TestCase):
         self.assertEqual(events[2][0], "logs")
         self.assertEqual(name, events[1][2])
 
+    def test_isolated_worker_sentinel_stays_alive_through_its_comparator(self):
+        harness = (HERE / "run_combined.py").read_text()
+        comparator = harness[harness.index("def verify_private_transport_comparators"):
+                             harness.index("def private_transport_tls_controls")]
+        self.assertLess(comparator.index("for label, network, positive_host, positive_port"),
+                        comparator.index("self.stop_network_sentinel(sentinel_name)"))
+
     def test_credential_free_tls_probe_is_strict_and_expects_authenticated_route_denial(self):
         script = combined.credential_free_tls_probe_script("172.28.0.1", "172.28.0.254")
         self.assertIn("--cacert /run/fixture-ca.pem", script)

@@ -1631,14 +1631,6 @@ class Fixture:
                 "existing worker network isolation changed")
         sentinel_name, worker_host, worker_port = self.start_network_sentinel(
             worker_name, "rf-worker-transport-sentinel")
-        try:
-            worker_positive = self.run_transport_probe(
-                worker_name, worker_host, worker_port, "http-ok")
-            require(worker_positive == "http-ok",
-                    "worker network scoped sentinel positive control failed: " + worker_positive)
-        finally:
-            self.stop_network_sentinel(sentinel_name)
-
         comparators = (
             ("isolated_worker", worker_name, worker_host, worker_port),
             ("other_bridge", other_name, other_gateway, other_sentinel.port),
@@ -1649,7 +1641,8 @@ class Fixture:
         unroutable = 0
         for label, network, positive_host, positive_port in comparators:
             positive = self.run_transport_probe(network, positive_host, positive_port, "http-ok")
-            require(positive == "http-ok", label + " network positive control failed")
+            require(positive == "http-ok",
+                    label + " network positive control failed: " + positive)
             attempts = {role: relay_attempt(network, role)
                         for role in ("controller", "supervisor")}
             acl_denials += sum(value["relay_denied_delta"] for value in attempts.values())
@@ -1659,6 +1652,9 @@ class Fixture:
                 "independent_positive_control": positive,
                 "relay_attempts": attempts,
             }
+            if label == "isolated_worker":
+                self.stop_network_sentinel(sentinel_name)
+                sentinel_name = None
         acl_denials += sum(value["relay"]["relay_denied_delta"]
                            for value in same_egress.values())
         self.transport_comparators = {
