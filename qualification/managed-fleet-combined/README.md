@@ -68,19 +68,22 @@ controls, and redacted status/result projections. The workflow has a separate
 hosted native ARM64 job that runs the full signed lifecycle through the exact
 new sidecar entry point. Wrangler stays on `127.0.0.1:18443` in its own scratch
 state; the job exercises a temporary SSH reverse forward with `GatewayPorts
-no` and strict host-key verification, then a bounded relay bound only to the
-gateway of the run-owned internal Docker bridge. The relay reserves and
-verifies distinct exact addresses for the controller and supervisor, then
-narrows its peer allowlist to those two addresses and forwards only to the
-reverse listener on loopback. Redacted role-derived counters require both
-trusted services to establish traffic over the route. The same job checks
-TLS, signed handler denials, source
-network comparators (including a same-bridge sibling and a synthetic
-LAN-equivalent bridge), and fail-closed tunnel and relay loss before running
-the synthetic lifecycle. The synthetic LAN comparator does not prove physical
-LAN behavior. The older combined-worker entry point still has its separate
-hosted lifecycle job. Neither synthetic result is physical registry or
-heartbeat evidence.
+no` and strict host-key verification. It reproduces the frozen v1.0.13
+network roles: the controller attaches to `controller_internal` and
+`controller_egress`, while the supervisor attaches only to `supervisor_egress`.
+Separate bounded relays bind only the controller and supervisor egress gateway
+addresses; each accepts only that inspected role's exact `/32` and forwards to
+the same loopback reverse listener. Credential-free probes verify their actual
+source IP, gateway, TLS identity, and HTTP denial. Redacted per-listener
+counters identify each role and record cross-role route attempts; they count an
+ACL denial only when an attempt reaches that listener. Same-egress sibling
+controls directly verify that each listener denies an untrusted peer. The
+isolated worker, another bridge, and a synthetic LAN-equivalent bridge have
+independent positive controls. The job checks fail-closed tunnel and
+per-listener loss/recovery before the synthetic lifecycle. The synthetic LAN
+comparator does not prove physical LAN behavior. The older combined-worker
+entry point still has its separate hosted lifecycle job. Neither synthetic
+result is physical registry or heartbeat evidence.
 
 The [private transport runbook](../fleet-conformance/PRIVATE-TRANSPORT-RUNBOOK.md)
 documents one separately approved Agentlab transport-only window. It does not

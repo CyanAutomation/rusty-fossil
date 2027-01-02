@@ -110,6 +110,72 @@ class GateTests(unittest.TestCase):
             "Labels": {combined.LABEL: "a" * 32}, "Containers": {},
         }, "a" * 32))
 
+    def test_shared_bridge_assumption_fails_for_the_frozen_compose_topology(self):
+        root = HERE.parents[1]
+        compose = (root / "deploy/compose/v1.0.13/compose.managed-fleet.yaml").read_text()
+        self.assertRegex(compose, r"(?m)^    networks: \[controller_internal, controller_egress\]$")
+        self.assertRegex(compose, r"(?m)^    networks: \[supervisor_egress\]$")
+
+        controller_internal = "rf-fixture_controller_internal"
+        controller_egress = "rf-fixture_controller_egress"
+        supervisor_egress = "rf-fixture_supervisor_egress"
+        controller_gateway = "172.30.0.1"
+        supervisor_gateway = "172.31.0.1"
+        controller = {
+            "HostConfig": {
+                "NetworkMode": controller_internal,
+                "ExtraHosts": ["soyuz-fixture.test:" + controller_gateway],
+                "PortBindings": {},
+            },
+            "NetworkSettings": {"Networks": {
+                controller_internal: {"IPAddress": "172.29.0.2"},
+                controller_egress: {
+                    "IPAMConfig": {"IPv4Address": "172.30.0.254"},
+                    "IPAddress": "172.30.0.254",
+                },
+            }},
+        }
+        supervisor = {
+            "HostConfig": {
+                "NetworkMode": supervisor_egress,
+                "ExtraHosts": ["soyuz-fixture.test:" + supervisor_gateway],
+                "PortBindings": {},
+            },
+            "NetworkSettings": {"Networks": {
+                supervisor_egress: {
+                    "IPAMConfig": {"IPv4Address": "172.31.0.254"},
+                    "IPAddress": "172.31.0.254",
+                },
+            }},
+        }
+        self.assertTrue(combined.trusted_service_network_matches(
+            controller, (controller_internal, controller_egress), controller_gateway))
+        self.assertTrue(combined.trusted_service_network_matches(
+            supervisor, (supervisor_egress,), supervisor_gateway))
+        self.assertEqual(combined.private_service_reserved_address(
+            controller, controller_egress, ipaddress.ip_network("172.30.0.0/24"),
+            controller_gateway, "controller",
+            expected_networks=(controller_internal, controller_egress)), "172.30.0.254")
+        self.assertEqual(combined.private_service_address(
+            supervisor, supervisor_egress, ipaddress.ip_network("172.31.0.0/24"),
+            supervisor_gateway, "supervisor", expected_networks=(supervisor_egress,)),
+            "172.31.0.254")
+
+        old_shared_bridge = {
+            "HostConfig": {
+                "NetworkMode": "rf-fixture_shared_internal",
+                "ExtraHosts": ["soyuz-fixture.test:172.28.0.1"],
+                "PortBindings": {},
+            },
+            "NetworkSettings": {"Networks": {
+                "rf-fixture_shared_internal": {"IPAddress": "172.28.0.254"},
+            }},
+        }
+        self.assertFalse(combined.trusted_service_network_matches(
+            old_shared_bridge, (controller_internal, controller_egress), controller_gateway))
+        self.assertFalse(combined.trusted_service_network_matches(
+            old_shared_bridge, (supervisor_egress,), supervisor_gateway))
+
     def test_controller_has_no_host_published_ports(self):
         item = {
             "HostConfig": {"PortBindings": {"8080/tcp": None}},
@@ -296,10 +362,15 @@ class GateTests(unittest.TestCase):
         self.assertIn('PRIVATE_SIDECAR_PORT = 18443', harness)
         self.assertIn('"sidecar_entrypoint": "src/rf-private-combined-fixture.ts"', harness)
         self.assertIn('"sidecar_listener": "127.0.0.1:18443"', harness)
-        self.assertIn('"controller_relay_bind": "isolated_bridge_gateway:18443"', harness)
-        self.assertIn('"private_network_internal": True', harness)
+        self.assertIn('"controller_relay_bind": (self.gateway + ":18443" if self.private_transport', harness)
+        self.assertIn('"private_network_internal": not self.private_transport', harness)
         self.assertIn('"registry_remote_assignment_counts": readback_counts', harness)
         self.assertIn('"controller_restarted": True', harness)
+        main = harness[harness.index("def main():"):]
+        self.assertLess(main.index("fixture.create_services()"),
+                        main.index("fixture.private_transport_tls_controls()"))
+        self.assertLess(main.index("fixture.private_transport_tls_controls()"),
+                        main.index("fixture.private_transport_tls_probes()"))
 
     def test_private_sidecar_lifecycle_uses_the_bounded_reverse_ssh_transport(self):
         workflow = (HERE.parents[1] / ".github/workflows/managed-fleet-combined.yml").read_text()
@@ -315,17 +386,17 @@ class GateTests(unittest.TestCase):
         self.assertIn('sshd_binary = shutil.which("sshd")', harness)
         self.assertIn('[sshd_binary, "-D", "-e", "-f", str(config)]', harness)
         self.assertIn('"-oStrictHostKeyChecking=yes"', harness)
-        self.assertIn("restrict_peers", harness)
+        self.assertIn("one_inspected_exact_role_/32_per_egress_listener", harness)
+        self.assertIn("def create_private_transport_topology", harness)
+        self.assertIn('self.controller_internal_network', harness)
+        self.assertIn('self.supervisor_egress_network', harness)
+        self.assertIn('address + "/32"', harness)
         self.assertIn('args.extend(["--ip", ipv4_address])', harness)
-        self.assertIn('network_args.extend(["--subnet", str(transport_subnet)', harness)
-        self.assertIn('self.controller_address + "/32", self.supervisor_address + "/32"', harness)
-        self.assertIn('self.controller_address: "controller"', harness)
-        self.assertIn('self.supervisor_address: "supervisor"', harness)
-        self.assertIn('"exact_controller_and_supervisor_ips"', harness)
         self.assertIn('private_service_addresses(', harness)
-        self.assertIn('role_counts[role]["established"] > 0', harness)
+        self.assertIn('"local_ip_reported_by_curl": self.trusted_service_addresses[role]', harness)
+        self.assertIn('"peer_cross_role_attempts": cross_role', harness)
         self.assertIn('role + " address changed after controller restart"', harness)
-        self.assertIn('"same_bridge_sibling"', harness)
+        self.assertIn('"same_egress_siblings": same_egress', harness)
         self.assertIn('"synthetic_lan_equivalent"', harness)
         self.assertIn("start_network_sentinel", harness)
         self.assertIn("max_runtime_seconds=900", harness)
@@ -348,6 +419,19 @@ class GateTests(unittest.TestCase):
                 ipaddress.ip_network("10.0.0.0/8"),
                 ipaddress.ip_network("172.16.0.0/12"),
             ])
+
+    def test_transport_subnet_selection_includes_sequence_reservations(self):
+        reserved = ipaddress.ip_network("10.240.17.0/24")
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        route_inventory = subprocess.CompletedProcess(
+            [], 0, "default via 172.20.0.1 dev eth0\n", "")
+        with patch.object(combined, "command", return_value=route_inventory), \
+                patch.object(combined, "docker", return_value=""), \
+                patch.object(combined, "unused_private_transport_subnet",
+                             wraps=combined.unused_private_transport_subnet) as choose:
+            selected = fixture.select_transport_subnet((reserved,))
+        self.assertFalse(selected.overlaps(reserved))
+        self.assertIn(reserved, choose.call_args.args[0])
 
     def test_docker_network_subnet_inventory_accepts_builtin_null_ipam(self):
         self.assertEqual(combined.docker_network_subnets({"IPAM": {"Config": None}}), ())
@@ -374,51 +458,98 @@ class GateTests(unittest.TestCase):
         self.assertIn("--network", argv)
         self.assertIn("isolated-worker", argv)
 
+    def test_network_sentinel_returns_its_inspected_ip_for_positive_probe(self):
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.project = "rf-transport-test"
+        fixture.id = "test-instance"
+        fixture.transport_probe_binary = Path("/tmp/private-transport-probe")
+        fixture.env = {}
+        network = "isolated-worker"
+        address = "172.28.0.12"
+        events = []
+
+        def fake_docker(*args, **kwargs):
+            events.append(args)
+            if args[:2] == ("container", "inspect"):
+                item = {
+                    "Config": {"Labels": {combined.LABEL: fixture.id},
+                               "User": "65532:65532"},
+                    "HostConfig": {"NetworkMode": network, "Privileged": False,
+                                   "CapDrop": ["ALL"], "PortBindings": {}},
+                    "NetworkSettings": {"Ports": None, "Networks": {
+                        network: {"IPAddress": address},
+                    }},
+                }
+                return json.dumps([item])
+            if args[0] == "logs":
+                return f"sentinel-ready {address}:18765\n"
+            return ""
+
+        with patch.object(combined, "docker", side_effect=fake_docker):
+            name, host, port = fixture.start_network_sentinel(network, "rf-sentinel")
+        self.assertEqual(host, address)
+        self.assertEqual(port, 18765)
+        self.assertEqual(events[0][0], "run")
+        self.assertEqual(events[1][:2], ("container", "inspect"))
+        self.assertEqual(events[2][0], "logs")
+        self.assertEqual(name, events[1][2])
+
+    def test_isolated_worker_sentinel_stays_alive_through_its_comparator(self):
+        harness = (HERE / "run_combined.py").read_text()
+        comparator = harness[harness.index("def verify_private_transport_comparators"):
+                             harness.index("def private_transport_tls_controls")]
+        self.assertLess(comparator.index("for label, network, positive_host, positive_port"),
+                        comparator.index("self.stop_network_sentinel(sentinel_name)"))
+
     def test_credential_free_tls_probe_is_strict_and_expects_authenticated_route_denial(self):
-        script = combined.credential_free_tls_probe_script("172.28.0.1")
+        script = combined.credential_free_tls_probe_script("172.28.0.1", "172.28.0.254")
         self.assertIn("--cacert /run/fixture-ca.pem", script)
         self.assertIn("--pinnedpubkey /run/fixture-server-pubkey.pem", script)
         self.assertIn("--resolve soyuz-fixture.test:18443:172.28.0.1", script)
-        self.assertIn("%{http_code} %{ssl_verify_result} %{remote_ip}", script)
-        self.assertIn("403 0 172.28.0.1", script)
+        self.assertIn("%{http_code} %{ssl_verify_result} %{remote_ip} %{local_ip}", script)
+        self.assertIn("403 0 172.28.0.1 172.28.0.254", script)
         self.assertIn("/health", script)
         for forbidden in ("--insecure", "RF_FIXTURE_CONTROL", "x-rf-fixture-control",
                           "auth-token", "Authorization:"):
             self.assertNotIn(forbidden, script)
         for mode, expected in (
-            ("wrong-ca", "60 172.28.0.1"),
-            ("wrong-hostname", "60 172.28.0.1"),
-            ("wrong-spki", "90 172.28.0.1"),
-            ("wrong-token", "403 0 172.28.0.1"),
-            ("unsigned-heartbeat", "401 0 172.28.0.1"),
+            ("wrong-ca", "60 172.28.0.1 172.28.0.254"),
+            ("wrong-hostname", "60 172.28.0.1 172.28.0.254"),
+            ("wrong-spki", "90 172.28.0.1 172.28.0.254"),
+            ("wrong-token", "403 0 172.28.0.1 172.28.0.254"),
+            ("unsigned-heartbeat", "401 0 172.28.0.1 172.28.0.254"),
         ):
             with self.subTest(mode=mode):
-                control = combined.credential_free_tls_probe_script("172.28.0.1", mode)
+                control = combined.credential_free_tls_probe_script(
+                    "172.28.0.1", "172.28.0.254", mode)
                 self.assertIn(expected, control)
                 self.assertNotIn("--insecure", control)
                 self.assertNotIn("RF_FIXTURE_CONTROL", control)
                 self.assertNotIn("auth-token", control)
         with self.assertRaises(combined.GateError):
-            combined.credential_free_tls_probe_script("0.0.0.0")
+            combined.credential_free_tls_probe_script("0.0.0.0", "172.28.0.254")
 
     def test_tls_denial_shell_fails_closed_for_real_generated_script(self):
         with tempfile.TemporaryDirectory() as directory:
             binary_dir = Path(directory)
             (binary_dir / "curl").write_text(
-                "#!/bin/sh\nprintf '%s %s' \"$FAKE_CURL_EXIT_CODE\" \"$FAKE_CURL_REMOTE_IP\"\n"
+                "#!/bin/sh\nprintf '%s %s %s' \"$FAKE_CURL_EXIT_CODE\" "
+                "\"$FAKE_CURL_REMOTE_IP\" \"$FAKE_CURL_LOCAL_IP\"\n"
                 "exit \"$FAKE_CURL_EXIT_CODE\"\n")
             (binary_dir / "curl").chmod(0o755)
             (binary_dir / "id").write_text("#!/bin/sh\nprintf '65532\\n'\n")
             (binary_dir / "id").chmod(0o755)
             for mode, expected_code in (("wrong-ca", 60), ("wrong-hostname", 60),
                                         ("wrong-spki", 90)):
-                script = combined.credential_free_tls_probe_script("172.28.0.1", mode)
+                script = combined.credential_free_tls_probe_script(
+                    "172.28.0.1", "172.28.0.254", mode)
                 for code in (0, 7, 28, 60):
                     with self.subTest(mode=mode, curl_code=code, peer="incorrect"):
                         result = subprocess.run(
                             ["/bin/sh", "-c", script], text=True, capture_output=True,
                             env=dict(os.environ, PATH=directory, FAKE_CURL_EXIT_CODE=str(code),
-                                     FAKE_CURL_REMOTE_IP="172.28.0.99"), check=False)
+                                     FAKE_CURL_REMOTE_IP="172.28.0.99",
+                                     FAKE_CURL_LOCAL_IP="172.28.0.254"), check=False)
                         self.assertNotEqual(result.returncode, 0)
                         self.assertNotIn("credential_free_wrong_", result.stdout)
                 with self.subTest(mode=mode, curl_code=expected_code, peer="exact"):
@@ -426,7 +557,8 @@ class GateTests(unittest.TestCase):
                         ["/bin/sh", "-c", script], text=True, capture_output=True,
                         env=dict(os.environ, PATH=directory,
                                  FAKE_CURL_EXIT_CODE=str(expected_code),
-                                 FAKE_CURL_REMOTE_IP="172.28.0.1"), check=False)
+                                 FAKE_CURL_REMOTE_IP="172.28.0.1",
+                                 FAKE_CURL_LOCAL_IP="172.28.0.254"), check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("credential_free_wrong_", result.stdout)
 
@@ -492,13 +624,17 @@ class GateTests(unittest.TestCase):
             self.assertIn("-oIdentityAgent=none", key_command)
             self.assertIn(str(identity), key_command)
 
-    def test_credential_free_probe_runs_with_shared_exact_peer_network_and_no_environment_token(self):
+    def test_credential_free_probe_runs_in_exact_role_namespace_without_environment_token(self):
         fixture = combined.Fixture.__new__(combined.Fixture)
         fixture.private_transport = True
-        fixture.sidecar_relay = object()
+        fixture.sidecar_relays = {"controller": object()}
         fixture.project = "rf-transport-test"
         fixture.id = "synthetic-instance"
         fixture.gateway = "172.28.0.1"
+        fixture.supervisor_gateway = "172.29.0.1"
+        fixture.trusted_service_addresses = {
+            "controller": "172.28.0.254", "supervisor": "172.29.0.254",
+        }
         fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
         fixture.fixture_server_pubkey = Path(__file__).resolve()
         fixture.fixture_wrong_server_pubkey = HERE / "run_combined.py"
@@ -528,10 +664,14 @@ class GateTests(unittest.TestCase):
     def test_wrong_spki_probe_mounts_only_the_unmatched_public_key(self):
         fixture = combined.Fixture.__new__(combined.Fixture)
         fixture.private_transport = True
-        fixture.sidecar_relay = object()
+        fixture.sidecar_relays = {"controller": object()}
         fixture.project = "rf-transport-test"
         fixture.id = "synthetic-instance"
         fixture.gateway = "172.28.0.1"
+        fixture.supervisor_gateway = "172.29.0.1"
+        fixture.trusted_service_addresses = {
+            "controller": "172.28.0.254", "supervisor": "172.29.0.254",
+        }
         fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
         fixture.fixture_server_pubkey = Path(__file__).resolve()
         fixture.fixture_wrong_server_pubkey = HERE / "run_combined.py"
@@ -550,10 +690,14 @@ class GateTests(unittest.TestCase):
     def test_credential_free_probe_fails_if_owned_container_cleanup_is_unverified(self):
         fixture = combined.Fixture.__new__(combined.Fixture)
         fixture.private_transport = True
-        fixture.sidecar_relay = object()
+        fixture.sidecar_relays = {"controller": object()}
         fixture.project = "rf-transport-test"
         fixture.id = "synthetic-instance"
         fixture.gateway = "172.28.0.1"
+        fixture.supervisor_gateway = "172.29.0.1"
+        fixture.trusted_service_addresses = {
+            "controller": "172.28.0.254", "supervisor": "172.29.0.254",
+        }
         fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
         fixture.fixture_server_pubkey = Path(__file__).resolve()
         fixture.fixture_wrong_server_pubkey = Path(__file__).resolve()
@@ -566,13 +710,13 @@ class GateTests(unittest.TestCase):
 
     def test_credential_free_probe_requires_both_redacted_peer_role_counts(self):
         class RelayCounts:
-            def __init__(self):
+            def __init__(self, role):
                 self.values = {
                     "upstream_failures": 0,
                     "trusted_peer_roles": {
                         role: {"accepted": 0, "established": 0, "upstream_failures": 0}
-                        for role in ("controller", "supervisor")
                     },
+                    "denied": 0,
                 }
 
             def snapshot(self):
@@ -581,12 +725,24 @@ class GateTests(unittest.TestCase):
         fixture = combined.Fixture.__new__(combined.Fixture)
         fixture.private_transport = True
         fixture.fixture_server_fingerprint = "ab" * 32
-        fixture.sidecar_relay = RelayCounts()
+        fixture.sidecar_relays = {
+            "controller": RelayCounts("controller"),
+            "supervisor": RelayCounts("supervisor"),
+        }
+        fixture.trusted_service_addresses = {
+            "controller": "172.28.0.254", "supervisor": "172.29.0.254",
+        }
+        fixture.gateway = "172.28.0.1"
+        fixture.supervisor_gateway = "172.29.0.1"
+        fixture.soyuz_network = "controller_egress"
+        fixture.supervisor_egress_network = "supervisor_egress"
+        fixture.project = "rf-transport-test"
+        fixture.run_transport_probe = lambda *_args: "unreachable"
         fixture.evidence = {"private_transport": {}}
         fixture.api = lambda path: {"schemaVersion": 1, "fixture": "private-combined"}
 
         def probe(role, mode):
-            counts = fixture.sidecar_relay.values["trusted_peer_roles"][role]
+            counts = fixture.sidecar_relays[role].values["trusted_peer_roles"][role]
             counts["accepted"] += 1
             counts["established"] += 1
             if mode == "positive":
@@ -615,25 +771,35 @@ class GateTests(unittest.TestCase):
                                 and item["upstream_failures"] == 0
                                 for item in outcomes.values()))
 
-    def test_private_transport_runbook_has_password_and_credential_free_stages(self):
+    def test_private_transport_runbook_has_separate_roles_and_physical_clock_guards(self):
         runbook = (HERE.parents[1] / "qualification/fleet-conformance/PRIVATE-TRANSPORT-RUNBOOK.md").read_text()
         for expected in (
             "password-authentication path",
             "normal, non-echoed SSH password prompt",
             "operator_authentication_needed",
             "--pinnedpubkey",
-            "HTTP 403",
+            "TLS `403`",
             "8.24.0",
             "synthetic LAN-equivalent",
-            "Same-bridge sibling",
+            "Same-egress siblings",
             "Isolated worker-shaped comparator",
             "record `ABSENT`",
             "Absence is not a failed prerequisite",
             "does not establish actual runtime worker-network qualification",
             "Physical LAN",
             "Tunnel and relay loss controls",
-            "denied=1",
+            "counter increase of exactly one",
             "Do not claim full physical qualification",
+            "controller_internal",
+            "controller_egress",
+            "supervisor_egress",
+            "cross_egress_unroutable_after_role_positive",
+            "date -u '+%Y-%m-%dT%H:%M:%SZ %s'",
+            "sntp -d <configured-server>",
+            "more than five seconds",
+            "`127.0.0.1:18443`",
+            "not on loopback",
+            "openssl x509 -checkend 1200",
         ):
             self.assertIn(expected, runbook)
 

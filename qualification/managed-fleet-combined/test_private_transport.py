@@ -259,6 +259,64 @@ class PrivateTransportTests(unittest.TestCase):
                 origin.shutdown()
                 thread.join(timeout=2)
 
+    def test_separate_egress_relays_allow_only_their_role_and_deny_cross_role_peers(self):
+        with ThreadedTCPServer(("127.0.0.1", 0), EchoHandler) as origin:
+            thread = threading.Thread(target=origin.serve_forever, daemon=True)
+            thread.start()
+            controller = transport.PeerRestrictedRelay(
+                "127.0.0.1", 0, "127.0.0.1", origin.server_address[1],
+                allowed_peers=("127.0.0.10/32",),
+                peer_roles={"127.0.0.10": "controller"}, max_connections=8,
+            )
+            supervisor = transport.PeerRestrictedRelay(
+                "127.0.0.2", 0, "127.0.0.1", origin.server_address[1],
+                allowed_peers=("127.0.0.11/32",),
+                peer_roles={"127.0.0.11": "supervisor"}, max_connections=8,
+            )
+
+            def exchange(source, relay, payload):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+                    client.settimeout(2)
+                    client.bind((source, 0))
+                    client.connect((relay.bind_address, relay.port))
+                    client.sendall(payload)
+                    try:
+                        return client.recv(64)
+                    except OSError:
+                        return b""
+
+            try:
+                self.assertEqual(exchange("127.0.0.10", controller, b"controller"),
+                                 b"controller")
+                self.assertEqual(exchange("127.0.0.11", supervisor, b"supervisor"),
+                                 b"supervisor")
+                self.assertEqual(exchange("127.0.0.10", supervisor, b"wrong-role"), b"")
+                self.assertEqual(exchange("127.0.0.11", controller, b"wrong-role"), b"")
+                self.assertEqual(exchange("127.0.0.12", controller, b"sibling"), b"")
+                self.assertEqual(exchange("127.0.0.12", supervisor, b"sibling"), b"")
+
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    left = controller.snapshot()
+                    right = supervisor.snapshot()
+                    if (left["trusted_peer_roles"]["controller"]["established"] == 1
+                            and right["trusted_peer_roles"]["supervisor"]["established"] == 1):
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(controller.snapshot()["denied"], 2)
+                self.assertEqual(supervisor.snapshot()["denied"], 2)
+                self.assertEqual(controller.snapshot()["trusted_peer_roles"], {
+                    "controller": {"accepted": 1, "established": 1, "upstream_failures": 0},
+                })
+                self.assertEqual(supervisor.snapshot()["trusted_peer_roles"], {
+                    "supervisor": {"accepted": 1, "established": 1, "upstream_failures": 0},
+                })
+            finally:
+                controller.close()
+                supervisor.close()
+                origin.shutdown()
+                thread.join(timeout=2)
+
     def test_relay_peer_roles_require_one_exact_address_per_allowed_peer(self):
         relay = transport.PeerRestrictedRelay(
             "127.0.0.1", 0, "127.0.0.1", 1,

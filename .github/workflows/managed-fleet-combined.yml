@@ -68,8 +68,12 @@ jobs:
       - name: Test offline gate and private sidecar contracts
         run: |
           set -euo pipefail
-          python3 -B -m unittest discover -s qualification/managed-fleet-combined -p 'test_*.py' -v
-          node --test qualification/fleet-conformance/private-combined-route.test.mjs
+          mkdir -p "$RUNNER_TEMP/private-sidecar-evidence"
+          git rev-parse HEAD > "$RUNNER_TEMP/private-sidecar-evidence/qualification-source.sha"
+          python3 -B -m unittest discover -s qualification/managed-fleet-combined -p 'test_*.py' -v 2>&1 \
+            | tee "$RUNNER_TEMP/private-sidecar-evidence/python-qualification-tests.log"
+          node --test qualification/fleet-conformance/private-combined-route.test.mjs 2>&1 \
+            | tee "$RUNNER_TEMP/private-sidecar-evidence/worker-route-tests.log"
       - name: Prestage the digest-pinned native ARM64 curl probe
         run: |
           set -euo pipefail
