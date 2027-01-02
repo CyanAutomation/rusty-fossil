@@ -420,6 +420,19 @@ class GateTests(unittest.TestCase):
                 ipaddress.ip_network("172.16.0.0/12"),
             ])
 
+    def test_transport_subnet_selection_includes_sequence_reservations(self):
+        reserved = ipaddress.ip_network("10.240.17.0/24")
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        route_inventory = subprocess.CompletedProcess(
+            [], 0, "default via 172.20.0.1 dev eth0\n", "")
+        with patch.object(combined, "command", return_value=route_inventory), \
+                patch.object(combined, "docker", return_value=""), \
+                patch.object(combined, "unused_private_transport_subnet",
+                             wraps=combined.unused_private_transport_subnet) as choose:
+            selected = fixture.select_transport_subnet((reserved,))
+        self.assertFalse(selected.overlaps(reserved))
+        self.assertIn(reserved, choose.call_args.args[0])
+
     def test_docker_network_subnet_inventory_accepts_builtin_null_ipam(self):
         self.assertEqual(combined.docker_network_subnets({"IPAM": {"Config": None}}), ())
         self.assertEqual(

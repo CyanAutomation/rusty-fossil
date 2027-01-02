@@ -820,6 +820,8 @@ class Fixture:
         self.fixture_networks_owned = []
         self.fixture_network_profiles = {}
         self.controller_internal_network = None
+        self.controller_internal_subnet = None
+        self.controller_internal_gateway = None
         self.supervisor_egress_network = None
         self.soyuz_subnet = None
         self.supervisor_subnet = None
@@ -948,7 +950,7 @@ class Fixture:
         self.evidence["runtime_image_id"] = self.runtime_image_id
         self.evidence["worker_image_id"] = self.worker_image_id
 
-    def select_transport_subnet(self):
+    def select_transport_subnet(self, reserved_subnets=()):
         """Choose an explicit run-owned /24 outside active host and Docker routes."""
         routes = command(["ip", "-o", "-4", "route", "show"]).stdout.splitlines()
         occupied = []
@@ -964,6 +966,7 @@ class Fixture:
         for name in existing:
             item = json.loads(docker("network", "inspect", name))[0]
             occupied.extend(docker_network_subnets(item))
+        occupied.extend(reserved_subnets)
         return unused_private_transport_subnet(occupied)
 
     def create_fixture_bridge_network(self, name, *, internal, selected_subnet=None):
@@ -1005,15 +1008,25 @@ class Fixture:
         self.controller_internal_network = self.project + "_controller_internal"
         self.soyuz_network = self.project + "_controller_egress"
         self.supervisor_egress_network = self.project + "_supervisor_egress"
-        controller_internal_subnet = self.select_transport_subnet()
-        self.create_fixture_bridge_network(
-            self.controller_internal_network, internal=True,
-            selected_subnet=controller_internal_subnet)
-        self.soyuz_subnet, self.gateway = self.create_fixture_bridge_network(
-            self.soyuz_network, internal=False, selected_subnet=self.select_transport_subnet())
-        self.supervisor_subnet, self.supervisor_gateway = self.create_fixture_bridge_network(
-            self.supervisor_egress_network, internal=False,
-            selected_subnet=self.select_transport_subnet())
+        reserved_subnets = []
+        topology_networks = (
+            (self.controller_internal_network, True),
+            (self.soyuz_network, False),
+            (self.supervisor_egress_network, False),
+        )
+        topology = {}
+        for name, internal in topology_networks:
+            selected = self.select_transport_subnet(reserved_subnets)
+            subnet, gateway = self.create_fixture_bridge_network(
+                name, internal=internal, selected_subnet=selected)
+            require(all(not subnet.overlaps(existing) for existing in reserved_subnets),
+                    "run-owned fixture bridge overlaps a previously reserved subnet")
+            reserved_subnets.append(subnet)
+            topology[name] = (subnet, gateway)
+        self.controller_internal_subnet, self.controller_internal_gateway = \
+            topology[self.controller_internal_network]
+        self.soyuz_subnet, self.gateway = topology[self.soyuz_network]
+        self.supervisor_subnet, self.supervisor_gateway = topology[self.supervisor_egress_network]
         controller = private_service_addresses(
             self.soyuz_subnet, self.gateway, ("controller",))
         supervisor = private_service_addresses(
