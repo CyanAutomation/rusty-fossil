@@ -6,17 +6,18 @@ This runbook describes one separately approved, **transport-only** Agentlab wind
 
 Keep the stages separate:
 
-1. **Hosted synthetic qualification:** native ARM64 CI exercises the signed fixture lifecycle, exact controller and supervisor peer ACLs, credential-free TLS outcomes, synthetic same-bridge, isolated-worker, other-bridge and LAN-equivalent comparators, transport loss/recovery, and scoped cleanup.
+1. **Hosted synthetic qualification:** native ARM64 CI exercises the frozen controller and supervisor network roles, separate exact-peer egress listeners, credential-free TLS outcomes, same-egress siblings, isolated-worker, other-bridge and synthetic LAN-equivalent comparators, transport loss/recovery, and scoped cleanup.
 2. **Physical transport-only window:** after separate approval, test only the already-running fixture and disposable probes. Do not start or activate the controller, supervisor, or any worker. The original `8443` fixture, six retained volumes, paused controller state, disabled supervisor state, expired enrollment, zero capacity, and zero assignments remain unchanged.
 3. **Any worker or lifecycle activity:** outside this runbook and requires separate authorization.
 
 Before the physical window:
 
-- Confirm `127.0.0.1:18443` and `127.0.0.1:8443` are the expected fixture processes. Confirm `lab_arm_1` is still `pending_expired`, capacity is `0`, assignments are `0`, and the controller/supervisor remain in their observed nonactive state.
-- Stop if the `18443` scoped CA or leaf does not match the exact identity recorded by approved read-only preflight, or if either has expired. The `18443` CA and leaf expire **2027-01-02 18:46:39 UTC**. The original `8443` leaf expires **2027-01-02 19:11:37 UTC**. Do not renew automatically.
+- Read-only clock validation is required on both the Mac and Agentlab. On macOS record `date -u '+%Y-%m-%dT%H:%M:%SZ %s'`, `systemsetup -getusingnetworktime`, and `systemsetup -getnetworktimeserver`; query that configured source with `sntp -d <configured-server>`. On Agentlab record the same UTC/epoch output plus `timedatectl show -p NTPSynchronized -p NTP -p TimeUSec -p Timezone` and, if chrony is the active source, `chronyc tracking` and `chronyc sources -v`. Capture the raw outputs without setting time or changing a service. The earlier host session said `19:16 UTC` while Mac and Pi observations were near `17:55 UTC`, and the user message arrived at `18:00 UTC`; that discrepancy is unproven. Do not infer which clock was right. Stop if either source is not synchronized, the active time source cannot be identified, or simultaneous UTC/epoch observations differ by more than five seconds. Recheck UTC/epoch after the window; never change either clock as part of this runbook.
+- Inspect listeners read-only on the Mac and record the exact bound addresses and owning processes. The `18443` sidecar must be `127.0.0.1:18443`. The historical `8443` fixture is served on the Mac LAN address recorded by preflight, not on loopback; use the actual interface address from `lsof -nP -iTCP:8443 -sTCP:LISTEN` or `ss -ltnp`, and do not substitute `127.0.0.1:8443`. Confirm `lab_arm_1` is still `pending_expired`, capacity is `0`, assignments are `0`, and the controller/supervisor remain in their observed nonactive state.
+- Fetch the leaf actually served on each recorded listener and compare its fingerprint, SPKI, hostname, serial, and `notAfter`, plus the configured CA file's fingerprint and `notAfter`, with approved read-only preflight evidence. The prior recorded `18443` CA and leaf expiry is **2027-01-02 18:46:39 UTC**; the historical `8443` leaf expiry is **2027-01-02 19:11:37 UTC** and its CA expiry is **2027-01-07 UTC**. These are records to verify, not proof of current validity. Require the live leaf and its configured CA file to pass `openssl x509 -checkend 1200` so they remain valid for the full 900-second bounded transport window plus five minutes. If not, stop. Certificate renewal needs a separate scoped plan and approval identifying the exact CA/leaf, hostname, listener, file paths, ownership, permissions, restart, and post-renewal verification. Do not renew automatically.
 - Verify the public leaf SHA-256 fingerprint and SPKI public key against the approved preflight evidence. Use the public leaf only; never copy a private key into a probe.
 - Recheck effective sshd policy: `GatewayPorts no`, `AllowTcpForwarding yes`, `DisableForwarding no`, and `PermitListen` permits only the selected exact loopback port. Do not change sshd config, firewall, routes, bridge settings, Docker daemon settings, or services.
-- Verify `18443` and `18444` are unused for these transport listeners. Identify the exact controller bridge, gateway, subnet, and the distinct reserved IPv4 addresses for the already-existing controller and supervisor. Their container network namespaces must already be available in the observed nonactive state. If either namespace is stopped or absent, stop; do not start a service to create a source.
+- Verify `18443` and `18444` are unused for these transport listeners. Inspect the frozen compose topology read-only: the controller must attach to `controller_internal` and `controller_egress`; the supervisor must attach only to `supervisor_egress`. Record each egress network's exact gateway and subnet, plus the distinct reserved controller and supervisor IPv4 addresses from Docker inspect. The controller relay binds only the `controller_egress` gateway; the supervisor relay binds only the `supervisor_egress` gateway. `controller_internal` is not a relay path. Their container network namespaces must already be available in the observed nonactive state. If either namespace is stopped or absent, stop; do not start a service to create a source. Do not change the signed compose topology.
 - Independently verify the Agentlab host key and place the verified host-key line in a dedicated known-hosts file. A matching host key does not authorize a login identity. An operator password prompt is supported; never collect or pass the password through automation.
 - Confirm the qualified digest-pinned probe image is already present. If it is absent, image pre-staging needs separate approval before this window. Do not pull during the test. The preflight/helper needs the already available Docker CLI and Python; comparator sentinels use the reviewed `private_transport_probe.rs` source with an existing `rustc`, or the window stops if those tools are unavailable.
 - Inspect the runtime worker network read-only; record `ABSENT` when it is not present, otherwise record its exact ID/profile. The approved baseline found it absent. Absence is not a failed prerequisite and must not trigger starting any runtime service. Do not use a present runtime worker network as a comparator or attach a probe to it. The isolated worker-shaped comparator is a new, separately approved, test-owned network with an independent sentinel and the exact profile below. If that test-owned profile cannot be created and inspected without changing global settings, stop.
@@ -78,20 +79,29 @@ The TCP-only network comparators use the existing Rusty Fossil runtime image wit
 
 2. Start the foreground SSH helper using one of the authentication paths above. On Agentlab, verify the reverse listener is exactly `127.0.0.1:18444` with `ss -ltn`; stop if it is wildcard-bound or has a different address.
 
-3. Record the exact controller and supervisor IPv4 addresses from Docker inspect, plus their container IDs. Confirm each is reserved in IPAM, attached only to the exact internal controller bridge, and matches the approved preflight record. Do not allow the whole bridge subnet. Start the relay on the exact gateway with only those two `/32`s:
+3. Reconfirm both stopped or running role containers' exact network attachments and egress IPs from Docker inspect. The controller source is its `controller_egress` `/32`; the supervisor source is its `supervisor_egress` `/32`. Match both to IPAM and the approved preflight record. Start two relay processes in separate terminals. Each listener binds only its own egress gateway and admits only that inspected role `/32`; both forward to the same Agentlab loopback reverse listener:
 
    ```sh
    python3 <window-temp>/private_reverse_transport.py \
-     --bind-address <controller-bridge-gateway> --bind-port 18443 \
+     --bind-address <controller-egress-gateway> --bind-port 18443 \
      --target-port 18444 \
-     --allow-peer <controller-ip>/32 --allow-peer <supervisor-ip>/32 \
-     --peer-role <controller-ip>=controller --peer-role <supervisor-ip>=supervisor \
+     --allow-peer <controller-egress-controller-ip>/32 \
+     --peer-role <controller-egress-controller-ip>=controller \
      --max-seconds 900 --max-connections 4096 --max-active 16 --idle-seconds 30
    ```
 
-   Verify the relay listener is exactly `<controller-bridge-gateway>:18443`; there is no published port. The relay forwards only to `127.0.0.1:18444`. Keep its final redacted summary for the window record; do not log peer payloads, host secrets, or tokens.
+   ```sh
+   python3 <window-temp>/private_reverse_transport.py \
+     --bind-address <supervisor-egress-gateway> --bind-port 18443 \
+     --target-port 18444 \
+     --allow-peer <supervisor-egress-supervisor-ip>/32 \
+     --peer-role <supervisor-egress-supervisor-ip>=supervisor \
+     --max-seconds 900 --max-connections 4096 --max-active 16 --idle-seconds 30
+   ```
 
-4. Run tokenless probes one at a time in the existing controller and supervisor network namespaces (`--network container:<verified-container-id>`). Each probe uses `--pull=never`, the pinned image, the scoped CA, and public leaf SPKI only. No token is in its environment, mounts, command line, output, or logs. The positive `/health` response must be HTTP 403, TLS result `0`, and the exact gateway address. The Mac authenticated health check from step 1 must still identify `private-combined`. The relay’s final summary must show positive accepted/established counts for both roles and zero upstream failures.
+   Verify the only listeners on port `18443` are exactly `<controller-egress-gateway>:18443` and `<supervisor-egress-gateway>:18443`; the Mac sidecar remains loopback-only at `127.0.0.1:18443`, and the reverse listener remains exactly `127.0.0.1:18444`. There is no wildcard or published port. Neither relay binds `controller_internal`, a LAN address, or a subnet. Keep each final redacted summary for the window record; do not log peer payloads, host secrets, or tokens.
+
+4. Run tokenless probes one at a time in the existing controller and supervisor network namespaces (`--network container:<verified-container-id>`). The controller probe uses the `controller_egress` gateway and source IP; the supervisor probe uses the `supervisor_egress` gateway and source IP. Each probe uses `--pull=never`, the pinned image, the scoped CA, and public leaf SPKI only. No token is in its environment, mounts, command line, output, or logs. Require curl to report HTTP `403`, TLS result `0`, `remote_ip` equal to that role's egress gateway, and `local_ip` equal to that role's inspected `/32`. This verifies the actual source and route selection. The Mac authenticated health check from step 1 must still identify `private-combined`. Each relay summary must attribute accepted and established traffic only to its own role and show zero upstream failures.
 
    The positive probe command shape (run from Agentlab using the verified controller or supervisor container ID) is:
 
@@ -103,22 +113,24 @@ The TCP-only network comparators use the existing Rusty Fossil runtime image wit
      --entrypoint /bin/sh \
      quay.io/curl/curl@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c \
      -c 'curl --noproxy "*" --silent --show-error --max-time 8 --output /dev/null \
-       --write-out "%{http_code} %{ssl_verify_result} %{remote_ip}" \
-       --resolve soyuz-fixture.test:18443:<controller-bridge-gateway> \
+       --write-out "%{http_code} %{ssl_verify_result} %{remote_ip} %{local_ip}" \
+       --resolve soyuz-fixture.test:18443:<role-egress-gateway> \
        --cacert /run/fixture-ca.pem --pinnedpubkey /run/fixture-server-pubkey.pem \
        https://soyuz-fixture.test:18443/health'
    ```
 
-5. From each trusted-role probe, verify the denial controls at the intended layer. Keep the source address exact in curl’s output and fail if any expectation differs:
+5. From each trusted-role probe, verify the denial controls at the intended layer. Keep both source and destination addresses exact in curl output and fail if any expectation differs:
 
-   - Scoped CA, correct hostname, correct public SPKI: `/health` returns `403 0 <gateway>` without a token.
-   - Unrelated system CA, correct hostname: curl exit code `60` and `remote_ip=<gateway>`.
-   - Scoped CA and correct SPKI, `wrong-fixture.test`: curl exit code `60` and `remote_ip=<gateway>`.
-   - Scoped CA and correct hostname, unrelated public SPKI: curl exit code `90` and `remote_ip=<gateway>`.
-   - Deliberately wrong all-zero token on the protected status route: `403 0 <gateway>`.
-   - Unsigned heartbeat without signature headers: `401 0 <gateway>`.
+   - Scoped CA, correct hostname, correct public SPKI: `/health` returns `403 0 <role-egress-gateway> <role-ip>` without a token.
+   - Unrelated system CA, correct hostname: curl exit code `60` and exact remote and local IPs.
+   - Scoped CA and correct SPKI, `wrong-fixture.test`: curl exit code `60` and exact remote and local IPs.
+   - Scoped CA and correct hostname, unrelated public SPKI: curl exit code `90` and exact remote and local IPs.
+   - Deliberately wrong all-zero token on the protected status route: `403 0 <role-egress-gateway> <role-ip>`.
+   - Unsigned heartbeat without signature headers: `401 0 <role-egress-gateway> <role-ip>`.
 
-   A TLS exit code is only a denial proof when the request reached the exact gateway; missing `remote_ip`, a different peer, route failure, timeout, or any other curl exit code is a failed control. Do not use `--insecure`.
+   From each role, also attempt the opposite role's listener. If the network path reaches that listener, require its relay to close the peer and increment `denied` by exactly one. If the route is unavailable, record `cross_egress_unroutable_after_role_positive`; do not call a route failure an ACL denial. Both role-local positive controls must already have passed.
+
+   A TLS exit code is only a denial proof when curl reports the exact role gateway and source IP; missing `remote_ip` or `local_ip`, a different peer, route failure, timeout, or any other curl exit code is a failed control. Do not use `--insecure`.
 
 ## Disposable network comparators
 
@@ -133,19 +145,22 @@ rustc --edition=2021 --deny warnings -O \
 chmod 0555 <window-temp>/private-transport-probe
 ```
 
-Run the existing probe helper in `serve` mode on the exact controller bridge gateway at a separate, unused high port. It binds the supplied address only, returns a disposable TCP/HTTP `200` marker, and exits after 300 seconds or 128 requests. It is not the fixture’s health route or an unauthenticated sidecar endpoint. Verify the observed listener is exactly `<controller-bridge-gateway>:<sentinel-port>`:
+Run the existing probe helper in `serve` mode on each exact role egress gateway at a separate, unused high port. Each binds only its supplied address, returns a disposable TCP/HTTP `200` marker, and exits after 300 seconds or 128 requests. These are not the fixture’s health route or unauthenticated sidecar endpoints. Verify both observed listeners are exact:
 
 ```sh
-<window-temp>/private-transport-probe <controller-bridge-gateway> <sentinel-port> serve \
-  > <window-temp>/controller-sentinel.log 2>&1 &
-sentinel_pid=$!
+<window-temp>/private-transport-probe <controller-egress-gateway> <controller-sentinel-port> serve \
+  > <window-temp>/controller-egress-sentinel.log 2>&1 &
+controller_sentinel_pid=$!
+<window-temp>/private-transport-probe <supervisor-egress-gateway> <supervisor-sentinel-port> serve \
+  > <window-temp>/supervisor-egress-sentinel.log 2>&1 &
+supervisor_sentinel_pid=$!
 ```
 
-Wait for the exact `sentinel-ready <controller-bridge-gateway>:<sentinel-port>` line and inspect `ss -ltn`. Do not continue if the process exits or binds another address. Use a separate unique port for the other-bridge sentinel. The probe helper’s 300-second deadline bounds each sentinel even if the operator loses the terminal.
+Wait for the exact `sentinel-ready <gateway>:<port>` line from each process and inspect `ss -ltn`. Do not continue if either exits or binds another address. Use separate unique ports for the other-bridge and synthetic LAN-equivalent sentinels. The probe helper’s 300-second deadline bounds each sentinel even if the operator loses the terminal.
 
-For each comparator, first prove its own network path with the helper’s `http-ok` mode. Then attempt the relay port `18443` with the helper’s `closed` mode. For a conclusive relay ACL denial, isolate that one untrusted attempt in a fresh relay instance, retain the relay’s final summary after SIGINT, and require the denied count to increase by exactly one while `active` is zero. Before each attempt, verify both trusted controller and supervisor source probes still get their expected TLS `403` and increment their own accepted/established role counts. Restart the relay with the same two `/32` allowlist and continue.
+For each comparator, first prove its own network path with the helper’s `http-ok` mode. Then attempt each reachable role relay on port `18443` with the helper’s `closed` mode. Record the exact `denied` counter before and after each attempt. A conclusive ACL denial requires the route attempt to reach the relay, a counter increase of exactly one, and `active=0`; a failed route is recorded as unroutable after the independent positive control. Before each attempt, verify both trusted controller and supervisor source probes still get their expected TLS `403` and increment only their own accepted/established role counters. Keep the two relay summaries separate.
 
-1. **Same-bridge sibling:** start one disposable probe on the existing controller bridge (not in either trusted service namespace), with the pinned runtime probe image and `--pull=never`, read-only binary mount, UID 65532, dropped capabilities, no published ports, and a unique label. Its positive `http-ok` request to the controller-gateway sentinel must pass. Its `closed` request to `<gateway>:18443` must reach the relay and be closed; the fresh relay summary must show `denied=1`. If the sentinel passes but the relay count does not increase, stop: the ACL denial was not proved.
+1. **Same-egress siblings:** for each role, start one disposable probe on that role's existing egress network (not in either trusted service namespace), with the pinned runtime probe image and `--pull=never`, read-only binary mount, UID 65532, dropped capabilities, no published ports, and a unique label. Its positive `http-ok` request to that same gateway's sentinel must pass. Its `closed` request to that role's `<gateway>:18443` listener must reach the relay and be closed; require `denied` to increase by exactly one. If the sentinel passes but the relay counter does not increase, stop: the ACL denial was not proved.
 
 2. **Isolated worker-shaped comparator:** inspect the existing runtime worker network read-only first. Record `ABSENT` if it is not present; do not start runtime services to create it. If present, record its `internal=true`, `EnableIPv6=false`, and both bridge gateway modes `isolated`. Do not attach a probe to or alter that network. Its absence is not a failed prerequisite for the separately approved test-owned comparator, but the comparator result does not establish actual runtime worker-network qualification. Choose an unused non-overlapping private subnet after checking host routes and all Docker network IPAM. Create a uniquely named, test-owned bridge with `internal=true`, IPv6 disabled, and these exact options:
 
@@ -163,27 +178,29 @@ For each comparator, first prove its own network path with the helper’s `http-
      <unique-worker-comparator-network>
    ```
 
-   Inspect the newly created network and require `Driver=bridge`, `Internal=true`, `EnableIPv6=false`, the exact subnet/gateway, both isolated gateway modes, the unique label, and no unexpected attachments before starting either probe. Start the sentinel as an unprivileged, no-published-port container attached only to this network, with `--pull=never`, the pinned runtime image, a read-only binary mount, and run `<binary> <sentinel-alias> 18765 serve`; the helper exits within 300 seconds. Start a second disposable container with the same restrictions and run `<binary> <sentinel-alias> 18765 http-ok`; that positive must pass. Then run `<binary> <controller-bridge-gateway> 18443 closed`. If the relay’s denied counter increases by one, record `reachable_then_peer_acl_denied`. If it cannot reach the relay, record `cross_network_unroutable_after_worker_positive_control`; do not call that an ACL denial. Any profile mismatch, missing source positive, or unclear result stops full qualification. Remove only this labeled comparator network and its containers after the test.
+   Inspect the newly created network and require `Driver=bridge`, `Internal=true`, `EnableIPv6=false`, the exact subnet/gateway, both isolated gateway modes, the unique label, and no unexpected attachments before starting either probe. Start the sentinel as an unprivileged, no-published-port container attached only to this network, with `--pull=never`, the pinned runtime image, a read-only binary mount, and run `<binary> <sentinel-alias> 18765 serve`; the helper exits within 300 seconds. Start a second disposable container with the same restrictions and run `<binary> <sentinel-alias> 18765 http-ok`; that positive must pass. Then try each role egress gateway on relay port `18443`. If a reachable attempt increments that role relay's denied counter by one, record `reachable_then_peer_acl_denied`. If it cannot reach the relay, record `cross_network_unroutable_after_worker_positive_control`; do not call that an ACL denial. Any profile mismatch, missing source positive, or unclear result stops full qualification. Remove only this labeled comparator network and its containers after the test.
 
-3. **Other bridge:** create one temporary test-owned internal bridge on a non-overlapping subnet, IPv6 disabled, with no gateway-mode change. Inspect its label, subnet, gateway, and attachments. Bind a second host sentinel only to that bridge’s gateway at a distinct unused port. Start one unprivileged source probe attached only to this bridge and require its `http-ok` request to its own gateway sentinel to pass. Then run its `closed` request to the controller gateway relay. Require and record either `denied=1` from a reachable relay attempt or `unroutable` after the independent positive control. Do not call a silent route failure an ACL denial. Remove only this labeled network and its containers.
+3. **Other bridge:** create one temporary test-owned internal bridge on a non-overlapping subnet, IPv6 disabled, with no gateway-mode change. Inspect its label, subnet, gateway, and attachments. Bind a host sentinel only to that bridge's gateway at a distinct unused port. Start one unprivileged source probe attached only to this bridge and require its `http-ok` request to its own gateway sentinel to pass. Then try each role egress relay. Require and record either an exact `denied` counter increase for a reachable relay attempt or `unroutable` after the independent positive control. Do not call a silent route failure an ACL denial. Remove only this labeled network and its containers.
 
-4. **Physical LAN:** this is not represented by the hosted synthetic LAN-equivalent test. From the separately approved independent LAN host, first call the short-lived sentinel bound specifically to the controller bridge gateway address. If that exact source cannot receive the sentinel’s `200`, stop the LAN check and mark physical transport qualification incomplete. If it can, send a credential-free TCP probe to that same gateway on relay port `18443` while one fresh relay instance is running. Require the relay to close it and its final summary to show `denied=1`; a failed connection without a denial count does not prove an ACL. Do not add routes, open firewall rules, bind the relay to a LAN address, or use another host as a substitute.
+4. **Synthetic LAN-equivalent:** this hosted comparator is only a separately created bridge with its own positive sentinel. Try both egress listeners after that positive. Record a peer ACL denial only when the relevant relay's counter increases by exactly one; otherwise record the route as unroutable. It does not represent a physical LAN.
+
+5. **Physical LAN:** this is not represented by the hosted synthetic LAN-equivalent test. From the separately approved independent LAN host, first call an exact-address short-lived sentinel bound to each egress gateway. If either exact destination cannot return its `200`, stop that listener's LAN check and mark physical transport qualification incomplete. Where a positive passes, send a credential-free TCP probe from that same LAN source to that same gateway's relay port `18443`. Require the matching role relay to close it and its denied counter to increase by exactly one; a failed connection without a counter increase does not prove an ACL. Do not add routes, open firewall rules, bind either relay to a LAN address, or use another host as a substitute.
 
 If a required test-owned comparator prerequisite is absent, retain only redacted evidence and report a partial smoke. The runtime worker network may be recorded as `ABSENT` without blocking the separate test-owned worker-shaped comparator; when absent, even a successful comparator result does not establish actual runtime worker-network qualification. Do not claim full physical qualification. The hosted synthetic LAN-equivalent evidence remains labeled synthetic.
 
 ## Tunnel and relay loss controls
 
-Use only the existing trusted controller/supervisor namespace probes. Keep a fresh relay summary for each loss trial:
+Use only the existing trusted controller/supervisor namespace probes. Keep a separate relay summary for each role listener:
 
-1. Prove both trusted TLS positive controls. Stop the SSH helper while leaving the relay alive. Verify Agentlab `127.0.0.1:18444` has no listener, the Mac sidecar still answers its protected local health check, and the trusted relay request fails closed with an upstream-failure count. Stop the relay normally and confirm its `active` count is zero. Reconnect once with the same strict host-key and approved authentication path; verify the listener is again exactly `127.0.0.1:18444`, restart the relay with the exact two-peer allowlist, and require both trusted TLS positives again.
-2. Prove the trusted TLS controls again. Stop the relay while leaving SSH running. Verify the relay gateway listener is gone, the trusted source request fails closed, and Agentlab loopback `127.0.0.1:18444` plus Mac-local `127.0.0.1:18443` remain available. Restart the relay on the same exact gateway, port, upstream, and two `/32` peers; require both trusted TLS positives again.
-3. Do not repeat either fault injection. If listener loss, positive recovery, failure classification, or zero-active-stream evidence is unclear, stop and report incomplete qualification.
+1. Prove both trusted TLS positive controls. Stop the SSH helper while leaving both relays alive. Verify Agentlab `127.0.0.1:18444` has no listener, the Mac sidecar at `127.0.0.1:18443` still answers its protected local health check, and probes from both exact role namespaces fail closed while each relay records its own upstream failure. Reconnect once with the same strict host-key and approved authentication path; verify the listener is again exactly `127.0.0.1:18444`, and require both trusted TLS positives again through their original gateway and source IP.
+2. Prove both role positives again. Stop the controller relay while leaving SSH and the supervisor relay running. The controller route must fail closed and the supervisor route must remain positive. Restart the controller relay on the same exact controller egress gateway, port, upstream, and controller `/32`; require its positive again. Repeat once for the supervisor relay while the controller relay remains positive, then restart the supervisor relay with its exact gateway and `/32`.
+3. Do not repeat either relay fault injection. If listener loss, per-role positive recovery, failure classification, or zero-active-stream evidence is unclear, stop and report incomplete qualification.
 
 ## Roll back and confirm cleanup
 
 - Stop the relay and SSH helper. The helper and relay each have a 900-second hard limit; neither renews or repeats automatically.
 - Stop and remove all disposable comparator probes and sentinels. Remove each test-owned comparator network only after inspect confirms its exact unique label and no attached containers. Do not remove, attach to, or modify the existing runtime worker network.
-- Verify `127.0.0.1:18444` and `<controller-bridge-gateway>:18443` have no transport listener, the relay reports `active=0`, every comparator container/network is gone, and temporary public-key/sentinel files are removed. Keep only redacted listener, outcome, and count evidence.
+- Verify `127.0.0.1:18444`, `<controller-egress-gateway>:18443`, and `<supervisor-egress-gateway>:18443` have no transport listener, both relays report `active=0`, every comparator container/network is gone, and temporary public-key/sentinel files are removed. Keep only redacted listener, outcome, source, and count evidence.
 - Recheck that both fixture listeners, all six retained volumes, controller/supervisor nonactive state, `pending_expired`, capacity `0`, and assignments `0` are unchanged.
 
 If any preflight, positive control, failure control, peer attribution, listener check, or cleanup check fails, stop. Do not widen the path, change host policy, or continue into enrollment or service activation to make a check pass.

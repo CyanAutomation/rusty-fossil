@@ -111,16 +111,21 @@ def require_frozen_children(runtime_manifest, worker_manifest):
             "unexpected ARM64 worker manifest")
 
 
-def credential_free_tls_probe_script(gateway, mode="positive"):
+def credential_free_tls_probe_script(gateway, source_address, mode="positive"):
     """Build a tokenless curl check that distinguishes TLS from HTTP or route denial."""
     try:
         address = ipaddress.ip_address(gateway)
+        source = ipaddress.ip_address(source_address)
     except ValueError as error:
         raise GateError("private transport probe gateway is invalid") from error
     require(address.version == 4 and address.is_private and not address.is_unspecified
             and not address.is_loopback
             and not address.is_link_local and not address.is_multicast,
             "private transport probe gateway is invalid")
+    require(source.version == 4 and source.is_private and not source.is_unspecified
+            and not source.is_loopback and not source.is_link_local
+            and not source.is_multicast,
+            "private transport probe source address is invalid")
     if mode in ("positive", "wrong-token", "unsigned-heartbeat"):
         url_host = "soyuz-fixture.test"
         ca_argument = "--cacert /run/fixture-ca.pem"
@@ -140,10 +145,10 @@ def credential_free_tls_probe_script(gateway, mode="positive"):
             request = "-H 'content-type: application/json' --data '{\"active\":0}'"
             status = 401
             marker = "credential_free_unsigned_heartbeat_denied"
-        expected = f"{status} 0 {address}"
+        expected = f"{status} 0 {address} {source}"
         result = (
             "out=$(curl --noproxy '*' --silent --show-error --max-time 8 "
-            "--output /dev/null --write-out '%{http_code} %{ssl_verify_result} %{remote_ip}' "
+            "--output /dev/null --write-out '%{http_code} %{ssl_verify_result} %{remote_ip} %{local_ip}' "
             f"--resolve {url_host}:18443:{address} {ca_argument} {pin_argument} {request} "
             f"https://{url_host}:18443{route}); "
             f"test \"$out\" = '{expected}'"
@@ -152,10 +157,10 @@ def credential_free_tls_probe_script(gateway, mode="positive"):
         url_host = "soyuz-fixture.test"
         ca_argument = "--cacert /etc/ssl/certs/ca-certificates.crt"
         pin_argument = "--pinnedpubkey /run/fixture-server-pubkey.pem"
-        expected = f"60 {address}"
+        expected = f"60 {address} {source}"
         result = (
             "set +e; out=$(curl --noproxy '*' --silent --show-error --max-time 8 "
-            "--output /dev/null --write-out '%{exitcode} %{remote_ip}' "
+            "--output /dev/null --write-out '%{exitcode} %{remote_ip} %{local_ip}' "
             f"--resolve {url_host}:18443:{address} {ca_argument} {pin_argument} "
             f"https://{url_host}:18443/health); rc=$?; set -e; "
             f"if [ \"$rc\" -ne 60 ]; then exit 1; fi; test \"$out\" = '{expected}'"
@@ -165,10 +170,10 @@ def credential_free_tls_probe_script(gateway, mode="positive"):
         url_host = "wrong-fixture.test"
         ca_argument = "--cacert /run/fixture-ca.pem"
         pin_argument = "--pinnedpubkey /run/fixture-server-pubkey.pem"
-        expected = f"60 {address}"
+        expected = f"60 {address} {source}"
         result = (
             "set +e; out=$(curl --noproxy '*' --silent --show-error --max-time 8 "
-            "--output /dev/null --write-out '%{exitcode} %{remote_ip}' "
+            "--output /dev/null --write-out '%{exitcode} %{remote_ip} %{local_ip}' "
             f"--resolve {url_host}:18443:{address} {ca_argument} {pin_argument} "
             f"https://{url_host}:18443/health); rc=$?; set -e; "
             f"if [ \"$rc\" -ne 60 ]; then exit 1; fi; test \"$out\" = '{expected}'"
@@ -178,10 +183,10 @@ def credential_free_tls_probe_script(gateway, mode="positive"):
         url_host = "soyuz-fixture.test"
         ca_argument = "--cacert /run/fixture-ca.pem"
         pin_argument = "--pinnedpubkey /run/wrong-fixture-server-pubkey.pem"
-        expected = f"90 {address}"
+        expected = f"90 {address} {source}"
         result = (
             "set +e; out=$(curl --noproxy '*' --silent --show-error --max-time 8 "
-            "--output /dev/null --write-out '%{exitcode} %{remote_ip}' "
+            "--output /dev/null --write-out '%{exitcode} %{remote_ip} %{local_ip}' "
             f"--resolve {url_host}:18443:{address} {ca_argument} {pin_argument} "
             f"https://{url_host}:18443/health); rc=$?; set -e; "
             f"if [ \"$rc\" -ne 90 ]; then exit 1; fi; test \"$out\" = '{expected}'"
@@ -230,14 +235,24 @@ def private_network_matches(item, instance_id):
             and item.get("Containers") == {})
 
 
-def trusted_service_network_matches(item, network, gateway):
+def fixture_network_matches(item, instance_id, *, internal):
+    labels = item.get("Labels") if isinstance(item, dict) else None
+    return (isinstance(item, dict) and item.get("Driver") == "bridge"
+            and item.get("Internal") is internal and item.get("EnableIPv6") is False
+            and isinstance(labels, dict) and labels.get(LABEL) == instance_id
+            and isinstance(item.get("Containers"), dict))
+
+
+def trusted_service_network_matches(item, networks, gateway):
     host = item.get("HostConfig") if isinstance(item, dict) else None
     settings = item.get("NetworkSettings") if isinstance(item, dict) else None
-    networks = settings.get("Networks") if isinstance(settings, dict) else None
-    return (isinstance(host, dict) and host.get("NetworkMode") == network
+    expected = ((networks,) if isinstance(networks, str) else tuple(networks or ()))
+    configured = settings.get("Networks") if isinstance(settings, dict) else None
+    return (bool(expected) and isinstance(host, dict)
+            and host.get("NetworkMode") == expected[0]
             and host.get("PublishAllPorts") is not True
             and host.get("ExtraHosts") == ["soyuz-fixture.test:" + gateway]
-            and isinstance(networks, dict) and set(networks) == {network})
+            and isinstance(configured, dict) and set(configured) == set(expected))
 
 
 def has_no_published_ports(item):
@@ -254,10 +269,12 @@ def has_no_published_ports(item):
                     for port_map in (configured, published)))
 
 
-def private_service_address(item, network, subnet, gateway, role="controller"):
+def private_service_address(item, network, subnet, gateway, role="controller", *,
+                            expected_networks=None):
     settings = item.get("NetworkSettings") if isinstance(item, dict) else None
     networks = settings.get("Networks") if isinstance(settings, dict) else None
-    require(isinstance(networks, dict) and set(networks) == {network},
+    expected = set(expected_networks) if expected_networks is not None else {network}
+    require(isinstance(networks, dict) and set(networks) == expected and network in expected,
             role + " readiness target is not attached only to the scoped network")
     attachment = networks.get(network)
     require(isinstance(attachment, dict), role + " readiness target attachment is invalid")
@@ -275,10 +292,12 @@ def private_service_address(item, network, subnet, gateway, role="controller"):
     return str(address)
 
 
-def private_service_reserved_address(item, network, subnet, gateway, role="trusted service"):
+def private_service_reserved_address(item, network, subnet, gateway, role="trusted service", *,
+                                     expected_networks=None):
     settings = item.get("NetworkSettings") if isinstance(item, dict) else None
     networks = settings.get("Networks") if isinstance(settings, dict) else None
-    require(isinstance(networks, dict) and set(networks) == {network},
+    expected = set(expected_networks) if expected_networks is not None else {network}
+    require(isinstance(networks, dict) and set(networks) == expected and network in expected,
             role + " reservation is not attached only to the scoped network")
     attachment = networks.get(network)
     require(isinstance(attachment, dict), role + " reservation attachment is invalid")
@@ -798,11 +817,17 @@ class Fixture:
         self.project = "rf-combined-" + self.id
         self.soyuz_network = self.project + "_soyuz_internal"
         self.soyuz_network_owned = False
+        self.fixture_networks_owned = []
+        self.fixture_network_profiles = {}
+        self.controller_internal_network = None
+        self.supervisor_egress_network = None
         self.soyuz_subnet = None
+        self.supervisor_subnet = None
         self.gateway = None
+        self.supervisor_gateway = None
         self.proxy = None
         self.controller_proxy = None
-        self.sidecar_relay = None
+        self.sidecar_relays = {}
         self.private_sshd = None
         self.private_ssh_client = None
         self.private_ssh_client_args = None
@@ -941,37 +966,88 @@ class Fixture:
             occupied.extend(docker_network_subnets(item))
         return unused_private_transport_subnet(occupied)
 
-    def start_soyuz(self):
-        network_args = ["network", "create", "--driver", "bridge", "--internal",
-                        "--label", LABEL + "=" + self.id]
-        transport_subnet = None
-        if self.private_transport:
-            transport_subnet = self.select_transport_subnet()
-            network_args.extend(["--subnet", str(transport_subnet), "--gateway",
-                                 str(transport_subnet.network_address + 1)])
-        network_args.append(self.soyuz_network)
-        docker(*network_args)
-        self.soyuz_network_owned = True
-        network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
-        require(private_network_matches(network, self.id),
-                "scoped Soyuz fixture network is not private and empty")
-        configs = network.get("IPAM", {}).get("Config", [])
-        gateways = [item.get("Gateway") for item in configs
-                    if isinstance(item, dict) and item.get("Gateway")]
-        subnets = [ipaddress.ip_network(item.get("Subnet", ""), strict=True)
-                   for item in configs if isinstance(item, dict) and item.get("Subnet")]
+    def create_fixture_bridge_network(self, name, *, internal, selected_subnet=None):
+        args = ["network", "create", "--driver", "bridge", "--ipv6=false",
+                "--label", LABEL + "=" + self.id]
+        if internal:
+            args.append("--internal")
+        if selected_subnet is not None:
+            args.extend(["--subnet", str(selected_subnet), "--gateway",
+                         str(selected_subnet.network_address + 1)])
+        args.append(name)
+        docker(*args)
+        self.fixture_networks_owned.append(name)
+        self.fixture_network_profiles[name] = internal
+        item = json.loads(docker("network", "inspect", name))[0]
+        require(fixture_network_matches(item, self.id, internal=internal)
+                and item.get("Containers") == {},
+                "run-owned fixture bridge has an unexpected profile or attachment")
+        configs = item.get("IPAM", {}).get("Config", [])
+        gateways = [value.get("Gateway") for value in configs
+                    if isinstance(value, dict) and value.get("Gateway")]
+        subnets = [ipaddress.ip_network(value.get("Subnet", ""), strict=True)
+                   for value in configs if isinstance(value, dict) and value.get("Subnet")]
         require(len(gateways) == 1 and len(subnets) == 1,
-                "scoped Soyuz fixture gateway or subnet is ambiguous")
+                "run-owned fixture bridge gateway or subnet is ambiguous")
         gateway = ipaddress.ip_address(gateways[0])
-        self.soyuz_subnet = subnets[0]
-        if transport_subnet is not None:
-            require(self.soyuz_subnet == transport_subnet,
-                    "Docker did not create the selected explicit transport subnet")
-        require(gateway.version == 4 and isinstance(self.soyuz_subnet, ipaddress.IPv4Network)
-                and gateway in self.soyuz_subnet and gateway.is_private
-                and not gateway.is_loopback and not gateway.is_link_local,
-                "scoped Soyuz fixture gateway is invalid")
-        self.gateway = str(gateway)
+        subnet = subnets[0]
+        if selected_subnet is not None:
+            require(subnet == selected_subnet,
+                    "Docker did not create the selected fixture bridge subnet")
+        require(isinstance(subnet, ipaddress.IPv4Network) and gateway.version == 4
+                and gateway in subnet and gateway.is_private and not gateway.is_loopback
+                and not gateway.is_link_local and not gateway.is_multicast,
+                "run-owned fixture bridge gateway or subnet is invalid")
+        return subnet, str(gateway)
+
+    def create_private_transport_topology(self):
+        """Mirror the frozen controller_internal/controller_egress/supervisor_egress roles."""
+        self.controller_internal_network = self.project + "_controller_internal"
+        self.soyuz_network = self.project + "_controller_egress"
+        self.supervisor_egress_network = self.project + "_supervisor_egress"
+        controller_internal_subnet = self.select_transport_subnet()
+        self.create_fixture_bridge_network(
+            self.controller_internal_network, internal=True,
+            selected_subnet=controller_internal_subnet)
+        self.soyuz_subnet, self.gateway = self.create_fixture_bridge_network(
+            self.soyuz_network, internal=False, selected_subnet=self.select_transport_subnet())
+        self.supervisor_subnet, self.supervisor_gateway = self.create_fixture_bridge_network(
+            self.supervisor_egress_network, internal=False,
+            selected_subnet=self.select_transport_subnet())
+        controller = private_service_addresses(
+            self.soyuz_subnet, self.gateway, ("controller",))
+        supervisor = private_service_addresses(
+            self.supervisor_subnet, self.supervisor_gateway, ("supervisor",))
+        self.trusted_service_addresses = {
+            "controller": controller["controller"],
+            "supervisor": supervisor["supervisor"],
+        }
+        self.controller_address = self.trusted_service_addresses["controller"]
+        self.supervisor_address = self.trusted_service_addresses["supervisor"]
+        self.evidence["fixture_network_topology"] = {
+            "source": "deploy/compose/v1.0.13/compose.managed-fleet.yaml",
+            "controller": {
+                "networks": [self.controller_internal_network, self.soyuz_network],
+                "egress_network": self.soyuz_network,
+                "gateway": self.gateway,
+                "reserved_address": self.controller_address,
+            },
+            "supervisor": {
+                "networks": [self.supervisor_egress_network],
+                "egress_network": self.supervisor_egress_network,
+                "gateway": self.supervisor_gateway,
+                "reserved_address": self.supervisor_address,
+            },
+            "internal_bridge_shared_with_supervisor": False,
+        }
+
+    def start_soyuz(self):
+        if self.private_transport:
+            self.create_private_transport_topology()
+        else:
+            self.soyuz_subnet, self.gateway = self.create_fixture_bridge_network(
+                self.soyuz_network, internal=True)
+            self.soyuz_network_owned = True
         if self.private_sidecar:
             self.start_private_sidecar()
             return
@@ -1087,27 +1163,33 @@ class Fixture:
         wait_for("loopback private combined sidecar", healthy, 120)
         if self.private_transport:
             self.start_private_reverse_tunnel()
-            self.sidecar_relay = PeerRestrictedRelay(
-                self.gateway, PRIVATE_SIDECAR_PORT, "127.0.0.1", self.private_tunnel_port,
-                allowed_peers=(str(self.soyuz_subnet),), max_connections=4096,
-                max_active=16, max_runtime_seconds=900, idle_timeout_seconds=30,
-            )
         else:
-            self.sidecar_relay = TcpRelay(self.gateway, PRIVATE_SIDECAR_PORT,
-                                          "127.0.0.1", PRIVATE_SIDECAR_PORT)
-        network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
-        require(private_network_matches(network, self.id),
-                "private sidecar bridge changed before service startup")
+            self.sidecar_relays["controller"] = TcpRelay(
+                self.gateway, PRIVATE_SIDECAR_PORT, "127.0.0.1", PRIVATE_SIDECAR_PORT)
+        if self.private_transport:
+            for name, internal in ((self.controller_internal_network, True),
+                                   (self.soyuz_network, False),
+                                   (self.supervisor_egress_network, False)):
+                network = json.loads(docker("network", "inspect", name))[0]
+                require(fixture_network_matches(network, self.id, internal=internal)
+                        and network.get("Containers") == {},
+                        "private sidecar topology changed before role attachment")
+        else:
+            network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
+            require(private_network_matches(network, self.id),
+                    "private sidecar bridge changed before service startup")
         self.evidence["fixture_route"] = {
-            "driver": "private_sidecar_with_scoped_bridge_relay",
+            "driver": ("private_sidecar_with_role_scoped_egress_relays" if self.private_transport
+                       else "private_sidecar_with_scoped_bridge_relay"),
             "sidecar_entrypoint": "src/rf-private-combined-fixture.ts",
             "sidecar_listener": "127.0.0.1:18443",
             "source_lock_verified": True,
             "controller_origin": "https://soyuz-fixture.test:18443",
-            "controller_relay_bind": "isolated_bridge_gateway:18443",
+            "controller_relay_bind": (self.gateway + ":18443" if self.private_transport
+                                       else "isolated_bridge_gateway:18443"),
             "controller_relay_target": ("127.0.0.1:ssh_reverse_forward" if self.private_transport
                                          else "127.0.0.1:18443"),
-            "private_network_internal": True,
+            "private_network_internal": not self.private_transport,
             "host_port_publication": False,
         }
         if self.private_transport:
@@ -1119,9 +1201,12 @@ class Fixture:
                 "permit_listen": "exact_ipv4_loopback_port",
                 "ssh_host_key_verification": "strict",
                 "reverse_forward_listener": "127.0.0.1",
-                "relay_listener": "exact_internal_controller_bridge_gateway",
+                "relay_listeners": {
+                    "controller": self.gateway + ":18443",
+                    "supervisor": self.supervisor_gateway + ":18443",
+                },
                 "relay_target": "127.0.0.1_reverse_forward",
-                "peer_allowlist": "run_owned_internal_subnet_until_both_service_reservations_then_exact_service_ips",
+                "peer_allowlist": "one_inspected_exact_role_/32_per_egress_listener",
                 "max_runtime_seconds": 900,
                 "max_active_connections": 16,
                 "max_connections": 4096,
@@ -1131,6 +1216,42 @@ class Fixture:
                 "privileged_or_root_transport_container": False,
                 "docker_socket_mounted_into_transport": False,
             }
+
+    def role_networks(self, role):
+        require(role in ("controller", "supervisor"), "private transport role is invalid")
+        if not self.private_transport:
+            return (self.soyuz_network,)
+        if role == "controller":
+            return (self.controller_internal_network, self.soyuz_network)
+        return (self.supervisor_egress_network,)
+
+    def role_gateway(self, role):
+        require(role in ("controller", "supervisor"), "private transport role is invalid")
+        if not self.private_transport or role == "controller":
+            return self.gateway
+        return self.supervisor_gateway
+
+    def role_subnet(self, role):
+        require(role in ("controller", "supervisor"), "private transport role is invalid")
+        return self.soyuz_subnet if role == "controller" else self.supervisor_subnet
+
+    def start_role_relay(self, role):
+        require(self.private_transport and role in self.trusted_service_addresses,
+                "private relay role address is not reserved and inspected")
+        require(role not in self.sidecar_relays,
+                "private relay already exists for this role")
+        address = self.trusted_service_addresses[role]
+        relay = PeerRestrictedRelay(
+            self.role_gateway(role), PRIVATE_SIDECAR_PORT, "127.0.0.1", self.private_tunnel_port,
+            allowed_peers=(address + "/32",), peer_roles={address: role},
+            max_connections=4096, max_active=16, max_runtime_seconds=900,
+            idle_timeout_seconds=30,
+        )
+        self.sidecar_relays[role] = relay
+        require(tcp_listener_addresses(PRIVATE_SIDECAR_PORT).count(
+            f"{self.role_gateway(role)}:{PRIVATE_SIDECAR_PORT}") == 1,
+                role + " relay did not bind its exact egress gateway")
+        return relay
 
     def start_private_reverse_tunnel(self):
         """Run a disposable sshd and an exact loopback reverse forward for CI."""
@@ -1348,7 +1469,8 @@ class Fixture:
         require(self.transport_probe_binary is not None, "private transport probe is not prepared")
         name = self.project + "-probe-" + secrets.token_hex(4)
         result = command(
-            ["docker", "--host", LOCAL_DOCKER, "run", "--rm", "--name", name,
+            ["docker", "--host", LOCAL_DOCKER, "run", "--pull=never", "--rm",
+            "--name", name,
             "--label", LABEL + "=" + self.id,
             "--network", network, "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", "65532:65532",
@@ -1368,7 +1490,8 @@ class Fixture:
         name = self.project + "-sentinel-" + secrets.token_hex(4)
         port = 18765
         docker(
-            "run", "--detach", "--name", name, "--label", LABEL + "=" + self.id,
+            "run", "--pull=never", "--detach", "--name", name,
+            "--label", LABEL + "=" + self.id,
             "--network", network, "--network-alias", alias, "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--user", "65532:65532",
@@ -1447,8 +1570,41 @@ class Fixture:
         lan_name, lan_gateway = self.make_transport_network("_lan_equivalent", internal=False)
         other_sentinel = ProbeSentinel(other_gateway)
         lan_sentinel = ProbeSentinel(lan_gateway)
-        controller_sentinel = ProbeSentinel(self.gateway)
-        self.transport_sentinels.extend((other_sentinel, lan_sentinel, controller_sentinel))
+        self.transport_sentinels.extend((other_sentinel, lan_sentinel))
+
+        def relay_attempt(network, target_role):
+            relay = self.sidecar_relays[target_role]
+            before = relay.snapshot()["denied"]
+            outcome = self.run_transport_probe(
+                network, self.role_gateway(target_role), PRIVATE_SIDECAR_PORT, "closed")
+            delta = relay.snapshot()["denied"] - before
+            if outcome == "peer-closed" and delta == 1:
+                disposition = "reachable_then_peer_acl_denied"
+            elif outcome == "unreachable" and delta == 0:
+                disposition = "cross_network_unroutable_after_positive_control"
+            else:
+                raise GateError("transport comparator had an unverified relay denial")
+            return {"result": outcome, "relay_denied_delta": delta,
+                    "disposition": disposition}
+
+        same_egress = {}
+        for role in ("controller", "supervisor"):
+            network = self.soyuz_network if role == "controller" else self.supervisor_egress_network
+            gateway = self.role_gateway(role)
+            sentinel = ProbeSentinel(gateway)
+            self.transport_sentinels.append(sentinel)
+            positive = self.run_transport_probe(network, gateway, sentinel.port, "http-ok")
+            require(positive == "http-ok",
+                    role + " same-egress sibling positive control failed")
+            denial = relay_attempt(network, role)
+            require(denial["disposition"] == "reachable_then_peer_acl_denied",
+                    role + " same-egress sibling did not reach and fail its exact /32 ACL")
+            same_egress[role] = {
+                "network": network,
+                "gateway": gateway,
+                "independent_positive_control": positive,
+                "relay": denial,
+            }
 
         worker_name = self.project + "_pi_worker_internal"
         worker_network = json.loads(docker("network", "inspect", worker_name))[0]
@@ -1470,65 +1626,56 @@ class Fixture:
             self.stop_network_sentinel(sentinel_name)
 
         comparators = (
-            ("same_bridge_sibling", self.soyuz_network, None),
-            ("worker", worker_name, None),
-            ("other_bridge", other_name, other_sentinel),
-            ("synthetic_lan_equivalent", lan_name, lan_sentinel),
+            ("isolated_worker", worker_name, worker_alias, worker_port),
+            ("other_bridge", other_name, other_gateway, other_sentinel.port),
+            ("synthetic_lan_equivalent", lan_name, lan_gateway, lan_sentinel.port),
         )
-        for label, network, own_sentinel in comparators:
-            local_control = "same_bridge_gateway_sentinel" if label == "same_bridge_sibling" else \
-                "isolated_worker_container_sentinel" if label == "worker" else \
-                "private_gateway_sentinel"
-            if own_sentinel is not None:
-                local_positive = self.run_transport_probe(
-                    network, own_sentinel.bind_address, own_sentinel.port, "http-ok")
-                require(local_positive == "http-ok", label + " network positive control failed")
-            target_positive = self.run_transport_probe(
-                network, controller_sentinel.bind_address, controller_sentinel.port, "http-ok")
-            if label == "same_bridge_sibling":
-                require(target_positive == "http-ok",
-                        "same-bridge sibling positive control failed")
-            if target_positive == "http-ok":
-                denied_before = self.sidecar_relay.snapshot()["denied"]
-                route_denial = self.run_transport_probe(
-                    network, self.gateway, self.sidecar_relay.port, "closed")
-                denied_after = self.sidecar_relay.snapshot()["denied"]
-                require(route_denial == "peer-closed" and denied_after == denied_before + 1,
-                        label + " source peer was not rejected by relay allowlist")
-                disposition = "reachable_then_peer_acl_denied"
-            else:
-                require(target_positive == "unreachable",
-                        label + " cross-network path had an unexpected result")
-                disposition = "cross_network_unroutable_after_positive_control"
-            self.transport_comparators[label] = {
-                "local_positive_control": local_control + "_passed",
-                "controller_gateway_positive_control": target_positive,
-                "relay_disposition": disposition,
+        results = {"same_egress_siblings": same_egress}
+        acl_denials = 0
+        unroutable = 0
+        for label, network, positive_host, positive_port in comparators:
+            positive = self.run_transport_probe(network, positive_host, positive_port, "http-ok")
+            require(positive == "http-ok", label + " network positive control failed")
+            attempts = {role: relay_attempt(network, role)
+                        for role in ("controller", "supervisor")}
+            acl_denials += sum(value["relay_denied_delta"] for value in attempts.values())
+            unroutable += sum(value["result"] == "unreachable" for value in attempts.values())
+            results[label] = {
+                "network": network,
+                "independent_positive_control": positive,
+                "relay_attempts": attempts,
             }
-        self.transport_comparators["scope"] = "synthetic_hosted_networks_only"
+        acl_denials += sum(value["relay"]["relay_denied_delta"]
+                           for value in same_egress.values())
+        self.transport_comparators = {
+            "scope": "synthetic_hosted_networks_only",
+            "results": results,
+            "positive_controls": 5,
+            "relay_attempts": 8,
+            "peer_acl_denials": acl_denials,
+            "cross_network_unroutable": unroutable,
+            "unroutable_results_are_not_acl_denials": True,
+        }
         self.evidence["private_transport"]["network_comparators"] = dict(self.transport_comparators)
-        self.evidence["private_transport"]["peer_allowlist_after_enrollment"] = \
-            "exact_controller_and_supervisor_ips"
 
     def private_transport_tls_controls(self):
         """Exercise exact-host TLS and fixture authorization through the relay."""
         if not self.private_transport:
             return
 
-        def require_route_failure(label):
-            try:
-                control(self.service_origin, self.ca, self.control_token, "/health",
-                        connect_host=self.gateway)
-            except urllib.error.HTTPError as error:
-                raise GateError(label + " returned an HTTP response") from error
-            except (urllib.error.URLError, OSError, http.client.HTTPException, TimeoutError):
-                return
-            raise GateError(label + " unexpectedly reached the sidecar")
+        def positive(role, label):
+            response = self.run_credential_free_tls_probe(role, "positive")
+            require(response == "credential_free_tls_http_403 1",
+                    label + " exact-role TLS positive control failed")
+            return response
 
-        positive = control(self.service_origin, self.ca, self.control_token, "/health",
-                           connect_host=self.gateway)
-        require(positive == {"schemaVersion": 1, "fixture": "private-combined"},
-                "private transport exact-host TLS positive control failed")
+        def role_tcp_probe(role):
+            return self.run_transport_probe(
+                "container:" + self.project + "-" + role,
+                self.role_gateway(role), PRIVATE_SIDECAR_PORT, "closed")
+
+        for role in ("controller", "supervisor"):
+            positive(role, role)
 
         self.stop_private_ssh_client()
         wait_for("reverse listener removal after SSH loss",
@@ -1537,113 +1684,47 @@ class Fixture:
                                   connect_host="127.0.0.1")
         require(direct_positive == {"schemaVersion": 1, "fixture": "private-combined"},
                 "loopback sidecar positive control failed during tunnel loss")
-        failures_before = self.sidecar_relay.snapshot()["upstream_failures"]
-        require_route_failure("request during reverse-tunnel loss")
-        failures_after = self.sidecar_relay.snapshot()["upstream_failures"]
-        require(failures_after == failures_before + 1,
-                "reverse-tunnel loss did not fail at the loopback upstream")
+        failures_before = {role: self.sidecar_relays[role].snapshot()["upstream_failures"]
+                           for role in ("controller", "supervisor")}
+        for role in ("controller", "supervisor"):
+            outcome = role_tcp_probe(role)
+            failures_after = self.sidecar_relays[role].snapshot()["upstream_failures"]
+            require(outcome == "peer-closed" and failures_after == failures_before[role] + 1,
+                    role + " reverse-tunnel loss did not fail at the loopback upstream")
         self.launch_private_ssh_client()
         wait_for("reverse listener after SSH reconnect", lambda:
                  tcp_listener_addresses(self.private_tunnel_port) ==
                  [f"127.0.0.1:{self.private_tunnel_port}"], 20)
-        restarted_positive = control(self.service_origin, self.ca, self.control_token, "/health",
-                                     connect_host=self.gateway)
-        require(restarted_positive == {"schemaVersion": 1, "fixture": "private-combined"},
-                "private transport did not recover after SSH reconnect")
+        for role in ("controller", "supervisor"):
+            positive(role, role + " route after SSH reconnect")
 
-        try:
-            control(self.service_origin, self.ca, "0" * 64, "/__rf/combined/status",
-                    connect_host=self.gateway)
-        except urllib.error.HTTPError as error:
-            require(error.code == 403, "wrong fixture token returned an unexpected status")
-        else:
-            raise GateError("wrong fixture token was accepted through private transport")
-        try:
-            control(self.service_origin, self.ca, "", "/v1/worker/fleet/heartbeat", {"active": 0},
-                    authorized=False, connect_host=self.gateway)
-        except urllib.error.HTTPError as error:
-            require(error.code == 401, "unsigned worker heartbeat returned an unexpected status")
-        else:
-            raise GateError("unsigned worker heartbeat was accepted through private transport")
-
-        forged = urllib.request.Request(
-            self.service_origin + "/v1/worker/fleet/heartbeat",
-            data=json.dumps({"active": 0}).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "x-soyuz-worker-id": "lab_arm_1",
-                "x-fleet-generation": "1",
-                "x-fleet-time": str(int(time.time() * 1000)),
-                "x-fleet-nonce": secrets.token_hex(16),
-                "x-fleet-signature": "0" * 128,
-            },
-            method="POST",
-        )
-        context = ssl.create_default_context(cafile=str(self.ca))
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), ConnectHostHTTPSHandler(context, self.gateway))
-        try:
-            with opener.open(forged, timeout=5) as response:
-                forged_status = response.status
-        except urllib.error.HTTPError as error:
-            forged_status = error.code
-        require(forged_status == 401,
-                "forged signed heartbeat was accepted through private transport")
-
-        def verify_tls_denial(origin, ca, label):
-            context = ssl.create_default_context(cafile=str(ca))
-            request = urllib.request.Request(origin + "/health", headers={
-                "x-rf-fixture-control": self.control_token,
-            })
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                ConnectHostHTTPSHandler(context, self.gateway),
-            )
-            try:
-                with opener.open(request, timeout=5):
-                    raise GateError(label + " TLS denial unexpectedly succeeded")
-            except ssl.SSLCertVerificationError:
-                return
-            except urllib.error.URLError as error:
-                require(isinstance(error.reason, ssl.SSLCertVerificationError),
-                        label + " denial did not fail at certificate verification")
-
-        verify_tls_denial(self.service_origin, self.keys / "gateway/ca.pem", "wrong CA")
-        verify_tls_denial("https://wrong.test:" + str(PRIVATE_SIDECAR_PORT), self.ca,
-                          "wrong hostname")
-
-        old_relay = self.sidecar_relay
-        old_relay.close()
-        wait_for("relay listener removal", lambda:
-                 f"{self.gateway}:{PRIVATE_SIDECAR_PORT}" not in
-                 tcp_listener_addresses(PRIVATE_SIDECAR_PORT), 5)
-        require_route_failure("request during relay loss")
-        self.sidecar_relay = PeerRestrictedRelay(
-            self.gateway, PRIVATE_SIDECAR_PORT, "127.0.0.1", self.private_tunnel_port,
-            allowed_peers=(str(self.soyuz_subnet),), max_connections=4096,
-            max_active=16, max_runtime_seconds=900, idle_timeout_seconds=30,
-        )
-        relay_restarted_positive = control(
-            self.service_origin, self.ca, self.control_token, "/health", connect_host=self.gateway)
-        require(relay_restarted_positive == {"schemaVersion": 1, "fixture": "private-combined"},
-                "private transport did not recover after relay restart")
+        relay_recovery = {}
+        for role in ("controller", "supervisor"):
+            other = "supervisor" if role == "controller" else "controller"
+            positive(other, other + " positive during " + role + " relay loss")
+            relay = self.sidecar_relays.pop(role)
+            relay.close()
+            wait_for(role + " relay listener removal", lambda role=role:
+                     f"{self.role_gateway(role)}:{PRIVATE_SIDECAR_PORT}" not in
+                     tcp_listener_addresses(PRIVATE_SIDECAR_PORT), 5)
+            require(role_tcp_probe(role) == "unreachable",
+                    role + " relay loss did not close the listener")
+            positive(other, other + " positive after " + role + " relay loss")
+            self.start_role_relay(role)
+            positive(role, role + " route after relay restart")
+            relay_recovery[role] = "loss_failed_closed_and_exact_listener_recovered"
         self.evidence["private_transport"]["tls_controls"] = {
-            "exact_hostname_and_scoped_ca": "positive",
-            "wrong_token": "denied",
-            "unsigned_heartbeat": "denied",
-            "forged_signature": "denied",
-            "wrong_ca": "denied_at_tls_verification",
-            "wrong_hostname": "denied_at_tls_verification",
-            "reverse_tunnel_loss": "upstream_refused_and_request_failed_closed",
-            "reverse_tunnel_reconnect": "positive",
-            "relay_loss": "request_failed_closed",
-            "relay_restart": "positive",
+            "exact_hostname_and_scoped_ca_by_role": {
+                role: "positive_403_without_token" for role in ("controller", "supervisor")},
+            "reverse_tunnel_loss": "both_role_upstreams_failed_closed",
+            "reverse_tunnel_reconnect": "both_role_routes_positive",
+            "role_relay_loss_recovery": relay_recovery,
         }
 
     def run_credential_free_tls_probe(self, role, mode):
         require(role in ("controller", "supervisor"),
                 "private transport probe role is invalid")
-        require(self.private_transport and self.sidecar_relay is not None
+        require(self.private_transport and role in self.sidecar_relays
                 and self.fixture_server_pubkey is not None,
                 "credential-free private transport probe is not prepared")
         pubkey = (self.fixture_wrong_server_pubkey if mode == "wrong-spki"
@@ -1652,7 +1733,8 @@ class Fixture:
                 "credential-free private transport SPKI control is not prepared")
         service_name = self.project + "-" + role
         probe_name = self.project + "-tls-probe-" + role + "-" + secrets.token_hex(4)
-        script = credential_free_tls_probe_script(self.gateway, mode)
+        script = credential_free_tls_probe_script(
+            self.role_gateway(role), self.trusted_service_addresses[role], mode)
         arguments = [
             "docker", "--host", LOCAL_DOCKER, "run", "--pull=never", "--rm",
             "--name", probe_name, "--label", LABEL + "=" + self.id,
@@ -1722,13 +1804,15 @@ class Fixture:
         modes = ("positive", "wrong-ca", "wrong-hostname", "wrong-spki",
                  "wrong-token", "unsigned-heartbeat")
         role_results = {}
-        before_all = self.sidecar_relay.snapshot()
+        cross_role = {}
         for role in ("controller", "supervisor"):
+            relay = self.sidecar_relays[role]
+            before_all = relay.snapshot()
             outcomes = {}
             for mode in modes:
-                before = self.sidecar_relay.snapshot()
+                before = relay.snapshot()
                 outcome = self.run_credential_free_tls_probe(role, mode)
-                after = self.sidecar_relay.snapshot()
+                after = relay.snapshot()
                 accepted = after["trusted_peer_roles"][role]["accepted"] - \
                     before["trusted_peer_roles"][role]["accepted"]
                 established = after["trusted_peer_roles"][role]["established"] - \
@@ -1744,12 +1828,32 @@ class Fixture:
                     "upstream_failures": upstream_failures,
                 }
             role_results[role] = outcomes
-        after_all = self.sidecar_relay.snapshot()
-        require(after_all["upstream_failures"] == before_all["upstream_failures"],
+            after_all = relay.snapshot()
+            require(after_all["upstream_failures"] == before_all["upstream_failures"],
                 "credential-free private transport probes had an upstream failure")
+            other = "supervisor" if role == "controller" else "controller"
+            other_relay = self.sidecar_relays[other]
+            denied_before = other_relay.snapshot()["denied"]
+            cross_outcome = self.run_transport_probe(
+                "container:" + self.project + "-" + role,
+                self.role_gateway(other), PRIVATE_SIDECAR_PORT, "closed")
+            denied_delta = other_relay.snapshot()["denied"] - denied_before
+            if cross_outcome == "peer-closed" and denied_delta == 1:
+                disposition = "reachable_then_other_role_acl_denied"
+            elif cross_outcome == "unreachable" and denied_delta == 0:
+                disposition = "cross_egress_unroutable_after_role_positive"
+            else:
+                raise GateError("cross-role relay denial was not independently verified")
+            cross_role[role + "_to_" + other] = {
+                "source_namespace_role": role,
+                "target_gateway": self.role_gateway(other),
+                "result": cross_outcome,
+                "target_relay_denied_delta": denied_delta,
+                "disposition": disposition,
+            }
         self.evidence["private_transport"]["credential_free_probe"] = {
             "local_authenticated_fixture_health": "private-combined",
-            "relay_endpoint": "exact internal controller bridge gateway:18443",
+            "local_authenticated_health_positive": True,
             "tls_identity": {
                 "hostname": "soyuz-fixture.test",
                 "scoped_ca_verified": True,
@@ -1758,7 +1862,28 @@ class Fixture:
             },
             "credential_free_probe_token_present": False,
             "nonroot_probe_uid": 65532,
+            "actual_route_by_role": {
+                role: {
+                    "network": self.soyuz_network if role == "controller"
+                    else self.supervisor_egress_network,
+                    "source_address": self.trusted_service_addresses[role],
+                    "gateway": self.role_gateway(role),
+                    "listener": self.role_gateway(role) + ":18443",
+                    "local_ip_reported_by_curl": self.trusted_service_addresses[role],
+                    "remote_ip_reported_by_curl": self.role_gateway(role),
+                } for role in ("controller", "supervisor")
+            },
             "role_results": role_results,
+            "peer_cross_role_attempts": cross_role,
+        }
+        self.evidence["private_transport"]["control_counts"] = {
+            "local_authenticated_health_positive": 1,
+            "role_tls_positive_403": 2,
+            "role_tls_negative": {
+                mode: 2 for mode in ("wrong-ca", "wrong-hostname", "wrong-spki",
+                                     "wrong-token", "unsigned-heartbeat")
+            },
+            "peer_cross_role_attempts": 2,
         }
 
     def mount(self, path, readonly=False):
@@ -1766,11 +1891,20 @@ class Fixture:
                 (",readonly" if readonly else "")]
 
     def base(self, role, *, ipv4_address=None):
+        network = self.soyuz_network
+        gateway = self.gateway
+        if self.private_transport:
+            if role in ("controller", "enroll"):
+                network = self.controller_internal_network
+                gateway = self.gateway
+            elif role == "supervisor":
+                network = self.supervisor_egress_network
+                gateway = self.supervisor_gateway
         args = ["create", "--name", self.project + "-" + role, "--label", LABEL + "=" + self.id,
-                "--network", self.soyuz_network]
+                "--network", network]
         if ipv4_address is not None:
             args.extend(["--ip", ipv4_address])
-        args.extend(["--add-host", "soyuz-fixture.test:" + self.gateway,
+        args.extend(["--add-host", "soyuz-fixture.test:" + gateway,
                      "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m",
                      "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                      "--user", str(os.getuid()) + ":" + str(os.getgid())])
@@ -1785,22 +1919,81 @@ class Fixture:
 
     def enroll(self):
         self.services_owned = True
-        result = docker("run", "--rm", "--network", self.soyuz_network,
-                        "--label", LABEL + "=" + self.id,
-                        "--add-host", "soyuz-fixture.test:" + self.gateway,
-                        "--read-only", "--cap-drop", "ALL",
-                        "--security-opt", "no-new-privileges", "--user",
-                        str(os.getuid()) + ":" + str(os.getgid()),
-                        *self.mount(self.state / "fleet-identity"), *self.mount(self.ca, True), RUNTIME,
-                        "enroll", "--origin", self.service_origin, "--worker-id", "lab_arm_1",
-                        "--directory", self.state / "fleet-identity", "--generation", "1",
-                        "--fixture-ca-file", self.ca, timeout=90)
+        name = self.project + "-enrollment"
+        if self.private_transport:
+            docker("create", "--name", name, "--label", LABEL + "=" + self.id,
+                   "--network", self.controller_internal_network,
+                   "--add-host", "soyuz-fixture.test:" + self.gateway,
+                   "--read-only", "--cap-drop", "ALL",
+                   "--security-opt", "no-new-privileges", "--user",
+                   str(os.getuid()) + ":" + str(os.getgid()),
+                   *self.mount(self.state / "fleet-identity"), *self.mount(self.ca, True), RUNTIME,
+                   "enroll", "--origin", self.service_origin, "--worker-id", "lab_arm_1",
+                   "--directory", self.state / "fleet-identity", "--generation", "1",
+                   "--fixture-ca-file", self.ca)
+            result = None
+            primary_error = None
+            cleanup_error = None
+            try:
+                docker("network", "connect", "--ip", self.controller_address,
+                       self.soyuz_network, name)
+                item = json.loads(docker("container", "inspect", name))[0]
+                require(trusted_service_network_matches(
+                    item, self.role_networks("controller"), self.gateway)
+                        and has_no_published_ports(item),
+                        "enrollment container does not match the controller network role")
+                address = private_service_reserved_address(
+                    item, self.soyuz_network, self.soyuz_subnet, self.gateway, "controller",
+                    expected_networks=self.role_networks("controller"))
+                require(address == self.controller_address,
+                        "enrollment container did not receive the reserved controller egress address")
+                self.start_role_relay("controller")
+                result = docker("start", "--attach", name, timeout=90)
+            except (GateError, OSError, ValueError) as error:
+                primary_error = error
+            try:
+                docker("rm", "-f", name, check=False)
+                remaining = docker("ps", "-aq", "--filter", "name=^/" + name + "$",
+                                   check=False)
+                require(not remaining, "scoped enrollment container cleanup could not be verified")
+            except (GateError, OSError, ValueError) as error:
+                cleanup_error = error
+            if primary_error is not None:
+                if cleanup_error is not None:
+                    raise GateError(
+                        "controller enrollment failed and its owned container cleanup is unverified"
+                    ) from primary_error
+                raise primary_error
+            if cleanup_error is not None:
+                raise GateError("controller enrollment container cleanup could not be verified") \
+                    from cleanup_error
+            require(result is not None, "controller enrollment returned no result")
+        else:
+            result = docker("run", "--rm", "--network", self.soyuz_network,
+                            "--label", LABEL + "=" + self.id,
+                            "--add-host", "soyuz-fixture.test:" + self.gateway,
+                            "--read-only", "--cap-drop", "ALL",
+                            "--security-opt", "no-new-privileges", "--user",
+                            str(os.getuid()) + ":" + str(os.getgid()),
+                            *self.mount(self.state / "fleet-identity"),
+                            *self.mount(self.ca, True), RUNTIME,
+                            "enroll", "--origin", self.service_origin, "--worker-id", "lab_arm_1",
+                            "--directory", self.state / "fleet-identity", "--generation", "1",
+                            "--fixture-ca-file", self.ca, timeout=90)
         match = re.search(r"Compare this public key in Soyuz Fleet before approval: ([0-9a-f]{64})", result)
         require(match and "Enrollment state: pending" in result, "enrollment was not pending")
         self.fingerprint = hashlib.sha256(bytes.fromhex(match.group(1))).hexdigest()
-        network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
-        require(private_network_matches(network, self.id),
-                "enrollment left an unexpected fixture network attachment")
+        if self.private_transport:
+            for network_name, internal in ((self.controller_internal_network, True),
+                                           (self.soyuz_network, False)):
+                network = json.loads(docker("network", "inspect", network_name))[0]
+                require(fixture_network_matches(network, self.id, internal=internal)
+                        and network.get("Containers") == {},
+                        "enrollment left an unexpected controller network attachment")
+        else:
+            network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
+            require(private_network_matches(network, self.id),
+                    "enrollment left an unexpected fixture network attachment")
 
     def create_services(self):
         identity = self.state / "fleet-identity/lab_arm_1-1.pk8"
@@ -1833,13 +2026,10 @@ class Fixture:
         require(sock.is_socket(), "local Docker Unix socket missing")
         self.services_owned = True
         if self.private_transport:
-            network = json.loads(docker("network", "inspect", self.soyuz_network))[0]
-            require(private_network_matches(network, self.id),
-                    "controller address reservation requires the empty run-owned bridge")
-            self.trusted_service_addresses = private_service_addresses(
-                self.soyuz_subnet, self.gateway, ("controller", "supervisor"))
-            self.controller_address = self.trusted_service_addresses["controller"]
-            self.supervisor_address = self.trusted_service_addresses["supervisor"]
+            require(self.trusted_service_addresses == {
+                "controller": self.controller_address,
+                "supervisor": self.supervisor_address,
+            }, "role-specific egress reservations were not prepared")
         for role, env, extra, entry in (
             ("supervisor", supervisor, ["--group-add", str(sock.stat().st_gid),
                 *self.mount(sock), *self.mount(self.workspace), *self.mount(self.repo, True),
@@ -1849,30 +2039,38 @@ class Fixture:
         ):
             name = self.project + "-" + role
             docker(*self.base(role, ipv4_address=(self.trusted_service_addresses.get(role)
-                                                  if self.private_transport else None)),
+                                                  if self.private_transport and role == "supervisor"
+                                                  else None)),
                    *shared, *extra, *self.env_args(env), *entry, RUNTIME)
             self.names.append(name)
+            if self.private_transport and role == "controller":
+                docker("network", "connect", "--ip", self.controller_address,
+                       self.soyuz_network, name)
             item = json.loads(docker("container", "inspect", name))[0]
             require(item.get("Image") == self.runtime_image_id,
                     "trusted service image identity differs from frozen runtime")
-            require(trusted_service_network_matches(item, self.soyuz_network, self.gateway),
+            require(trusted_service_network_matches(
+                item, self.role_networks(role), self.role_gateway(role)),
                     "trusted service network attachment or fixture route differs")
             if self.private_transport:
                 require(has_no_published_ports(item),
                         role + " unexpectedly configured host ports before start")
-                target = private_service_reserved_address(item, self.soyuz_network,
-                                                          self.soyuz_subnet, self.gateway, role)
+                target = private_service_reserved_address(
+                    item, self.soyuz_network if role == "controller" else self.supervisor_egress_network,
+                    self.role_subnet(role), self.role_gateway(role), role,
+                    expected_networks=self.role_networks(role))
                 require(target == self.trusted_service_addresses[role],
                         role + " did not receive its reserved exact peer address before start")
+                if role == "supervisor":
+                    self.start_role_relay("supervisor")
 
-        if self.private_transport and self.sidecar_relay is not None:
-            self.sidecar_relay.restrict_peers(
-                (self.controller_address + "/32", self.supervisor_address + "/32"),
-                peer_roles={self.controller_address: "controller",
-                            self.supervisor_address: "supervisor"},
-            )
-            self.evidence["private_transport"]["peer_allowlist_after_enrollment"] = \
-                "exact_controller_and_supervisor_ips"
+        if self.private_transport:
+            require(set(self.sidecar_relays) == {"controller", "supervisor"},
+                    "both role-specific relay listeners were not started")
+            self.evidence["private_transport"]["peer_allowlist"] = {
+                role: [self.trusted_service_addresses[role] + "/32"]
+                for role in ("controller", "supervisor")
+            }
             self.verify_private_transport_comparators()
 
         if self.private_transport:
@@ -1882,21 +2080,25 @@ class Fixture:
                 item = json.loads(docker("container", "inspect", name))[0]
                 require(item.get("Image") == self.runtime_image_id,
                         "trusted service image identity differs after start")
-                require(trusted_service_network_matches(item, self.soyuz_network, self.gateway),
+                require(trusted_service_network_matches(
+                    item, self.role_networks(role), self.role_gateway(role)),
                         "trusted service network attachment changed after start")
                 if role == "controller":
                     require(has_no_published_ports(item),
                             "controller unexpectedly published a host port")
-                    target = private_service_address(item, self.soyuz_network,
-                                                     self.soyuz_subnet, self.gateway)
+                    target = private_service_address(
+                        item, self.soyuz_network, self.soyuz_subnet, self.gateway,
+                        expected_networks=self.role_networks(role))
                     require(target == self.controller_address,
                             "controller address changed from its reserved exact peer address")
                     self.controller_proxy = LoopbackProxy(target, CONTROLLER_PORT)
                 else:
                     require(has_no_published_ports(item),
                             "supervisor unexpectedly published a host port")
-                    target = private_service_address(item, self.soyuz_network,
-                                                     self.soyuz_subnet, self.gateway, "supervisor")
+                    target = private_service_address(
+                        item, self.supervisor_egress_network, self.supervisor_subnet,
+                        self.supervisor_gateway, "supervisor",
+                        expected_networks=self.role_networks(role))
                     require(target == self.supervisor_address,
                             "supervisor address changed from its reserved exact peer address")
                     wait_for("supervisor IPC socket", lambda: (self.ipc / "supervisor.sock").is_socket(), 60)
@@ -2068,11 +2270,15 @@ class Fixture:
                                           self.project + "-" + role))[0]
                 require(item.get("Image") == self.runtime_image_id
                         and item.get("State", {}).get("Running") is True
-                        and trusted_service_network_matches(item, self.soyuz_network, self.gateway)
+                        and trusted_service_network_matches(
+                            item, self.role_networks(role), self.role_gateway(role))
                         and has_no_published_ports(item),
                         role + " identity or network changed after controller restart")
-                address = private_service_address(item, self.soyuz_network,
-                                                  self.soyuz_subnet, self.gateway, role)
+                address = private_service_address(
+                    item,
+                    self.soyuz_network if role == "controller" else self.supervisor_egress_network,
+                    self.role_subnet(role), self.role_gateway(role), role,
+                    expected_networks=self.role_networks(role))
                 require(address == self.trusted_service_addresses[role],
                         role + " address changed after controller restart")
         wait_for("restarted controller readiness", self.ready, 120)
@@ -2140,25 +2346,28 @@ class Fixture:
                 "manual_pending_invalid_busy_claim_vectors": "covered by existing combined entrypoint qualification",
             }
         if self.private_transport:
-            relay_counts = self.sidecar_relay.snapshot()
-            require(not relay_counts["expired"] and relay_counts["established"] > 0,
-                    "private transport relay expired or had no established TLS streams")
-            role_counts = relay_counts["trusted_peer_roles"]
-            require(set(role_counts) == {"controller", "supervisor"}
-                    and all(role_counts[role]["accepted"] > 0
-                            and role_counts[role]["established"] > 0
-                            and role_counts[role]["upstream_failures"] == 0
-                            for role in ("controller", "supervisor")),
-                    "controller and supervisor did not both use the exact-peer private route")
+            relay_counts = {role: self.sidecar_relays[role].snapshot()
+                            for role in ("controller", "supervisor")}
+            require(all(not counts["expired"] and counts["established"] > 0
+                        for counts in relay_counts.values()),
+                    "role-specific private relay expired or had no established streams")
+            role_counts = {role: counts["trusted_peer_roles"].get(role, {})
+                           for role, counts in relay_counts.items()}
+            require(all(set(counts) == {"accepted", "established", "upstream_failures"}
+                        and counts["accepted"] > 0 and counts["established"] > 0
+                        and counts["upstream_failures"] == 0
+                        for counts in role_counts.values()),
+                    "controller and supervisor did not use only their exact-peer relay listener")
             require(tcp_listener_addresses(self.private_tunnel_port) ==
                     [f"127.0.0.1:{self.private_tunnel_port}"],
                     "reverse tunnel listener changed address during lifecycle")
             relay_listeners = set(tcp_listener_addresses(PRIVATE_SIDECAR_PORT))
             require(relay_listeners == {
                 f"{self.gateway}:{PRIVATE_SIDECAR_PORT}",
+                f"{self.supervisor_gateway}:{PRIVATE_SIDECAR_PORT}",
                 f"127.0.0.1:{PRIVATE_SIDECAR_PORT}",
             },
-                    "private relay listener changed address during lifecycle")
+                    "role relay listeners changed address during lifecycle")
             self.evidence["private_transport"]["relay_counts"] = relay_counts
             self.evidence["private_transport"]["trusted_peer_roles"] = role_counts
             self.evidence["private_transport"]["actual_lifecycle"] = {
@@ -2172,8 +2381,11 @@ class Fixture:
     def capture_diagnostics(self):
         """Capture bounded, allowlisted state before scoped teardown."""
         diagnostics = {}
-        if self.sidecar_relay is not None:
-            diagnostics["private_transport_relay"] = self.sidecar_relay.snapshot()
+        if self.sidecar_relays:
+            diagnostics["private_transport_relays"] = {
+                role: relay.snapshot() for role, relay in self.sidecar_relays.items()
+                if hasattr(relay, "snapshot")
+            }
         for role in ("controller", "supervisor"):
             name = self.project + "-" + role
             try:
@@ -2311,16 +2523,17 @@ class Fixture:
         for proxy in (self.proxy, self.controller_proxy):
             if proxy is not None:
                 proxy.close()
-        if self.sidecar_relay is not None:
-            relay = self.sidecar_relay
-            def stop_relay():
+        for role, relay in tuple(self.sidecar_relays.items()):
+            def stop_relay(role=role, relay=relay):
                 relay.close()
-                require(relay.snapshot()["active"] == 0,
-                        "owned private relay retained an active stream")
-                require(not tcp_listener_addresses(relay.port),
-                        "owned private relay listener remains after cleanup")
+                if hasattr(relay, "snapshot"):
+                    require(relay.snapshot()["active"] == 0,
+                            role + " owned private relay retained an active stream")
+                require(f"{self.role_gateway(role)}:{PRIVATE_SIDECAR_PORT}" not in
+                        tcp_listener_addresses(PRIVATE_SIDECAR_PORT),
+                        role + " private relay listener remains after cleanup")
             attempt(stop_relay)
-            self.sidecar_relay = None
+            self.sidecar_relays.pop(role, None)
         for sentinel in self.transport_sentinels:
             attempt(sentinel.close)
             attempt(lambda sentinel=sentinel: require(
@@ -2362,23 +2575,29 @@ class Fixture:
                                      network], check=False).returncode != 0,
                             "owned transport comparator network remains")
             attempt(verify_transport_networks_removed)
-        if self.soyuz_network_owned:
-            def remove_private_network():
+        for network in tuple(self.fixture_networks_owned):
+            def remove_fixture_network(network=network):
                 inspected = command(["docker", "--host", LOCAL_DOCKER, "network", "inspect",
-                                     self.soyuz_network], check=False)
+                                     network], check=False)
                 if inspected.returncode:
                     return
                 item = json.loads(inspected.stdout)[0]
-                require(item.get("Labels", {}).get(LABEL) == self.id
-                        and item.get("Internal") is True and item.get("Driver") == "bridge"
+                internal = self.fixture_network_profiles[network]
+                require(fixture_network_matches(item, self.id, internal=internal)
                         and item.get("Containers") == {},
-                        "scoped Soyuz network changed or still has attachments")
-                docker("network", "rm", self.soyuz_network)
-            attempt(remove_private_network)
-            def verify_private_network_removed():
-                listed = docker("network", "ls", "-q", "--filter", "label=" + LABEL + "=" + self.id)
-                require(not listed, "scoped Soyuz network remains")
-            attempt(verify_private_network_removed)
+                        "run-owned fixture network changed or still has attachments")
+                docker("network", "rm", network)
+            attempt(remove_fixture_network)
+        if self.fixture_networks_owned:
+            def verify_fixture_networks_removed():
+                for network in self.fixture_networks_owned:
+                    require(command(["docker", "--host", LOCAL_DOCKER, "network", "inspect",
+                                     network], check=False).returncode != 0,
+                            "run-owned fixture network remains")
+                listed = docker("network", "ls", "-q", "--filter",
+                                "label=" + LABEL + "=" + self.id)
+                require(not listed, "labeled fixture network remains")
+            attempt(verify_fixture_networks_removed)
         return not failures
 
 
@@ -2403,6 +2622,11 @@ def main():
     stage = "host guard"
     try:
         guard_host(os.environ, os.uname().machine, os.uname().sysname)
+        qualification_commit = command(["git", "-C", ROOT, "rev-parse", "HEAD"]).stdout.strip()
+        require(re.fullmatch(r"[0-9a-f]{40}", qualification_commit) is not None,
+                "qualification checkout commit is unavailable")
+        evidence["qualification_source_commit"] = qualification_commit
+        evidence["frozen_runtime_attestation_source_commit"] = SOURCE_COMMIT
         scratch = Path(tempfile.mkdtemp(prefix="rf-combined-", dir=os.environ.get("RUNNER_TEMP"))).resolve()
         fixture = Fixture(scratch, args.soyuz_source.resolve(), private_sidecar=args.private_sidecar,
                           private_transport=args.private_transport)
@@ -2412,9 +2636,6 @@ def main():
         fixture.start_soyuz()
         stage = "mock broker"
         fixture.prepare_broker()
-        if fixture.private_transport:
-            stage = "private transport TLS controls"
-            fixture.private_transport_tls_controls()
         stage = "pending enrollment"
         fixture.enroll()
         if not fixture.private_sidecar:
@@ -2422,6 +2643,8 @@ def main():
         stage = "standalone services"
         fixture.create_services()
         if fixture.private_transport:
+            stage = "private transport TLS controls"
+            fixture.private_transport_tls_controls()
             stage = "credential-free private transport probes"
             fixture.private_transport_tls_probes()
         stage = "signed lifecycle and replay"
