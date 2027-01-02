@@ -127,22 +127,39 @@ rustc --edition=2021 --deny warnings -O \
 chmod 0555 <window-temp>/private-transport-probe
 ```
 
-Run a short-lived positive sentinel on the exact controller bridge gateway at a separate, unused high port. Bound it only to that address, record the PID and port, and stop it after comparators. The sentinel is a disposable TCP/HTTP `200` marker; it is not the fixture’s health route or an unauthenticated sidecar endpoint. Its lifetime must be shorter than the approved window.
+Run the existing probe helper in `serve` mode on the exact controller bridge gateway at a separate, unused high port. It binds the supplied address only, returns a disposable TCP/HTTP `200` marker, and exits after 300 seconds or 128 requests. It is not the fixture’s health route or an unauthenticated sidecar endpoint. Verify the observed listener is exactly `<controller-bridge-gateway>:<sentinel-port>`:
+
+```sh
+<window-temp>/private-transport-probe <controller-bridge-gateway> <sentinel-port> serve \
+  > <window-temp>/controller-sentinel.log 2>&1 &
+sentinel_pid=$!
+```
+
+Wait for the exact `sentinel-ready <controller-bridge-gateway>:<sentinel-port>` line and inspect `ss -ltn`. Do not continue if the process exits or binds another address. Use a separate unique port for the other-bridge sentinel. The probe helper’s 300-second deadline bounds each sentinel even if the operator loses the terminal.
 
 For each comparator, first prove its own network path with the helper’s `http-ok` mode. Then attempt the relay port `18443` with the helper’s `closed` mode. For a conclusive relay ACL denial, isolate that one untrusted attempt in a fresh relay instance, retain the relay’s final summary after SIGINT, and require the denied count to increase by exactly one while `active` is zero. Before each attempt, verify both trusted controller and supervisor source probes still get their expected TLS `403` and increment their own accepted/established role counts. Restart the relay with the same two `/32` allowlist and continue.
 
 1. **Same-bridge sibling:** start one disposable probe on the existing controller bridge (not in either trusted service namespace), with the pinned runtime probe image, read-only binary mount, UID 65532, dropped capabilities, no published ports, and a unique label. Its positive `http-ok` request to the controller-gateway sentinel must pass. Its `closed` request to `<gateway>:18443` must reach the relay and be closed; the fresh relay summary must show `denied=1`. If the sentinel passes but the relay count does not increase, stop: the ACL denial was not proved.
 
-2. **Isolated worker-shaped comparator:** first inspect the existing runtime worker network read-only and record its `internal=true`, `EnableIPv6=false`, and both bridge gateway modes `isolated`. Do not attach a probe to or alter that network. Create a uniquely named, test-owned bridge with an unused non-overlapping private subnet, `internal=true`, IPv6 disabled, and these exact options:
+2. **Isolated worker-shaped comparator:** first inspect the existing runtime worker network read-only and record its `internal=true`, `EnableIPv6=false`, and both bridge gateway modes `isolated`. Do not attach a probe to or alter that network. Choose an unused non-overlapping private subnet after checking host routes and all Docker network IPAM. Create a uniquely named, test-owned bridge with `internal=true`, IPv6 disabled, and these exact options:
 
    ```sh
    --opt com.docker.network.bridge.gateway_mode_ipv4=isolated \
    --opt com.docker.network.bridge.gateway_mode_ipv6=isolated
    ```
 
-   Inspect the newly created network and require every field before attaching two disposable containers: a `private-transport-probe` sentinel and a source probe. Neither container has published ports or credentials. The source’s `http-ok` request to its own sentinel must pass. Then attempt `<controller-bridge-gateway>:18443`. If the relay’s denied counter increases by one, record `reachable_then_peer_acl_denied`. If it cannot reach the relay, record `cross_network_unroutable_after_worker_positive_control`; do not call that an ACL denial. Any profile mismatch, missing source positive, or unclear result stops full qualification. Remove only this labeled comparator network and its containers after the test.
+   ```sh
+   docker network create --driver bridge --internal \
+     --subnet <unused-worker-comparator-subnet> --gateway <worker-comparator-gateway> \
+     --label io.rusty-fossil.transport-window=<unique-window-id> \
+     --opt com.docker.network.bridge.gateway_mode_ipv4=isolated \
+     --opt com.docker.network.bridge.gateway_mode_ipv6=isolated \
+     <unique-worker-comparator-network>
+   ```
 
-3. **Other bridge:** create one temporary test-owned internal bridge on a non-overlapping subnet, IPv6 disabled, with no gateway-mode change. Start a sentinel and source probe attached only to that bridge. The source must first pass its own sentinel positive control. Then attempt the controller gateway relay. Require and record either `denied=1` from a reachable relay attempt or `unroutable` after the independent positive control. Do not call a silent route failure an ACL denial. Remove only this labeled network and its containers.
+   Inspect the newly created network and require `Driver=bridge`, `Internal=true`, `EnableIPv6=false`, the exact subnet/gateway, both isolated gateway modes, the unique label, and no unexpected attachments before starting either probe. Start the sentinel as an unprivileged, no-published-port container attached only to this network, mounting the probe binary read-only and running `<binary> <sentinel-alias> 18765 serve`; the helper exits within 300 seconds. Start a second disposable container with the same restrictions and run `<binary> <sentinel-alias> 18765 http-ok`; that positive must pass. Then run `<binary> <controller-bridge-gateway> 18443 closed`. If the relay’s denied counter increases by one, record `reachable_then_peer_acl_denied`. If it cannot reach the relay, record `cross_network_unroutable_after_worker_positive_control`; do not call that an ACL denial. Any profile mismatch, missing source positive, or unclear result stops full qualification. Remove only this labeled comparator network and its containers after the test.
+
+3. **Other bridge:** create one temporary test-owned internal bridge on a non-overlapping subnet, IPv6 disabled, with no gateway-mode change. Inspect its label, subnet, gateway, and attachments. Bind a second host sentinel only to that bridge’s gateway at a distinct unused port. Start one unprivileged source probe attached only to this bridge and require its `http-ok` request to its own gateway sentinel to pass. Then run its `closed` request to the controller gateway relay. Require and record either `denied=1` from a reachable relay attempt or `unroutable` after the independent positive control. Do not call a silent route failure an ACL denial. Remove only this labeled network and its containers.
 
 4. **Physical LAN:** this is not represented by the hosted synthetic LAN-equivalent test. From the separately approved independent LAN host, first call the short-lived sentinel bound specifically to the controller bridge gateway address. If that exact source cannot receive the sentinel’s `200`, stop the LAN check and mark physical transport qualification incomplete. If it can, send a credential-free TCP probe to that same gateway on relay port `18443` while one fresh relay instance is running. Require the relay to close it and its final summary to show `denied=1`; a failed connection without a denial count does not prove an ACL. Do not add routes, open firewall rules, bind the relay to a LAN address, or use another host as a substitute.
 

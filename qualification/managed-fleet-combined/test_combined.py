@@ -284,6 +284,7 @@ class GateTests(unittest.TestCase):
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", workflow)
         self.assertIn("github.event.pull_request.draft == false", workflow)
         self.assertIn("Prestage the digest-pinned native ARM64 curl probe", workflow)
+        self.assertIn("curl\\ 8.24.0\\ *", workflow)
         self.assertIn("test_private_password_ssh.py", workflow)
 
     def test_private_sidecar_lifecycle_runs_through_its_loopback_entrypoint(self):
@@ -500,7 +501,7 @@ class GateTests(unittest.TestCase):
         fixture.gateway = "172.28.0.1"
         fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
         fixture.fixture_server_pubkey = Path(__file__).resolve()
-        fixture.fixture_wrong_server_pubkey = Path(__file__).resolve()
+        fixture.fixture_wrong_server_pubkey = HERE / "run_combined.py"
         fixture.env = {"PATH": "/usr/bin", "HOME": "/tmp/isolated-home"}
         marker = "credential_free_tls_http_403 1"
         completed = subprocess.CompletedProcess([], 0, marker + "\n", "")
@@ -523,6 +524,28 @@ class GateTests(unittest.TestCase):
         self.assertNotIn("Authorization:", " ".join(argv))
         self.assertEqual(invoke.call_args_list[0].kwargs["env"], fixture.env)
         self.assertIn("--filter", invoke.call_args_list[2].args[0])
+
+    def test_wrong_spki_probe_mounts_only_the_unmatched_public_key(self):
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.private_transport = True
+        fixture.sidecar_relay = object()
+        fixture.project = "rf-transport-test"
+        fixture.id = "synthetic-instance"
+        fixture.gateway = "172.28.0.1"
+        fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
+        fixture.fixture_server_pubkey = Path(__file__).resolve()
+        fixture.fixture_wrong_server_pubkey = HERE / "run_combined.py"
+        fixture.env = {"PATH": "/usr/bin", "HOME": "/tmp/isolated-home"}
+        completed = subprocess.CompletedProcess([], 0, "credential_free_wrong_spki_denied 1\n", "")
+        empty = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(combined, "command", side_effect=[completed, empty, empty]) as invoke:
+            self.assertEqual(fixture.run_credential_free_tls_probe("controller", "wrong-spki"),
+                             "credential_free_wrong_spki_denied 1")
+        argv = invoke.call_args_list[0].args[0]
+        joined = " ".join(argv)
+        self.assertIn("src=" + str(fixture.fixture_wrong_server_pubkey), joined)
+        self.assertIn("dst=/run/wrong-fixture-server-pubkey.pem,readonly", joined)
+        self.assertNotIn("fixture-wrong-server.key", joined)
 
     def test_credential_free_probe_fails_if_owned_container_cleanup_is_unverified(self):
         fixture = combined.Fixture.__new__(combined.Fixture)
@@ -602,8 +625,21 @@ class GateTests(unittest.TestCase):
             "HTTP 403",
             "8.24.0",
             "synthetic LAN-equivalent",
+            "Same-bridge sibling",
+            "Isolated worker-shaped comparator",
+            "Physical LAN",
+            "Tunnel and relay loss controls",
+            "denied=1",
+            "Do not claim full physical qualification",
         ):
             self.assertIn(expected, runbook)
+
+    def test_transport_probe_sentinel_has_exact_bind_and_hard_limits(self):
+        source = (HERE.parents[1] / "qualification/fleet-conformance/private_transport_probe.rs").read_text()
+        self.assertIn("TcpListener::bind(address)", source)
+        self.assertIn("Duration::from_secs(300)", source)
+        self.assertIn("accepted < 128", source)
+        self.assertIn("set_nonblocking(true)", source)
 
     def test_private_registry_readback_is_exercised_across_the_synthetic_lifecycle(self):
         harness = (HERE / "run_combined.py").read_text()

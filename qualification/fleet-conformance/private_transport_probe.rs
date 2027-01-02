@@ -4,7 +4,8 @@ use std::env;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -40,12 +41,23 @@ fn main() -> ExitCode {
                 return ExitCode::from(12);
             }
         };
+        if listener.set_nonblocking(true).is_err() {
+            eprintln!("sentinel listener mode could not be set");
+            return ExitCode::from(12);
+        }
         println!("sentinel-ready {}", address);
-        for connection in listener.incoming() {
-            let mut stream = match connection {
-                Ok(value) => value,
-                Err(_) => continue,
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut accepted = 0u32;
+        while Instant::now() < deadline && accepted < 128 {
+            let mut stream = match listener.accept() {
+                Ok((value, _)) => value,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                Err(_) => break,
             };
+            accepted += 1;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut request = [0_u8; 1024];
             let _ = stream.read(&mut request);
@@ -53,6 +65,7 @@ fn main() -> ExitCode {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
             );
         }
+        println!("sentinel-stopped accepted={accepted}");
         return ExitCode::SUCCESS;
     }
     let mut stream = match TcpStream::connect_timeout(&address, Duration::from_secs(2)) {
