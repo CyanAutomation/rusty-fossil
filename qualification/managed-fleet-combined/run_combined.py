@@ -1497,7 +1497,8 @@ class Fixture:
             return outcome
         if result.returncode == 10 and outcome == "unreachable":
             return outcome
-        raise GateError("private transport network probe failed its outcome check")
+        raise GateError("private transport network probe failed its outcome check: "
+                        + (outcome or "empty result") + " (exit " + str(result.returncode) + ")")
 
     def start_network_sentinel(self, network, alias):
         name = self.project + "-sentinel-" + secrets.token_hex(4)
@@ -1529,7 +1530,7 @@ class Fixture:
         expected_line = "sentinel-ready " + str(address) + ":" + str(port)
         wait_for("scoped network positive sentinel", lambda:
                  expected_line in docker("logs", name, env=self.env, check=False), 10)
-        return name, alias, port
+        return name, str(address), port
 
     def stop_network_sentinel(self, name):
         inspected = command(["docker", "--host", LOCAL_DOCKER, "container", "inspect", name],
@@ -1628,18 +1629,18 @@ class Fixture:
                 and worker_network.get("Options", {}).get(
                     "com.docker.network.bridge.gateway_mode_ipv6") == "isolated",
                 "existing worker network isolation changed")
-        sentinel_name, worker_alias, worker_port = self.start_network_sentinel(
+        sentinel_name, worker_host, worker_port = self.start_network_sentinel(
             worker_name, "rf-worker-transport-sentinel")
         try:
             worker_positive = self.run_transport_probe(
-                worker_name, worker_alias, worker_port, "http-ok")
+                worker_name, worker_host, worker_port, "http-ok")
             require(worker_positive == "http-ok",
-                    "worker network scoped sentinel positive control failed")
+                    "worker network scoped sentinel positive control failed: " + worker_positive)
         finally:
             self.stop_network_sentinel(sentinel_name)
 
         comparators = (
-            ("isolated_worker", worker_name, worker_alias, worker_port),
+            ("isolated_worker", worker_name, worker_host, worker_port),
             ("other_bridge", other_name, other_gateway, other_sentinel.port),
             ("synthetic_lan_equivalent", lan_name, lan_gateway, lan_sentinel.port),
         )

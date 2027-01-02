@@ -458,6 +458,42 @@ class GateTests(unittest.TestCase):
         self.assertIn("--network", argv)
         self.assertIn("isolated-worker", argv)
 
+    def test_network_sentinel_returns_its_inspected_ip_for_positive_probe(self):
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.project = "rf-transport-test"
+        fixture.id = "test-instance"
+        fixture.transport_probe_binary = Path("/tmp/private-transport-probe")
+        fixture.env = {}
+        network = "isolated-worker"
+        address = "172.28.0.12"
+        events = []
+
+        def fake_docker(*args, **kwargs):
+            events.append(args)
+            if args[:2] == ("container", "inspect"):
+                item = {
+                    "Config": {"Labels": {combined.LABEL: fixture.id},
+                               "User": "65532:65532"},
+                    "HostConfig": {"NetworkMode": network, "Privileged": False,
+                                   "CapDrop": ["ALL"], "PortBindings": {}},
+                    "NetworkSettings": {"Ports": None, "Networks": {
+                        network: {"IPAddress": address},
+                    }},
+                }
+                return json.dumps([item])
+            if args[0] == "logs":
+                return f"sentinel-ready {address}:18765\n"
+            return ""
+
+        with patch.object(combined, "docker", side_effect=fake_docker):
+            name, host, port = fixture.start_network_sentinel(network, "rf-sentinel")
+        self.assertEqual(host, address)
+        self.assertEqual(port, 18765)
+        self.assertEqual(events[0][0], "run")
+        self.assertEqual(events[1][:2], ("container", "inspect"))
+        self.assertEqual(events[2][0], "logs")
+        self.assertEqual(name, events[1][2])
+
     def test_credential_free_tls_probe_is_strict_and_expects_authenticated_route_denial(self):
         script = combined.credential_free_tls_probe_script("172.28.0.1", "172.28.0.254")
         self.assertIn("--cacert /run/fixture-ca.pem", script)
