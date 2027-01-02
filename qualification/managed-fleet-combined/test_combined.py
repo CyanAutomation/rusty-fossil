@@ -1,21 +1,26 @@
 """Offline tests for the hosted-only qualification gate."""
 import importlib.util
+import importlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import ipaddress
 import json
+import os
 import ssl
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "fleet-conformance"))
 SPEC = importlib.util.spec_from_file_location("combined", HERE / "run_combined.py")
 combined = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(combined)
+transport_ssh = importlib.import_module("private_transport_ssh")
 
 
 class GateTests(unittest.TestCase):
@@ -278,6 +283,9 @@ class GateTests(unittest.TestCase):
         self.assertIn("if-no-files-found: error", workflow)
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", workflow)
         self.assertIn("github.event.pull_request.draft == false", workflow)
+        self.assertIn("Prestage the digest-pinned native ARM64 curl probe", workflow)
+        self.assertIn("curl\\ 8.24.0\\ *", workflow)
+        self.assertIn("test_private_password_ssh.py", workflow)
 
     def test_private_sidecar_lifecycle_runs_through_its_loopback_entrypoint(self):
         workflow = (HERE.parents[1] / ".github/workflows/managed-fleet-combined.yml").read_text()
@@ -298,7 +306,10 @@ class GateTests(unittest.TestCase):
         harness = (HERE / "run_combined.py").read_text()
         relay = (HERE.parents[1] / "qualification/fleet-conformance/private_reverse_transport.py").read_text()
         self.assertIn("--private-transport", workflow)
-        self.assertEqual(workflow.count("Stage a run-local OpenSSH server binary"), 1)
+        self.assertEqual(workflow.count("hosted sshd prerequisite missing"), 2)
+        self.assertEqual(workflow.count("apt-get download"), 0)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false", workflow)
+        self.assertIn("attestations: read", workflow)
         self.assertIn("-p 'test_combined.py'", workflow)
         self.assertIn('"GatewayPorts no"', harness)
         self.assertIn('sshd_binary = shutil.which("sshd")', harness)
@@ -362,6 +373,276 @@ class GateTests(unittest.TestCase):
         self.assertEqual(argv[:4], ["docker", "--host", combined.LOCAL_DOCKER, "run"])
         self.assertIn("--network", argv)
         self.assertIn("isolated-worker", argv)
+
+    def test_credential_free_tls_probe_is_strict_and_expects_authenticated_route_denial(self):
+        script = combined.credential_free_tls_probe_script("172.28.0.1")
+        self.assertIn("--cacert /run/fixture-ca.pem", script)
+        self.assertIn("--pinnedpubkey /run/fixture-server-pubkey.pem", script)
+        self.assertIn("--resolve soyuz-fixture.test:18443:172.28.0.1", script)
+        self.assertIn("%{http_code} %{ssl_verify_result} %{remote_ip}", script)
+        self.assertIn("403 0 172.28.0.1", script)
+        self.assertIn("/health", script)
+        for forbidden in ("--insecure", "RF_FIXTURE_CONTROL", "x-rf-fixture-control",
+                          "auth-token", "Authorization:"):
+            self.assertNotIn(forbidden, script)
+        for mode, expected in (
+            ("wrong-ca", "60 172.28.0.1"),
+            ("wrong-hostname", "60 172.28.0.1"),
+            ("wrong-spki", "90 172.28.0.1"),
+            ("wrong-token", "403 0 172.28.0.1"),
+            ("unsigned-heartbeat", "401 0 172.28.0.1"),
+        ):
+            with self.subTest(mode=mode):
+                control = combined.credential_free_tls_probe_script("172.28.0.1", mode)
+                self.assertIn(expected, control)
+                self.assertNotIn("--insecure", control)
+                self.assertNotIn("RF_FIXTURE_CONTROL", control)
+                self.assertNotIn("auth-token", control)
+        with self.assertRaises(combined.GateError):
+            combined.credential_free_tls_probe_script("0.0.0.0")
+
+    def test_tls_denial_shell_fails_closed_for_real_generated_script(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary_dir = Path(directory)
+            (binary_dir / "curl").write_text(
+                "#!/bin/sh\nprintf '%s %s' \"$FAKE_CURL_EXIT_CODE\" \"$FAKE_CURL_REMOTE_IP\"\n"
+                "exit \"$FAKE_CURL_EXIT_CODE\"\n")
+            (binary_dir / "curl").chmod(0o755)
+            (binary_dir / "id").write_text("#!/bin/sh\nprintf '65532\\n'\n")
+            (binary_dir / "id").chmod(0o755)
+            for mode, expected_code in (("wrong-ca", 60), ("wrong-hostname", 60),
+                                        ("wrong-spki", 90)):
+                script = combined.credential_free_tls_probe_script("172.28.0.1", mode)
+                for code in (0, 7, 28, 60):
+                    with self.subTest(mode=mode, curl_code=code, peer="incorrect"):
+                        result = subprocess.run(
+                            ["/bin/sh", "-c", script], text=True, capture_output=True,
+                            env=dict(os.environ, PATH=directory, FAKE_CURL_EXIT_CODE=str(code),
+                                     FAKE_CURL_REMOTE_IP="172.28.0.99"), check=False)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("credential_free_wrong_", result.stdout)
+                with self.subTest(mode=mode, curl_code=expected_code, peer="exact"):
+                    result = subprocess.run(
+                        ["/bin/sh", "-c", script], text=True, capture_output=True,
+                        env=dict(os.environ, PATH=directory,
+                                 FAKE_CURL_EXIT_CODE=str(expected_code),
+                                 FAKE_CURL_REMOTE_IP="172.28.0.1"), check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("credential_free_wrong_", result.stdout)
+
+    def test_curl_probe_image_exact_version_has_write_out_exitcode_support(self):
+        self.assertEqual(combined.require_curl_probe_version(
+            "curl 8.24.0 (aarch64-linux-gnu) libcurl/8.24.0\n"), "8.24.0")
+        for output in ("curl 7.74.0 (old)\n", "curl 8.25.0 (different pin)\n", "curl unknown\n"):
+            with self.subTest(output=output), self.assertRaises(combined.GateError):
+                combined.require_curl_probe_version(output)
+
+    def test_curl_probe_image_is_index_pinned_and_native_arm_child_pinned(self):
+        manifest = {"manifests": [
+            {"platform": {"os": "linux", "architecture": "amd64"},
+             "digest": "sha256:" + "a" * 64},
+            {"platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+             "digest": combined.CURL_PROBE_CHILD},
+        ]}
+        self.assertEqual(combined.platform_child(manifest), combined.CURL_PROBE_CHILD)
+        self.assertTrue(combined.CURL_PROBE_IMAGE.startswith("quay.io/curl/curl@sha256:"))
+        self.assertEqual(len(combined.CURL_PROBE_CHILD), len("sha256:") + 64)
+
+    def test_password_ssh_options_remain_interactive_strict_and_keyless(self):
+        options = transport_ssh.operator_password_ssh_options()
+        self.assertEqual(transport_ssh.SSH_WINDOW_SECONDS, 900)
+        self.assertIn("-oBatchMode=no", options)
+        self.assertIn("-oPubkeyAuthentication=no", options)
+        self.assertIn("-oPreferredAuthentications=password,keyboard-interactive", options)
+        self.assertNotIn("-oBatchMode=yes", options)
+        self.assertFalse(any(option == "-i" or option.startswith("-oIdentityFile=")
+                             for option in options))
+        with tempfile.TemporaryDirectory() as directory:
+            known_hosts = Path(directory) / "known_hosts"
+            known_hosts.write_text("[agentlab.test]:22 ssh-ed25519 synthetic-host-key\n")
+            command = transport_ssh.build_ssh_command(
+                "password", "agentlab.test", "fixture-user", known_hosts)
+            self.assertEqual(command[0:4], ["ssh", "-F", "/dev/null", "-N"])
+            self.assertIn("-oStrictHostKeyChecking=yes", command)
+            self.assertIn("-oExitOnForwardFailure=yes", command)
+            self.assertIn("-R", command)
+            self.assertIn("127.0.0.1:18444:127.0.0.1:18443", command)
+            self.assertFalse(any(argument == "-i" or argument.startswith("-oIdentityFile=")
+                                 for argument in command))
+            self.assertNotIn("synthetic-secret", " ".join(command))
+            self.assertFalse(any("Password=" in argument or "sshpass" in argument
+                                 for argument in command))
+            with self.assertRaises(ValueError):
+                transport_ssh.build_ssh_command(
+                    "password", "agentlab.test", "fixture-user", known_hosts,
+                    identity=Path(directory) / "identity")
+            unattended = subprocess.run(
+                [sys.executable, str(HERE.parents[1] / "qualification/fleet-conformance/private_transport_ssh.py"),
+                 "password", "--host", "agentlab.test", "--account", "fixture-user",
+                 "--known-hosts", str(known_hosts)], text=True, capture_output=True, check=False)
+            self.assertEqual(unattended.returncode, 78)
+            self.assertIn("operator_authentication_needed", unattended.stderr)
+            identity = Path(directory) / "approved-identity"
+            identity.write_text("synthetic private identity placeholder")
+            identity.chmod(0o600)
+            key_command = transport_ssh.build_ssh_command(
+                "key", "agentlab.test", "fixture-user", known_hosts, identity=identity)
+            self.assertIn("-oBatchMode=yes", key_command)
+            self.assertIn("-oIdentitiesOnly=yes", key_command)
+            self.assertIn("-oIdentityAgent=none", key_command)
+            self.assertIn(str(identity), key_command)
+
+    def test_credential_free_probe_runs_with_shared_exact_peer_network_and_no_environment_token(self):
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.private_transport = True
+        fixture.sidecar_relay = object()
+        fixture.project = "rf-transport-test"
+        fixture.id = "synthetic-instance"
+        fixture.gateway = "172.28.0.1"
+        fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
+        fixture.fixture_server_pubkey = Path(__file__).resolve()
+        fixture.fixture_wrong_server_pubkey = HERE / "run_combined.py"
+        fixture.env = {"PATH": "/usr/bin", "HOME": "/tmp/isolated-home"}
+        marker = "credential_free_tls_http_403 1"
+        completed = subprocess.CompletedProcess([], 0, marker + "\n", "")
+        listed = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(combined, "command", side_effect=[completed, listed, listed]) as invoke:
+            self.assertEqual(fixture.run_credential_free_tls_probe("controller", "positive"), marker)
+        argv = invoke.call_args_list[0].args[0]
+        self.assertIn("--pull=never", argv)
+        self.assertIn("container:rf-transport-test-controller", argv)
+        self.assertIn("--read-only", argv)
+        self.assertIn("--cap-drop", argv)
+        self.assertIn("ALL", argv)
+        self.assertIn("65532:65532", argv)
+        self.assertIn(combined.CURL_PROBE_IMAGE, argv)
+        self.assertNotIn("--env", argv)
+        self.assertFalse(any(value.startswith("-e") for value in argv))
+        self.assertIn("/run/fixture-ca.pem", " ".join(argv))
+        self.assertIn("/run/fixture-server-pubkey.pem", " ".join(argv))
+        self.assertNotIn("control-token", " ".join(argv))
+        self.assertNotIn("Authorization:", " ".join(argv))
+        self.assertEqual(invoke.call_args_list[0].kwargs["env"], fixture.env)
+        self.assertIn("--filter", invoke.call_args_list[2].args[0])
+
+    def test_wrong_spki_probe_mounts_only_the_unmatched_public_key(self):
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.private_transport = True
+        fixture.sidecar_relay = object()
+        fixture.project = "rf-transport-test"
+        fixture.id = "synthetic-instance"
+        fixture.gateway = "172.28.0.1"
+        fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
+        fixture.fixture_server_pubkey = Path(__file__).resolve()
+        fixture.fixture_wrong_server_pubkey = HERE / "run_combined.py"
+        fixture.env = {"PATH": "/usr/bin", "HOME": "/tmp/isolated-home"}
+        completed = subprocess.CompletedProcess([], 0, "credential_free_wrong_spki_denied 1\n", "")
+        empty = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(combined, "command", side_effect=[completed, empty, empty]) as invoke:
+            self.assertEqual(fixture.run_credential_free_tls_probe("controller", "wrong-spki"),
+                             "credential_free_wrong_spki_denied 1")
+        argv = invoke.call_args_list[0].args[0]
+        joined = " ".join(argv)
+        self.assertIn("src=" + str(fixture.fixture_wrong_server_pubkey), joined)
+        self.assertIn("dst=/run/wrong-fixture-server-pubkey.pem,readonly", joined)
+        self.assertNotIn("fixture-wrong-server.key", joined)
+
+    def test_credential_free_probe_fails_if_owned_container_cleanup_is_unverified(self):
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.private_transport = True
+        fixture.sidecar_relay = object()
+        fixture.project = "rf-transport-test"
+        fixture.id = "synthetic-instance"
+        fixture.gateway = "172.28.0.1"
+        fixture.ca = Path("/tmp/scoped-fixture-ca.pem")
+        fixture.fixture_server_pubkey = Path(__file__).resolve()
+        fixture.fixture_wrong_server_pubkey = Path(__file__).resolve()
+        fixture.env = {"PATH": "/usr/bin", "HOME": "/tmp/isolated-home"}
+        completed = subprocess.CompletedProcess([], 0, "credential_free_tls_http_403 1\n", "")
+        orphaned = subprocess.CompletedProcess([], 0, "orphaned-container-id\n", "")
+        with patch.object(combined, "command", side_effect=[completed, completed, orphaned]):
+            with self.assertRaisesRegex(combined.GateError, "cleanup could not be verified"):
+                fixture.run_credential_free_tls_probe("controller", "positive")
+
+    def test_credential_free_probe_requires_both_redacted_peer_role_counts(self):
+        class RelayCounts:
+            def __init__(self):
+                self.values = {
+                    "upstream_failures": 0,
+                    "trusted_peer_roles": {
+                        role: {"accepted": 0, "established": 0, "upstream_failures": 0}
+                        for role in ("controller", "supervisor")
+                    },
+                }
+
+            def snapshot(self):
+                return json.loads(json.dumps(self.values))
+
+        fixture = combined.Fixture.__new__(combined.Fixture)
+        fixture.private_transport = True
+        fixture.fixture_server_fingerprint = "ab" * 32
+        fixture.sidecar_relay = RelayCounts()
+        fixture.evidence = {"private_transport": {}}
+        fixture.api = lambda path: {"schemaVersion": 1, "fixture": "private-combined"}
+
+        def probe(role, mode):
+            counts = fixture.sidecar_relay.values["trusted_peer_roles"][role]
+            counts["accepted"] += 1
+            counts["established"] += 1
+            if mode == "positive":
+                return "credential_free_tls_http_403 1"
+            if mode == "wrong-ca":
+                return "credential_free_wrong_ca_denied 1"
+            if mode == "wrong-hostname":
+                return "credential_free_wrong_hostname_denied 1"
+            if mode == "wrong-spki":
+                return "credential_free_wrong_spki_denied 1"
+            if mode == "wrong-token":
+                return "credential_free_wrong_token_denied 1"
+            return "credential_free_unsigned_heartbeat_denied 1"
+
+        fixture.run_credential_free_tls_probe = probe
+        fixture.private_transport_tls_probes()
+        evidence = fixture.evidence["private_transport"]["credential_free_probe"]
+        self.assertFalse(evidence["credential_free_probe_token_present"])
+        self.assertEqual(set(evidence["role_results"]), {"controller", "supervisor"})
+        for outcomes in evidence["role_results"].values():
+            self.assertEqual(set(outcomes), {
+                "positive", "wrong-ca", "wrong-hostname", "wrong-spki",
+                "wrong-token", "unsigned-heartbeat",
+            })
+            self.assertTrue(all(item["relay_accepted"] > 0 and item["relay_established"] > 0
+                                and item["upstream_failures"] == 0
+                                for item in outcomes.values()))
+
+    def test_private_transport_runbook_has_password_and_credential_free_stages(self):
+        runbook = (HERE.parents[1] / "qualification/fleet-conformance/PRIVATE-TRANSPORT-RUNBOOK.md").read_text()
+        for expected in (
+            "password-authentication path",
+            "normal, non-echoed SSH password prompt",
+            "operator_authentication_needed",
+            "--pinnedpubkey",
+            "HTTP 403",
+            "8.24.0",
+            "synthetic LAN-equivalent",
+            "Same-bridge sibling",
+            "Isolated worker-shaped comparator",
+            "record `ABSENT`",
+            "Absence is not a failed prerequisite",
+            "does not establish actual runtime worker-network qualification",
+            "Physical LAN",
+            "Tunnel and relay loss controls",
+            "denied=1",
+            "Do not claim full physical qualification",
+        ):
+            self.assertIn(expected, runbook)
+
+    def test_transport_probe_sentinel_has_exact_bind_and_hard_limits(self):
+        source = (HERE.parents[1] / "qualification/fleet-conformance/private_transport_probe.rs").read_text()
+        self.assertIn("TcpListener::bind(address)", source)
+        self.assertIn("Duration::from_secs(300)", source)
+        self.assertIn("accepted < 128", source)
+        self.assertIn("set_nonblocking(true)", source)
 
     def test_private_registry_readback_is_exercised_across_the_synthetic_lifecycle(self):
         harness = (HERE / "run_combined.py").read_text()
